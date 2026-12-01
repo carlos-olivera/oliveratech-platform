@@ -1,0 +1,18 @@
+import { parseArgs } from 'node:util';
+import { bootstrap, print, runCli } from './common.js';
+
+/**
+ * pnpm privacy:purge [--dry-run]
+ * Erases leads inactive beyond RETENTION_DAYS that have no marketing consent and no open orders.
+ * Intended to run as a scheduled job (e.g. daily).
+ */
+runCli(async () => {
+  const { values } = parseArgs({ options: { 'dry-run': { type: 'boolean', default: false } } });
+  const app = await bootstrap({ requirePostgres: true });
+  try {
+    const r = await app.services.privacy.purge({ dryRun: values['dry-run'] ?? false });
+    print({ cutoff: r.cutoff, dryRun: r.dryRun, count: r.count });
+  } finally {
+    await app.close();
+  }
+});

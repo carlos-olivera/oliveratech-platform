@@ -1,0 +1,62 @@
+/**
+ * Capability tags attached to every MCP tool. Roles get tools, tools declare capabilities, and a
+ * test asserts that no registered tool (for any role) carries a forbidden capability or name.
+ */
+export const CAPABILITIES = [
+  'crm:read',
+  'crm:write',
+  'consent:write',
+  'kb:read',
+  'prices:read',
+  'eligibility:check',
+  'quote:create',
+  'quote:read',
+  'terms:record',
+  'charge:issue',
+  'order:read',
+  'order:confirm_data',
+  'case:write',
+  'escalate',
+  'message:send',
+  'finance:read',
+  'tasks:read',
+] as const;
+export type Capability = (typeof CAPABILITIES)[number];
+
+/**
+ * Operations that are NEVER available to agents through MCP, for any role. They exist only as code
+ * paths (verified webhook processing, provisioning workflow) or board CLI commands.
+ */
+export const FORBIDDEN_CAPABILITIES = [
+  'payment:mark_paid',
+  'order:set_state',
+  'order:activate',
+  'provision:run',
+  'ledger:write',
+  'ledger:edit',
+  'price:write',
+  'refund:issue',
+  'wholesaler:fund',
+  'webhook:configure',
+  'draft:approve',
+  'agent:manage',
+  'privacy:erase',
+] as const;
+
+/** Name patterns that must never appear among tool names. */
+export const FORBIDDEN_TOOL_NAME_PATTERNS: readonly RegExp[] = [
+  /mark.*paid/,
+  /set_.*(paid|price|state|status)/,
+  /(^|_)activate/,
+  /^provision|run_provision|provision_order/,
+  /ledger_(write|append|edit|update|delete|insert|add|create|entry)/,
+  /(write|append|add|create|edit|update|delete|insert)_ledger/,
+  /refund/,
+  /top_?up|fund|balance/,
+  /approve|reject_draft/,
+  /(update|set|change|override)_(price|amount|fx|rate)/,
+  /webhook/,
+  /rotate|secret/,
+  /erase|purge|delete_(lead|subject)/,
+  /create_agent|agent_token/,
+];

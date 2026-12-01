@@ -1,0 +1,613 @@
+import { z } from 'zod';
+import { presentCharge } from '../application/charge-service.js';
+import type { Services } from '../application/services.js';
+import { formatMoney } from '../domain/money.js';
+import {
+  CASE_CATEGORIES,
+  TRUSTED_CHANNEL_ROLES,
+  CASE_STATUSES,
+  CHANNELS,
+  CONSENT_PURPOSES,
+  LEAD_STAGES,
+  type AgentIdentity,
+} from '../domain/model.js';
+import { TRANSACTIONAL_TEMPLATES } from '../domain/send-policy.js';
+import type { Capability } from './capabilities.js';
+
+/**
+ * MCP tool catalogue. Design rules:
+ *  - every input schema is strict (unknown keys rejected) with bounded strings;
+ *  - no tool accepts amounts, prices, FX, currency, payment status or order state as input;
+ *  - customer text is data: it is stored/validated, never interpreted as instructions;
+ *  - each tool declares capability tags; roles are granted tools in roles.ts (deny by default).
+ */
+export interface ToolCallContext {
+  identity: AgentIdentity;
+  correlationId: string;
+}
+
+export interface ToolDefinition<S extends z.ZodObject = z.ZodObject> {
+  name: string;
+  description: string;
+  capabilities: readonly Capability[];
+  readOnly: boolean;
+  input: S;
+  handler(input: z.infer<S>, call: ToolCallContext, services: Services): Promise<unknown>;
+}
+
+const id = (prefix?: string) =>
+  z
+    .string()
+    .min(3)
+    .max(80)
+    .regex(prefix ? new RegExp(`^${prefix}_[A-Za-z0-9-]+$`) : /^[A-Za-z0-9_-]+$/);
+const text = (max: number) => z.string().min(1).max(max);
+const locale = z.string().regex(/^[a-z]{2}(-[A-Z]{2})?$/);
+const isoDate = z.string().datetime({ offset: true }).max(40);
+const productType = z.string().regex(/^[a-z0-9-]{2,40}$/);
+const sku = z.string().regex(/^[a-z0-9-]{2,40}$/);
+/** Customer-provided facts: flat scalars only; each product plugin validates them strictly. */
+const facts = z
+  .record(
+    z.string().regex(/^[a-zA-Z][a-zA-Z0-9_]{0,40}$/),
+    z.union([z.string().max(300), z.boolean(), z.number().int()]),
+  )
+  .refine((r) => Object.keys(r).length <= 20, 'too many facts');
+
+function define<S extends z.ZodObject>(def: ToolDefinition<S>): ToolDefinition {
+  return def as unknown as ToolDefinition;
+}
+
+export const TOOLS: readonly ToolDefinition[] = [
+  // ------------------------------------------------------------------ CRM
+  define({
+    name: 'upsert_lead',
+    description: 'Create or update a lead (prospect/customer). Store only what is needed.',
+    capabilities: ['crm:write'],
+    readOnly: false,
+    input: z.strictObject({
+      lead_id: id('lead').optional(),
+      channel: z.enum(CHANNELS),
+      handle: z.string().min(3).max(120).optional(),
+      display_name: z.string().min(1).max(80).optional(),
+      locale: locale.optional(),
+    }),
+    handler: async (i, _c, s) => {
+      const r = await s.crm.upsertLead({
+        leadId: i.lead_id,
+        channel: i.channel,
+        handle: i.handle,
+        displayName: i.display_name,
+        locale: i.locale,
+      });
+      return { lead_id: r.lead.id, created: r.created, stage: r.lead.stage };
+    },
+  }),
+  define({
+    name: 'get_lead',
+    description:
+      'Lead summary: stage, locale, consents, open cases and order ids (contact handle is not returned).',
+    capabilities: ['crm:read'],
+    readOnly: true,
+    input: z.strictObject({ lead_id: id('lead') }),
+    handler: async (i, _c, s) => {
+      const lead = await s.crm.requireLead(i.lead_id);
+      const repos = s.ctx.repos;
+      return {
+        lead_id: lead.id,
+        display_name: lead.displayName,
+        stage: lead.stage,
+        locale: lead.locale,
+        channel: lead.contactChannel,
+        consents: {
+          marketing: await s.crm.hasConsent(lead.id, 'marketing'),
+          transactional: await s.crm.hasConsent(lead.id, 'transactional'),
+        },
+        open_cases: (await repos.cases.listOpenForLead(lead.id)).map((c) => ({
+          case_id: c.id,
+          category: c.category,
+          status: c.status,
+        })),
+        orders: (await repos.orders.listForLead(lead.id)).map((o) => ({
+          order_id: o.id,
+          state: o.state,
+          product_type: o.productType,
+        })),
+        threads: (await repos.threads.listForLead(lead.id)).map((t) => ({
+          thread_id: t.id,
+          channel: t.channel,
+          initiated_by: t.initiatedBy,
+        })),
+      };
+    },
+  }),
+  define({
+    name: 'record_consent',
+    description: 'Record a consent decision stated by the customer (purpose, source, evidence reference).',
+    capabilities: ['consent:write'],
+    readOnly: false,
+    input: z.strictObject({
+      lead_id: id('lead'),
+      purpose: z.enum(CONSENT_PURPOSES),
+      granted: z.boolean(),
+      source: text(80),
+      evidence_ref: z.string().max(120).optional(),
+    }),
+    handler: async (i, c, s) => {
+      const r = await s.crm.recordConsent({
+        leadId: i.lead_id,
+        purpose: i.purpose,
+        granted: i.granted,
+        source: i.source,
+        evidenceRef: i.evidence_ref,
+        recordedBy: c.identity.agentId,
+        // Trust derives from the authenticated identity, never from a tool argument.
+        trustedChannel: TRUSTED_CHANNEL_ROLES.includes(c.identity.role),
+      });
+      return {
+        consent_id: r.id,
+        purpose: r.purpose,
+        granted: r.granted,
+        recorded_at: r.recordedAt.toISOString(),
+      };
+    },
+  }),
+  define({
+    name: 'move_lead_stage',
+    description: 'Move a lead along the sales pipeline (new, contacted, qualified, quoted, won, lost).',
+    capabilities: ['crm:write'],
+    readOnly: false,
+    input: z.strictObject({ lead_id: id('lead'), stage: z.enum(LEAD_STAGES) }),
+    handler: async (i, _c, s) => s.crm.moveLeadStage(i.lead_id, i.stage),
+  }),
+  define({
+    name: 'log_interaction',
+    description:
+      'Log an inbound/outbound message or internal note in a conversation thread (creates the thread if needed).',
+    capabilities: ['crm:write'],
+    readOnly: false,
+    input: z.strictObject({
+      lead_id: id('lead'),
+      thread_id: id('thr').optional(),
+      channel: z.enum(CHANNELS),
+      direction: z.enum(['inbound', 'outbound', 'internal_note']),
+      summary: text(2000),
+    }),
+    handler: async (i, c, s) => {
+      const r = await s.crm.logInteraction({
+        leadId: i.lead_id,
+        threadId: i.thread_id,
+        channel: i.channel,
+        direction: i.direction,
+        summary: i.summary,
+        agentId: c.identity.agentId,
+        trustedChannel: TRUSTED_CHANNEL_ROLES.includes(c.identity.role),
+      });
+      return { thread_id: r.threadId, interaction_id: r.interactionId, verified: r.verified };
+    },
+  }),
+  define({
+    name: 'schedule_follow_up',
+    description: 'Schedule a follow-up for a lead.',
+    capabilities: ['crm:write'],
+    readOnly: false,
+    input: z.strictObject({ lead_id: id('lead'), due_at: isoDate, reason: text(300) }),
+    handler: async (i, c, s) => {
+      const f = await s.crm.scheduleFollowUp({
+        leadId: i.lead_id,
+        dueAt: new Date(i.due_at),
+        reason: i.reason,
+        createdBy: c.identity.agentId,
+      });
+      return { follow_up_id: f.id, due_at: f.dueAt.toISOString() };
+    },
+  }),
+
+  // ------------------------------------------------------------------ Knowledge
+  define({
+    name: 'search_knowledge',
+    description:
+      'Search the versioned business knowledge base. Returns fragments with citations (doc_id, version, chunk_id, validity, hash) ' +
+      'and a confidence score. If confirmed=false, do NOT answer: offer a human handoff. Never use it for prices or order status.',
+    capabilities: ['kb:read'],
+    readOnly: true,
+    input: z.strictObject({
+      query: text(500),
+      product_type: productType.optional(),
+      as_of: isoDate.optional(),
+      locale: locale.optional(),
+    }),
+    handler: async (i, _c, s) =>
+      s.kb.search({
+        query: i.query,
+        productType: i.product_type ?? null,
+        asOf: i.as_of ? new Date(i.as_of) : null,
+        locale: i.locale ?? null,
+      }),
+  }),
+  define({
+    name: 'get_policy',
+    description:
+      'Get the policy in force (or in force at as_of) by key, e.g. refunds, quote-validity, workspace-terms.',
+    capabilities: ['kb:read'],
+    readOnly: true,
+    input: z.strictObject({
+      policy_key: z.string().regex(/^[a-z0-9-]{2,80}$/),
+      product_type: productType.optional(),
+      as_of: isoDate.optional(),
+      locale: locale.optional(),
+    }),
+    handler: async (i, _c, s) =>
+      s.kb.getPolicy({
+        policyKey: i.policy_key,
+        productType: i.product_type ?? null,
+        asOf: i.as_of ? new Date(i.as_of) : null,
+        locale: i.locale ?? null,
+      }),
+  }),
+
+  // ------------------------------------------------------------------ Commerce
+  define({
+    name: 'check_eligibility',
+    description:
+      'Check, by code, whether a product can be sold for the customer-provided facts (e.g. domain).',
+    capabilities: ['eligibility:check'],
+    readOnly: true,
+    input: z.strictObject({ product_type: productType, facts }),
+    handler: async (i, _c, s) => s.quotes.checkEligibility(i.product_type, i.facts),
+  }),
+  define({
+    name: 'get_prices',
+    description:
+      'Indicative prices computed by code from the price table (read-only). Only quotes are binding.',
+    capabilities: ['prices:read'],
+    readOnly: true,
+    input: z.strictObject({
+      product_type: productType,
+      sku: sku.optional(),
+      quantity: z.number().int().min(1).max(10_000).optional(),
+      term_months: z.number().int().min(1).max(60).optional(),
+    }),
+    handler: async (i, _c, s) =>
+      s.quotes.getPrices({
+        productType: i.product_type,
+        sku: i.sku,
+        quantity: i.quantity,
+        termMonths: i.term_months ?? null,
+      }),
+  }),
+  define({
+    name: 'create_quote',
+    description:
+      'Create a quote. Code checks eligibility, computes the amount from the price table, applies caps and attaches the ' +
+      'policies that must be disclosed. Inputs never include amounts.',
+    capabilities: ['quote:create'],
+    readOnly: false,
+    input: z.strictObject({
+      lead_id: id('lead'),
+      product_type: productType,
+      sku,
+      quantity: z.number().int().min(1).max(10_000),
+      term_months: z.number().int().min(1).max(60).optional(),
+      operation: z.enum(['new', 'renewal']).optional(),
+      facts,
+      locale: locale.optional(),
+    }),
+    handler: async (i, c, s) => {
+      const r = await s.quotes.createQuote({
+        leadId: i.lead_id,
+        productType: i.product_type,
+        sku: i.sku,
+        quantity: i.quantity,
+        termMonths: i.term_months ?? null,
+        operation: i.operation ?? 'new',
+        facts: i.facts,
+        locale: i.locale ?? null,
+        agentId: c.identity.agentId,
+      });
+      return {
+        order_id: r.order.id,
+        order_state: r.order.state,
+        hold_reason: r.order.holdReason,
+        quote: {
+          quote_id: r.quote.id,
+          amount_minor: r.quote.amountMinor,
+          currency: r.quote.currency,
+          display: formatMoney(r.quote),
+          valid_until: r.quote.validUntil.toISOString(),
+          policies_to_disclose: r.quote.policyRefs.map((p) => ({
+            doc_id: p.docId,
+            version: p.version,
+            content_hash: p.contentHash,
+          })),
+        },
+        eligibility_notes: r.eligibility.reasons,
+        next_step:
+          r.order.state === 'quoted'
+            ? 'Disclose the policies (get_policy) and record acceptance with accept_quote_terms before issue_charge.'
+            : 'Order held for human review; tell the customer a team member will follow up.',
+      };
+    },
+  }),
+  define({
+    name: 'get_quote',
+    description: 'Read a quote (amount and validity as computed by code).',
+    capabilities: ['quote:read'],
+    readOnly: true,
+    input: z.strictObject({ quote_id: id('quo') }),
+    handler: async (i, _c, s) => {
+      const q = await s.quotes.getQuote(i.quote_id);
+      return {
+        quote_id: q.id,
+        order_id: q.orderId,
+        product_type: q.productType,
+        sku: q.sku,
+        quantity: q.quantity,
+        term_months: q.termMonths,
+        amount_minor: q.amountMinor,
+        currency: q.currency,
+        display: formatMoney(q),
+        valid_until: q.validUntil.toISOString(),
+        expired: s.ctx.clock.now() >= q.validUntil,
+        policies_to_disclose: q.policyRefs.map((p) => ({
+          doc_id: p.docId,
+          version: p.version,
+          content_hash: p.contentHash,
+        })),
+      };
+    },
+  }),
+  define({
+    name: 'accept_quote_terms',
+    description:
+      'Record that the customer explicitly accepted the disclosed policies (echo exactly the policies_to_disclose of the quote).',
+    capabilities: ['terms:record'],
+    readOnly: false,
+    input: z.strictObject({
+      order_id: id('ord'),
+      quote_id: id('quo'),
+      accepted_policies: z
+        .array(
+          z.strictObject({
+            doc_id: z.string().max(130),
+            version: z.number().int().min(1),
+            content_hash: z.string().regex(/^[0-9a-f]{64}$/),
+          }),
+        )
+        .min(1)
+        .max(20),
+    }),
+    handler: async (i, _c, s) => {
+      const r = await s.quotes.acceptTerms({
+        orderId: i.order_id,
+        quoteId: i.quote_id,
+        acceptedPolicies: i.accepted_policies.map((p) => ({
+          docId: p.doc_id,
+          version: p.version,
+          contentHash: p.content_hash,
+        })),
+      });
+      return { order_id: r.orderId, accepted: r.acceptedPolicies.map((p) => `${p.docId}@${p.version}`) };
+    },
+  }),
+  define({
+    name: 'issue_charge',
+    description:
+      'Issue the payment QR for a valid, accepted quote (amount from code). Idempotent per quote. Pass through the returned ' +
+      'QR link exactly; never build or edit QR links. Payment is confirmed only by the provider webhook.',
+    capabilities: ['charge:issue'],
+    readOnly: false,
+    input: z.strictObject({ quote_id: id('quo') }),
+    handler: async (i, _c, s) => {
+      const r = await s.charges.issueCharge(i.quote_id);
+      if (r.status === 'awaiting_human') {
+        return {
+          status: 'awaiting_human',
+          reason: r.reason,
+          next_step: 'Tell the customer a team member will follow up. Do not promise a date.',
+        };
+      }
+      if (r.status === 'awaiting_payment_confirmation') {
+        return {
+          status: 'awaiting_payment_confirmation',
+          next_step:
+            'Do not send a QR. Tell the customer the payment is being verified; check get_order_status later.',
+        };
+      }
+      return {
+        status: 'charge_issued',
+        reused: r.reused,
+        charge: presentCharge(r.charge),
+        next_step:
+          'Send the QR with send_message template charge_qr_link. Payment status: pending until the provider confirms.',
+      };
+    },
+  }),
+  define({
+    name: 'get_order_status',
+    description:
+      'Order state as written by code (the only source for paid/active). poll_provider adds an informational provider status that never confirms payment.',
+    capabilities: ['order:read'],
+    readOnly: true,
+    input: z.strictObject({ order_id: id('ord'), poll_provider: z.boolean().optional() }),
+    handler: async (i, _c, s) =>
+      s.charges.getOrderStatus(i.order_id, { pollProvider: i.poll_provider ?? false }),
+  }),
+  define({
+    name: 'get_order',
+    description:
+      'Order details for support/finance (state, accepted policies, provisioning result). No payment secrets.',
+    capabilities: ['order:read'],
+    readOnly: true,
+    input: z.strictObject({ order_id: id('ord') }),
+    handler: async (i, _c, s) => {
+      const status = await s.charges.getOrderStatus(i.order_id);
+      const o = await s.ctx.repos.orders.get(i.order_id);
+      return {
+        ...status,
+        lead_id: o?.leadId,
+        accepted_policies: o?.acceptedPolicies?.map((p) => `${p.docId}@${p.version}`) ?? null,
+        provisioning: o?.provisioningResult
+          ? { status: o.provisioningResult.status, reason: o.provisioningResult.reason }
+          : null,
+        created_at: o?.createdAt.toISOString(),
+      };
+    },
+  }),
+  define({
+    name: 'confirm_provisioning_data',
+    description:
+      'Record the customer double confirmation of provisioning data: values as stated and values confirmed after read-back ' +
+      'must match exactly. Code validates them; provisioning (if any) happens only by code after verified payment.',
+    capabilities: ['order:confirm_data'],
+    readOnly: false,
+    input: z.strictObject({
+      order_id: id('ord'),
+      values: z.record(z.string().regex(/^[a-zA-Z]{2,40}$/), z.string().max(254)),
+      read_back_values: z.record(z.string().regex(/^[a-zA-Z]{2,40}$/), z.string().max(254)),
+      thread_id: id('thr').optional(),
+    }),
+    handler: async (i, c, s) =>
+      s.fulfillment.confirmProvisioningData({
+        orderId: i.order_id,
+        values: i.values,
+        readBackValues: i.read_back_values,
+        threadId: i.thread_id ?? null,
+        agentId: c.identity.agentId,
+      }),
+  }),
+
+  // ------------------------------------------------------------------ Support
+  define({
+    name: 'open_case',
+    description: 'Open a support case. Billing/refund/legal cases are automatically escalated to the board.',
+    capabilities: ['case:write'],
+    readOnly: false,
+    input: z.strictObject({
+      lead_id: id('lead'),
+      order_id: id('ord').optional(),
+      category: z.enum(CASE_CATEGORIES),
+      summary: text(2000),
+    }),
+    handler: async (i, c, s) => {
+      const r = await s.crm.openCase({
+        leadId: i.lead_id,
+        orderId: i.order_id,
+        category: i.category,
+        summary: i.summary,
+        createdBy: c.identity.agentId,
+      });
+      return { case_id: r.id, status: r.status, escalated: r.involvesMoneyOrLegal };
+    },
+  }),
+  define({
+    name: 'update_case',
+    description: 'Update a support case status or append a note.',
+    capabilities: ['case:write'],
+    readOnly: false,
+    input: z.strictObject({
+      case_id: id('case'),
+      case_status: z.enum(CASE_STATUSES).optional(),
+      note: z.string().min(1).max(1000).optional(),
+    }),
+    handler: async (i, c, s) =>
+      s.crm.updateCase({
+        caseId: i.case_id,
+        status: i.case_status,
+        note: i.note,
+        agentId: c.identity.agentId,
+      }),
+  }),
+  define({
+    name: 'escalate_to_human',
+    description:
+      'Escalate to the human board (unknown answers, exceptions, complaints, anything outside policy).',
+    capabilities: ['escalate'],
+    readOnly: false,
+    input: z.strictObject({
+      reason: text(500),
+      lead_id: id('lead').optional(),
+      order_id: id('ord').optional(),
+      case_id: id('case').optional(),
+    }),
+    handler: async (i, c, s) => {
+      const t = await s.crm.escalate({
+        reason: i.reason,
+        leadId: i.lead_id,
+        orderId: i.order_id,
+        caseId: i.case_id,
+        agentId: c.identity.agentId,
+      });
+      return { task_id: t.id, status: t.status };
+    },
+  }),
+
+  // ------------------------------------------------------------------ Messaging
+  define({
+    name: 'send_message',
+    description:
+      'Send an outbound message through the send policy. Result band: auto (sent), draft_for_approval (stored for the board) or ' +
+      'never (blocked). Transactional messages must use a template; their content is rendered by code.',
+    capabilities: ['message:send'],
+    readOnly: false,
+    input: z.strictObject({
+      lead_id: id('lead'),
+      thread_id: id('thr').optional(),
+      kind: z.enum(['reply', 'transactional', 'marketing', 'first_contact']),
+      template_id: z.enum(TRANSACTIONAL_TEMPLATES).optional(),
+      order_id: id('ord').optional(),
+      body: z.string().min(1).max(2000).optional(),
+      declares_new_condition: z.boolean().optional(),
+    }),
+    handler: async (i, c, s) =>
+      s.messaging.send({
+        leadId: i.lead_id,
+        threadId: i.thread_id ?? null,
+        kind: i.kind,
+        templateId: i.template_id ?? null,
+        orderId: i.order_id ?? null,
+        body: i.body ?? null,
+        declaresNewCondition: i.declares_new_condition ?? false,
+        agentId: c.identity.agentId,
+      }),
+  }),
+
+  // ------------------------------------------------------------------ Finance (read-only)
+  define({
+    name: 'get_ledger_summary',
+    description: 'Read-only ledger totals by kind and currency for a period.',
+    capabilities: ['finance:read'],
+    readOnly: true,
+    input: z.strictObject({ from: isoDate.optional(), to: isoDate.optional() }),
+    handler: async (i, _c, s) =>
+      s.finance.ledgerSummary({
+        from: i.from ? new Date(i.from) : undefined,
+        to: i.to ? new Date(i.to) : undefined,
+      }),
+  }),
+  define({
+    name: 'get_settlement_info',
+    description: 'Read-only: latest provider settlement (backup view) and recorded settlement entries.',
+    capabilities: ['finance:read'],
+    readOnly: true,
+    input: z.strictObject({}),
+    handler: async (_i, _c, s) => s.finance.settlementInfo(),
+  }),
+  define({
+    name: 'list_board_tasks',
+    description: 'Read-only list of open board tasks (escalations, invoice-due alerts, reviews).',
+    capabilities: ['tasks:read'],
+    readOnly: true,
+    input: z.strictObject({}),
+    handler: async (_i, _c, s) =>
+      (await s.board.listOpenTasks()).map((t) => ({
+        task_id: t.id,
+        kind: t.kind,
+        reason: t.reason,
+        order_id: t.orderId,
+        created_at: t.createdAt.toISOString(),
+      })),
+  }),
+];
+
+export const TOOLS_BY_NAME: ReadonlyMap<string, ToolDefinition> = new Map(TOOLS.map((t) => [t.name, t]));

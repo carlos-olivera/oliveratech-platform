@@ -1,0 +1,81 @@
+import type { z } from 'zod';
+import type { Order } from '../model.js';
+
+/**
+ * Product-type plugin contract. Everything product-specific lives behind this interface; orders,
+ * quotes, charges, the ledger, the CRM and the knowledge base are shared across product types.
+ */
+export interface SkuDefinition {
+  sku: string;
+  title: string;
+  /** `per_unit_month`: price × quantity × term months; `per_unit`: price × quantity. */
+  pricingUnit: 'per_unit_month' | 'per_unit';
+  /** Allowed terms in months (only for per_unit_month). */
+  termsMonths?: number[];
+  minQuantity: number;
+  maxQuantity: number;
+}
+
+export interface EligibilityResult {
+  eligible: boolean;
+  /** Stable reason codes, safe to show agents (no PII). */
+  reasons: string[];
+  /** When true, a human must review before proceeding (e.g. transfer flow). */
+  requiresHuman?: boolean;
+}
+
+export interface ConfirmationFieldSpec {
+  name: string;
+  description: string;
+  schema: z.ZodType<string>;
+  /** If set, the confirmed value must equal this fact (normalized) used during eligibility. */
+  mustMatchFact?: string;
+  normalize?: (v: string) => string;
+}
+
+export interface ProvisioningRequest {
+  order: Order;
+  confirmed: Record<string, string>;
+  /** Deterministic: derived from the order id. Provisioners must pass it to upstream APIs. */
+  idempotencyKey: string;
+}
+
+export type ProvisioningOutcome =
+  { status: 'succeeded'; externalRef: string } | { status: 'failed'; reason: string };
+
+export interface Provisioner {
+  provision(req: ProvisioningRequest): Promise<ProvisioningOutcome>;
+}
+
+export interface LifecycleRules {
+  supports: ReadonlyArray<'new' | 'renewal'>;
+  /** Cancellation is never automated; it opens a case for humans. */
+  cancellation: 'case_only';
+  notes: string;
+}
+
+export interface ProductTypePlugin<Facts extends Record<string, unknown> = Record<string, unknown>> {
+  readonly type: string;
+  readonly title: string;
+  readonly skus: readonly SkuDefinition[];
+  /** Schema of customer-provided facts (validated server-side; customer text is data). */
+  readonly factsSchema: z.ZodType<Facts>;
+  readonly lifecycle: LifecycleRules;
+  readonly confirmationFields: readonly ConfirmationFieldSpec[];
+  /** Policy keys that MUST be disclosed (and accepted) before charging, in addition to global ones. */
+  readonly requiredPolicyKeys: readonly string[];
+  /** Product-specific KB document ids (product sheets / FAQs). */
+  readonly kbDocIds: readonly string[];
+  checkEligibility(facts: Facts): Promise<EligibilityResult>;
+  /** Cross-field checks on confirmed data; returns reason codes (empty = OK). */
+  validateConfirmation?(confirmed: Record<string, string>, facts: Facts): string[];
+  readonly provisioner: Provisioner;
+}
+
+/** Default provisioner for product types whose fulfilment is not automated yet: always escalates. */
+export class NotImplementedProvisioner implements Provisioner {
+  constructor(private readonly productType: string) {}
+  async provision(): Promise<ProvisioningOutcome> {
+    return { status: 'failed', reason: `provisioning_not_implemented:${this.productType}` };
+  }
+}

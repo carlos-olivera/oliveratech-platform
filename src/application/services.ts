@@ -1,0 +1,49 @@
+import { BoardService } from './board-service.js';
+import { ChargeService, type ChargeServiceOptions } from './charge-service.js';
+import type { AppContext } from './context.js';
+import { CrmService } from './crm-service.js';
+import { FinanceService } from './finance-service.js';
+import { FulfillmentService } from './fulfillment-service.js';
+import type { KbService } from './kb-service.js';
+import { MessagingService } from './messaging-service.js';
+import { PaymentEventService } from './payment-event-service.js';
+import { PrivacyService } from './privacy-service.js';
+import { QuoteService } from './quote-service.js';
+import type { PaymentEventVerifier } from '../ports/payments.js';
+
+export interface Services {
+  ctx: AppContext;
+  crm: CrmService;
+  quotes: QuoteService;
+  charges: ChargeService;
+  fulfillment: FulfillmentService;
+  messaging: MessagingService;
+  paymentEvents: PaymentEventService;
+  finance: FinanceService;
+  board: BoardService;
+  privacy: PrivacyService;
+  kb: KbService;
+}
+
+export function createServices(
+  ctx: AppContext,
+  verifier: PaymentEventVerifier,
+  chargeOpts?: ChargeServiceOptions,
+): Services {
+  const crm = new CrmService(ctx);
+  const fulfillment = new FulfillmentService(ctx);
+  const messaging = new MessagingService(ctx, crm);
+  return {
+    ctx,
+    crm,
+    quotes: new QuoteService(ctx),
+    charges: new ChargeService(ctx, chargeOpts),
+    fulfillment,
+    messaging,
+    paymentEvents: new PaymentEventService(ctx, verifier, fulfillment, messaging),
+    finance: new FinanceService(ctx),
+    board: new BoardService(ctx),
+    privacy: new PrivacyService(ctx, crm),
+    kb: ctx.kb,
+  };
+}

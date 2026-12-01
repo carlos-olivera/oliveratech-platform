@@ -1,0 +1,159 @@
+import { fileURLToPath } from 'node:url';
+import type pg from 'pg';
+import { RecordingChannelGateway } from './adapters/channels.js';
+import { HashingEmbedder, OpenAICompatibleEmbedder } from './adapters/embeddings/index.js';
+import { FilePriceTable } from './adapters/file-price-table.js';
+import { createMemoryRepos, memoryTx } from './adapters/memory/index.js';
+import { FakePaymentProvider } from './adapters/payments/fake-provider.js';
+import { KaiaPayRestProvider } from './adapters/payments/kaia-pay/rest-provider.js';
+import { KaiaPayWebhookVerifier } from './adapters/payments/kaia-pay/webhook-verifier.js';
+import { createPool } from './adapters/postgres/db.js';
+import { PgPriceTable } from './adapters/postgres/price-table.js';
+import { createPgRepos, pgTx } from './adapters/postgres/repos.js';
+import type { AppContext } from './application/context.js';
+import { KbService } from './application/kb-service.js';
+import { createServices, type Services } from './application/services.js';
+import type { Config } from './config/env.js';
+import { systemClock, uuidIds } from './domain/clock.js';
+import { ProductRegistry } from './domain/products/registry.js';
+import {
+  createNodeDnsResolver,
+  createWorkspacePlugin,
+  OfflineDevDnsResolver,
+  UnconfiguredWorkspaceWholesaler,
+} from './products/workspace/index.js';
+import { mobileTopupPlugin, softwareSubscriptionPlugin, virtualCardPlugin } from './products/stubs.js';
+import { AgentTokenAuthenticator, type Authenticator, JwtAuthenticator } from './mcp/auth.js';
+import { ToolExecutor } from './mcp/executor.js';
+import { RateLimiter } from './mcp/rate-limit.js';
+import { createLogger, type Logger } from './observability/logger.js';
+
+export const EXAMPLE_PRICE_TABLE = fileURLToPath(new URL('../config/prices.example.json', import.meta.url));
+export const EXAMPLE_KB_DIR = fileURLToPath(new URL('../kb/examples/', import.meta.url));
+
+export interface App {
+  config: Config;
+  services: Services;
+  executor: ToolExecutor;
+  authenticator: Authenticator;
+  logger: Logger;
+  pool: pg.Pool | null;
+  close(): Promise<void>;
+}
+
+/** Composition root: wires adapters to ports according to validated configuration. */
+export async function buildApp(config: Config, opts: { logger?: Logger } = {}): Promise<App> {
+  const logger =
+    opts.logger ?? createLogger({ level: config.LOG_LEVEL, base: { service: 'oliveratech-platform' } });
+  const clock = systemClock;
+  const ids = uuidIds;
+
+  let pool: pg.Pool | null = null;
+  let repos;
+  let tx;
+  if (config.STORAGE === 'postgres') {
+    pool = createPool({ connectionString: config.DATABASE_URL as string, ssl: config.DATABASE_SSL });
+    repos = createPgRepos(pool, { pool, inTx: false });
+    tx = pgTx(pool);
+  } else {
+    repos = createMemoryRepos();
+    tx = memoryTx(repos);
+  }
+
+  const prices =
+    config.PRICE_SOURCE === 'db' && pool
+      ? new PgPriceTable(pool)
+      : new FilePriceTable(config.PRICE_TABLE_FILE ?? EXAMPLE_PRICE_TABLE);
+
+  const embedder =
+    config.EMBEDDINGS_PROVIDER === 'openai-compatible'
+      ? new OpenAICompatibleEmbedder({
+          baseUrl: config.EMBEDDINGS_BASE_URL as string,
+          apiKey: config.EMBEDDINGS_API_KEY as string,
+          model: config.EMBEDDINGS_MODEL as string,
+          dimensions: config.EMBEDDINGS_DIM,
+        })
+      : new HashingEmbedder(config.EMBEDDINGS_DIM);
+
+  const payments =
+    config.PAYMENT_PROVIDER === 'kaia-pay'
+      ? new KaiaPayRestProvider({
+          baseUrl: config.KAIA_PAY_BASE_URL as string,
+          apiKey: config.KAIA_PAY_API_KEY as string,
+          qrDurationMinutes: config.KAIA_PAY_QR_DURATION_MINUTES ?? null,
+          merchantDisplayName: config.KAIA_PAY_MERCHANT_DISPLAY_NAME ?? null,
+        })
+      : new FakePaymentProvider(() => clock.now());
+  if (config.PAYMENT_PROVIDER === 'fake')
+    logger.warn('PAYMENT_PROVIDER=fake: no real charges will be created');
+
+  // Missing secret → the verifier rejects every webhook (fail closed).
+  const verifier = new KaiaPayWebhookVerifier({
+    secret: config.KAIA_PAY_WEBHOOK_SECRET ?? null,
+    previousSecret: config.KAIA_PAY_WEBHOOK_SECRET_PREVIOUS ?? null,
+    toleranceSeconds: config.KAIA_PAY_WEBHOOK_TOLERANCE_SECONDS,
+  });
+
+  const dns = config.DNS_RESOLVER === 'offline' ? new OfflineDevDnsResolver() : await createNodeDnsResolver();
+  const products = new ProductRegistry()
+    .register(
+      createWorkspacePlugin({
+        dns,
+        wholesaler: new UnconfiguredWorkspaceWholesaler(),
+        existingTenantMxSuffixes: config.WORKSPACE_EXISTING_TENANT_MX_SUFFIXES,
+      }),
+    )
+    .register(virtualCardPlugin)
+    .register(mobileTopupPlugin)
+    .register(softwareSubscriptionPlugin);
+
+  const kb = new KbService(repos.kb, embedder, clock, ids, {
+    minConfidence: config.KB_MIN_CONFIDENCE,
+    defaultLocale: config.DEFAULT_LOCALE,
+    globalRequiredPolicyKeys: config.KB_REQUIRED_POLICY_KEYS,
+  });
+
+  const ctx: AppContext = {
+    repos,
+    tx,
+    clock,
+    ids,
+    logger,
+    products,
+    prices,
+    payments,
+    channels: new RecordingChannelGateway(logger),
+    kb,
+    rules: {
+      quoteValidityHours: config.QUOTE_VALIDITY_HOURS,
+      caps: { maxQuantity: config.CAP_MAX_QUANTITY, maxAmountMinor: config.CAP_MAX_AMOUNT_MINOR },
+      replyWindowHours: config.REPLY_WINDOW_HOURS,
+      providerLimitsCacheSeconds: config.PROVIDER_LIMITS_CACHE_SECONDS,
+      retentionDays: config.RETENTION_DAYS,
+      defaultLocale: config.DEFAULT_LOCALE,
+    },
+  };
+  const services = createServices(ctx, verifier);
+  const executor = new ToolExecutor(services, new RateLimiter(config.RATE_LIMIT_PER_MINUTE, clock));
+  const authenticator: Authenticator =
+    config.AUTH_MODE === 'jwt'
+      ? new JwtAuthenticator({
+          issuer: config.JWT_ISSUER as string,
+          audience: config.JWT_AUDIENCE as string,
+          jwksUrl: config.JWT_JWKS_URL as string,
+          roleClaim: config.JWT_ROLE_CLAIM,
+        })
+      : new AgentTokenAuthenticator(repos.agents);
+
+  return {
+    config,
+    services,
+    executor,
+    authenticator,
+    logger,
+    pool,
+    async close() {
+      await pool?.end();
+    },
+  };
+}

@@ -1,0 +1,12 @@
+node_modules/
+dist/
+coverage/
+.env
+.env.*
+!.env.example
+*.log
+# Private knowledge-base corpus: mounted at deploy time, never committed.
+kb/private/
+# Real price tables are deployment config, never committed.
+config/prices.json
+config/*.private.json

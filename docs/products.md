@@ -1,0 +1,93 @@
+# Product types (plugins)
+
+Everything product-specific lives behind the `ProductTypePlugin` interface
+(`src/domain/products/plugin.ts`). Orders, quotes, charges, the ledger, the CRM and the knowledge base are
+shared by all product types.
+
+## The contract
+
+| Member                                    | Purpose                                                                                                                                                                                                                           |
+| ----------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `type`, `title`                           | Product type id (`[a-z0-9-]`, used in tools as `product_type`) and display title                                                                                                                                                  |
+| `skus`                                    | `SkuDefinition[]`: `sku`, `title`, `pricingUnit` (`per_unit_month` = price × quantity × months, `per_unit` = price × quantity), `termsMonths` (allowed terms), `minQuantity`, `maxQuantity`                                       |
+| `factsSchema`                             | Strict zod schema of customer-provided facts (flat scalars). Customer text is data: validate and normalize here.                                                                                                                  |
+| `lifecycle`                               | `supports` (`new`, `renewal`), `cancellation: 'case_only'` (never automated), `notes`                                                                                                                                             |
+| `checkEligibility(facts)`                 | Code decides eligibility before any quote: `{ eligible, reasons[], requiresHuman? }`. `requiresHuman` holds the order in `awaiting_human` with a `cap_review` task. Reasons are stable codes without PII.                         |
+| `confirmationFields`                      | Fields the customer must double-confirm (stated + read back) before provisioning: `name`, `description`, `schema`, optional `normalize`, optional `mustMatchFact` (the confirmed value must equal that fact used for eligibility) |
+| `validateConfirmation?(confirmed, facts)` | Cross-field checks; returns reason codes                                                                                                                                                                                          |
+| `requiredPolicyKeys`                      | Policy keys that must be disclosed and accepted before charging, in addition to `KB_REQUIRED_POLICY_KEYS`                                                                                                                         |
+| `kbDocIds`                                | Related KB document ids (product sheets, FAQs)                                                                                                                                                                                    |
+| `provisioner`                             | `Provisioner.provision({ order, confirmed, idempotencyKey })` → `{ status: 'succeeded', externalRef }` or `{ status: 'failed', reason }`                                                                                          |
+
+## Writing a plugin
+
+1. **Create the plugin** under `src/products/<type>/` implementing `ProductTypePlugin<Facts>`. Keep the
+   facts schema `.strict()` and bounded.
+2. **Register it** in the composition root `src/app.ts`:
+   ```ts
+   const products = new ProductRegistry()
+     .register(createWorkspacePlugin({ … }))
+     .register(myPlugin);
+   ```
+   Duplicate types throw at boot.
+3. **Add price-table entries** for every SKU (`productType`, `sku`, `currency`, `unitPriceMinor`), and an
+   FX entry (`from`, `to`, `rate`, `bufferBps`) if the list currency differs from `chargeCurrency`. In
+   development edit a copy of `config/prices.example.json` (fictitious figures); in production load the
+   real table with `pnpm board load-prices <file.json>` or `PRICE_TABLE_FILE`. A SKU without a price shows as
+   `unavailable` in `get_prices` and cannot be quoted (`price_not_configured`).
+4. **Publish the required policies** in the KB for every key in `requiredPolicyKeys` (`kind: policy`,
+   matching `policy_key`, optionally `product_type`). If any required policy is missing, `create_quote`
+   **fails closed** with `policy_not_available`.
+5. **Define confirmation fields.** Use `mustMatchFact` for anything that was used for eligibility
+   (domain, phone number) so the customer cannot confirm different data than what was checked.
+6. **Write the provisioner.** It runs only after a verified payment and confirmed data. Pass the provided
+   `idempotencyKey` (`prov-<orderId>`) to the upstream API so a retry cannot double-provision. Return
+   `failed` with a reason code instead of throwing; failures open a `provisioning_failure` board task and
+   are never retried automatically. Until an integration exists, use `NotImplementedProvisioner`, which
+   always fails with `provisioning_not_implemented:<type>` so paid orders escalate to humans.
+7. **Add tests**: eligibility, facts validation, confirmation (including mismatches), provisioning success
+   and failure.
+
+Never let a plugin accept amounts: quantities and SKUs come from the agent, money comes from the price table.
+
+## Included plugins
+
+### `workspace` (productivity-suite seats, reseller)
+
+- SKUs `ws-starter`, `ws-standard`; `per_unit_month`, terms 1 or 12 months, quantity 1–300; supports `new` and `renewal`.
+- Facts: `{ domain }` (normalized lowercase, no trailing dot, validated hostname).
+- Eligibility via a `DnsResolver` port (NS, MX, TXT): no records ⇒ `domain_not_resolvable`; MX host
+  ending with one of `WORKSPACE_EXISTING_TENANT_MX_SUFFIXES` ⇒ not eligible,
+  `existing_tenant_detected_transfer_required`, requires human; no MX ⇒ eligible with
+  `no_mx_records_mail_setup_needed`.
+- DNS resolver: `DNS_RESOLVER=node` (real DNS; required in production) or `offline`
+  (`OfflineDevDnsResolver`: only reserved `.test` / `.example` domains exist, for local development).
+  Unit tests use `StaticDnsResolver` with explicit zones.
+- Confirmation fields: `domain` (must match the fact) and `adminEmail`, which must belong to the domain.
+- Required policy: `workspace-terms`. KB docs: `product.workspace.sheet`, `policy.workspace.terms`.
+- Provisioning through the generic `WorkspaceWholesaler` port (`createSubscription` with domain, admin
+  e-mail, SKU, seats, term, idempotency key). Funding or topping up the wholesaler balance is deliberately
+  absent. Adapters: `UnconfiguredWorkspaceWholesaler` (default in `app.ts`, always fails with
+  `wholesaler_not_configured` so orders escalate) and `FakeWholesaler` (tests, idempotent by key).
+
+### `virtual-card` (stub)
+
+- SKUs `vc-load-tier-a`, `vc-load-tier-b` (`per_unit`, quantity 1). Facts: `holderIsAdult`,
+  `intendedUse` (`online_subscriptions`, `online_shopping`, `advertising_platforms`, `other`). Not adult
+  ⇒ not eligible; `other` ⇒ requires human review.
+- Confirmation: `cardHolderName` (normalized uppercase). Required policy: `virtual-card-terms`.
+- Provisioner: `NotImplementedProvisioner`.
+
+### `mobile-topup` (stub)
+
+- SKUs `topup-small`, `topup-medium` (denominations as SKUs, `per_unit`, quantity 1–5). Facts: `operator`
+  (`operator-a`, `operator-b`, `operator-c`), `phoneNumber` (normalized digits).
+- Confirmation: `phoneNumber` and `operator`, both `mustMatchFact`. Required policy: `mobile-topup-terms`.
+- Provisioner: `NotImplementedProvisioner`.
+
+### `software-subscription` (stub)
+
+- SKUs `sw-monthly` (term 1) and `sw-annual` (term 12), `per_unit_month`, quantity 1–50; supports `new`
+  and `renewal`. Facts: `vendorProduct` (slug).
+- Confirmation: `accountEmail`. No product-specific required policies (global ones still apply).
+- Provisioner: `NotImplementedProvisioner`.

@@ -1,0 +1,150 @@
+import { z } from 'zod';
+
+/**
+ * Boot configuration from environment variables, validated with zod. Invalid or missing settings
+ * fail fast at startup. There are no default secrets: every secret must be provided explicitly.
+ */
+const bool = z.enum(['true', 'false', '1', '0']).transform((v) => v === 'true' || v === '1');
+
+/** Same boolean semantics as the schema, for scripts that read a single variable (e.g. migrate). */
+export function parseBoolEnv(v: string | undefined): boolean {
+  return v === 'true' || v === '1';
+}
+const csv = z.string().transform((s) =>
+  s
+    .split(',')
+    .map((x) => x.trim())
+    .filter(Boolean),
+);
+const int = (def: number, min: number, max: number) => z.coerce.number().int().min(min).max(max).default(def);
+const httpsUrl = z
+  .string()
+  .url()
+  .refine((u) => u.startsWith('https://'), 'must be an https URL');
+
+const schema = z
+  .object({
+    NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
+    HOST: z.string().default('0.0.0.0'),
+    PORT: int(8080, 1, 65535),
+    LOG_LEVEL: z.enum(['debug', 'info', 'warn', 'error']).default('info'),
+
+    STORAGE: z.enum(['memory', 'postgres']).default('memory'),
+    DATABASE_URL: z.string().url().optional(),
+    DATABASE_SSL: bool.default(false),
+
+    AUTH_MODE: z.enum(['token', 'jwt']).default('token'),
+    JWT_ISSUER: z.string().optional(),
+    JWT_AUDIENCE: z.string().optional(),
+    JWT_JWKS_URL: httpsUrl.optional(),
+    JWT_ROLE_CLAIM: z.string().default('role'),
+    DEV_BOOTSTRAP_AGENTS: bool.default(false),
+
+    PAYMENT_PROVIDER: z.enum(['fake', 'kaia-pay']).default('fake'),
+    KAIA_PAY_BASE_URL: httpsUrl.optional(),
+    KAIA_PAY_API_KEY: z
+      .string()
+      .regex(/^pbk_(live|test)_[A-Za-z0-9_-]{8,}$/, 'must look like pbk_live_… or pbk_test_…')
+      .optional(),
+    KAIA_PAY_WEBHOOK_SECRET: z.string().min(16).optional(),
+    KAIA_PAY_WEBHOOK_SECRET_PREVIOUS: z.string().min(16).optional(),
+    KAIA_PAY_WEBHOOK_TOLERANCE_SECONDS: int(300, 30, 900),
+    KAIA_PAY_QR_DURATION_MINUTES: z.coerce.number().int().min(1).max(999).optional(),
+    KAIA_PAY_MERCHANT_DISPLAY_NAME: z.string().max(20).optional(),
+    /** Optional OAuth MCP endpoint (documentation only; the backend uses REST). */
+    KAIA_PAY_MCP_URL: httpsUrl.optional(),
+    WEBHOOK_PATH: z
+      .string()
+      .regex(/^\/[a-z0-9/_-]+$/)
+      .default('/webhooks/payments/kaia-pay'),
+
+    PRICE_SOURCE: z.enum(['file', 'db']).default('file'),
+    PRICE_TABLE_FILE: z.string().optional(),
+
+    QUOTE_VALIDITY_HOURS: int(24, 1, 720),
+    CAP_MAX_QUANTITY: int(50, 1, 100_000),
+    CAP_MAX_AMOUNT_MINOR: int(100_000, 1, Number.MAX_SAFE_INTEGER),
+    REPLY_WINDOW_HOURS: int(24, 1, 168),
+    PROVIDER_LIMITS_CACHE_SECONDS: int(30, 0, 600),
+    RETENTION_DAYS: int(365, 30, 3650),
+    DEFAULT_LOCALE: z
+      .string()
+      .regex(/^[a-z]{2}(-[A-Z]{2})?$/)
+      .default('es'),
+
+    RATE_LIMIT_PER_MINUTE: int(60, 1, 10_000),
+    MCP_MAX_BODY_BYTES: int(256 * 1024, 1024, 4 * 1024 * 1024),
+    WEBHOOK_MAX_BODY_BYTES: int(64 * 1024, 1024, 1024 * 1024),
+
+    KB_MIN_CONFIDENCE: z.coerce.number().gt(0).max(1).default(0.3),
+    KB_REQUIRED_POLICY_KEYS: csv.default(['refunds', 'quote-validity']),
+    KB_SEED_EXAMPLES: bool.default(false),
+    EMBEDDINGS_PROVIDER: z.enum(['hashing', 'openai-compatible']).default('hashing'),
+    EMBEDDINGS_BASE_URL: httpsUrl.optional(),
+    EMBEDDINGS_API_KEY: z.string().min(8).optional(),
+    EMBEDDINGS_MODEL: z.string().optional(),
+    EMBEDDINGS_DIM: int(256, 8, 4096),
+
+    DNS_RESOLVER: z.enum(['node', 'offline']).default('node'),
+    WORKSPACE_EXISTING_TENANT_MX_SUFFIXES: csv.default([]),
+  })
+  .superRefine((c, ctx) => {
+    const req = (cond: boolean, path: string, message: string) => {
+      if (!cond) ctx.addIssue({ code: 'custom', path: [path], message });
+    };
+    const prod = c.NODE_ENV === 'production';
+    if (c.STORAGE === 'postgres') req(!!c.DATABASE_URL, 'DATABASE_URL', 'required when STORAGE=postgres');
+    if (prod) {
+      req(c.STORAGE === 'postgres', 'STORAGE', 'production requires STORAGE=postgres');
+      req(
+        c.PAYMENT_PROVIDER !== 'fake',
+        'PAYMENT_PROVIDER',
+        'the fake payment provider is not allowed in production',
+      );
+      req(!c.DEV_BOOTSTRAP_AGENTS, 'DEV_BOOTSTRAP_AGENTS', 'not allowed in production');
+      req(!c.KB_SEED_EXAMPLES, 'KB_SEED_EXAMPLES', 'example corpus must not be seeded in production');
+      req(c.DNS_RESOLVER === 'node', 'DNS_RESOLVER', 'the offline dev resolver is not allowed in production');
+      req(
+        c.PRICE_SOURCE === 'db' || !!c.PRICE_TABLE_FILE,
+        'PRICE_TABLE_FILE',
+        'production requires PRICE_SOURCE=db or an explicit PRICE_TABLE_FILE',
+      );
+    }
+    if (c.PAYMENT_PROVIDER === 'kaia-pay') {
+      req(!!c.KAIA_PAY_BASE_URL, 'KAIA_PAY_BASE_URL', 'required when PAYMENT_PROVIDER=kaia-pay');
+      req(!!c.KAIA_PAY_API_KEY, 'KAIA_PAY_API_KEY', 'required when PAYMENT_PROVIDER=kaia-pay');
+      req(!!c.KAIA_PAY_WEBHOOK_SECRET, 'KAIA_PAY_WEBHOOK_SECRET', 'required when PAYMENT_PROVIDER=kaia-pay');
+    }
+    if (c.PRICE_SOURCE === 'db')
+      req(c.STORAGE === 'postgres', 'PRICE_SOURCE', 'PRICE_SOURCE=db requires STORAGE=postgres');
+    if (c.AUTH_MODE === 'jwt') {
+      req(!!c.JWT_ISSUER, 'JWT_ISSUER', 'required when AUTH_MODE=jwt');
+      req(!!c.JWT_AUDIENCE, 'JWT_AUDIENCE', 'required when AUTH_MODE=jwt');
+      req(!!c.JWT_JWKS_URL, 'JWT_JWKS_URL', 'required when AUTH_MODE=jwt');
+    }
+    if (c.EMBEDDINGS_PROVIDER === 'openai-compatible') {
+      req(!!c.EMBEDDINGS_BASE_URL, 'EMBEDDINGS_BASE_URL', 'required for openai-compatible embeddings');
+      req(!!c.EMBEDDINGS_API_KEY, 'EMBEDDINGS_API_KEY', 'required for openai-compatible embeddings');
+      req(!!c.EMBEDDINGS_MODEL, 'EMBEDDINGS_MODEL', 'required for openai-compatible embeddings');
+    }
+    if (c.STORAGE === 'postgres')
+      req(
+        c.EMBEDDINGS_DIM === 256,
+        'EMBEDDINGS_DIM',
+        'the pgvector column is vector(256); add a migration to change it',
+      );
+  });
+
+export type Config = z.infer<typeof schema>;
+
+export class ConfigError extends Error {}
+
+/** Parses configuration; error messages name the variables but never echo their values. */
+export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
+  const r = schema.safeParse(env);
+  if (!r.success) {
+    const lines = r.error.issues.map((i) => `  - ${i.path.join('.')}: ${i.message}`);
+    throw new ConfigError(`Invalid configuration:\n${lines.join('\n')}`);
+  }
+  return r.data;
+}

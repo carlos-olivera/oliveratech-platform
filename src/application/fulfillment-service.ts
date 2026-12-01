@@ -1,0 +1,128 @@
+import { DomainError } from '../domain/errors.js';
+import type { Order } from '../domain/model.js';
+import { type AppContext, createBoardTask } from './context.js';
+import { loadOrder, transitionOrder } from './orders.js';
+
+const CONFIRMABLE_STATES: readonly Order['state'][] = ['quoted', 'charge_issued', 'paid'];
+
+/**
+ * Double confirmation of provisioning data and code-driven provisioning. Provisioning runs only
+ * after `paid` (verified webhook) AND confirmed data; failures escalate and are never auto-retried.
+ */
+export class FulfillmentService {
+  constructor(private readonly ctx: AppContext) {}
+
+  /**
+   * Records the customer's double confirmation: the values as first stated and the values the
+   * customer confirmed when read back must match exactly (after normalization), satisfy the
+   * product schema and match the facts used for eligibility.
+   */
+  async confirmProvisioningData(input: {
+    orderId: string;
+    values: Record<string, string>;
+    readBackValues: Record<string, string>;
+    threadId: string | null;
+    agentId: string;
+  }) {
+    const { repos, clock } = this.ctx;
+    const order = await loadOrder(repos, input.orderId);
+    if (!CONFIRMABLE_STATES.includes(order.state)) {
+      throw new DomainError('conflict', `Provisioning data cannot be confirmed in state ${order.state}`);
+    }
+    const plugin = this.ctx.products.get(order.productType);
+    const problems: string[] = [];
+    const confirmed: Record<string, string> = {};
+    const allowed = new Set(plugin.confirmationFields.map((f) => f.name));
+    for (const k of [...Object.keys(input.values), ...Object.keys(input.readBackValues)]) {
+      if (!allowed.has(k)) problems.push(`unexpected_field:${k}`);
+    }
+    for (const field of plugin.confirmationFields) {
+      const norm = field.normalize ?? ((v: string) => v.trim());
+      const first = input.values[field.name];
+      const second = input.readBackValues[field.name];
+      if (first === undefined || second === undefined) {
+        problems.push(`missing:${field.name}`);
+        continue;
+      }
+      if (norm(first) !== norm(second)) {
+        problems.push(`readback_mismatch:${field.name}`);
+        continue;
+      }
+      const parsed = field.schema.safeParse(norm(first));
+      if (!parsed.success) {
+        problems.push(`invalid:${field.name}`);
+        continue;
+      }
+      if (field.mustMatchFact) {
+        const fact = order.facts[field.mustMatchFact];
+        if (typeof fact !== 'string' || norm(fact) !== parsed.data)
+          problems.push(`fact_mismatch:${field.name}`);
+      }
+      confirmed[field.name] = parsed.data;
+    }
+    if (problems.length === 0 && plugin.validateConfirmation) {
+      problems.push(...plugin.validateConfirmation(confirmed, order.facts));
+    }
+    if (problems.length > 0) {
+      throw new DomainError('confirmation_mismatch', 'Provisioning data not confirmed', { problems });
+    }
+    await repos.orders.setConfirmation(
+      order.id,
+      { values: confirmed, confirmedAt: clock.now(), recordedBy: input.agentId, threadId: input.threadId },
+      clock.now(),
+    );
+    const after = await this.advance(order.id);
+    return { orderId: order.id, confirmedFields: Object.keys(confirmed), state: after.state };
+  }
+
+  /** Moves a paid order forward when its preconditions hold. Idempotent; safe to call repeatedly. */
+  async advance(orderId: string): Promise<Order> {
+    const { repos, clock } = this.ctx;
+    let order = await loadOrder(repos, orderId);
+    if (order.state === 'paid' && order.confirmation) {
+      order = await this.ctx.tx.run((tx) => transitionOrder(tx, order, 'data_confirmed', clock.now()));
+    }
+    if (order.state !== 'data_confirmed') return order;
+
+    // Claim provisioning with a guarded transition so it can only start once.
+    order = await this.ctx.tx.run((tx) => transitionOrder(tx, order, 'provisioning', clock.now()));
+    const plugin = this.ctx.products.get(order.productType);
+    let outcome;
+    try {
+      outcome = await plugin.provisioner.provision({
+        order,
+        confirmed: order.confirmation?.values ?? {},
+        idempotencyKey: `prov-${order.id}`,
+      });
+    } catch (e) {
+      this.ctx.logger.error('provisioner threw', { orderId: order.id, err: e });
+      outcome = { status: 'failed' as const, reason: 'provisioner_exception' };
+    }
+    const now = clock.now();
+    return this.ctx.tx.run(async (tx) => {
+      if (outcome.status === 'succeeded') {
+        await tx.orders.setProvisioningResult(
+          order.id,
+          { status: 'succeeded', externalRef: outcome.externalRef, reason: null, at: now },
+          now,
+        );
+        await tx.leads.update(order.leadId, { stage: 'won', lastActivityAt: now });
+        return transitionOrder(tx, order, 'active', now);
+      }
+      await tx.orders.setProvisioningResult(
+        order.id,
+        { status: 'failed', externalRef: null, reason: outcome.reason, at: now },
+        now,
+      );
+      const failed = await transitionOrder(tx, order, 'failed', now);
+      await createBoardTask(tx, this.ctx, {
+        kind: 'provisioning_failure',
+        reason: outcome.reason,
+        orderId: order.id,
+        leadId: order.leadId,
+        createdBy: 'system:fulfillment',
+      });
+      return failed;
+    });
+  }
+}

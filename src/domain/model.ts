@@ -1,0 +1,336 @@
+import type { OrderState } from './order/state-machine.js';
+
+/** Core entities shared by all adapters. Timestamps are `Date`; money is integer minor units. */
+
+export type Channel = 'whatsapp' | 'web_chat' | 'web_voice' | 'email' | 'phone' | 'other';
+export const CHANNELS: readonly Channel[] = ['whatsapp', 'web_chat', 'web_voice', 'email', 'phone', 'other'];
+
+export const LEAD_STAGES = ['new', 'contacted', 'qualified', 'quoted', 'won', 'lost'] as const;
+export type LeadStage = (typeof LEAD_STAGES)[number];
+
+export interface Lead {
+  id: string;
+  /** Minimal PII: a display name the customer chose to give (optional). */
+  displayName: string | null;
+  /** Channel handle used to reply (e.g. a WhatsApp number). PII — never logged. */
+  contactChannel: Channel;
+  contactHandle: string | null;
+  stage: LeadStage;
+  locale: string;
+  createdAt: Date;
+  lastActivityAt: Date;
+  /** Set when the data subject was erased (pseudonymous row kept for order/ledger references). */
+  erasedAt?: Date | null;
+}
+
+export const CONSENT_PURPOSES = ['transactional', 'marketing', 'data_processing'] as const;
+export type ConsentPurpose = (typeof CONSENT_PURPOSES)[number];
+
+export interface Consent {
+  id: string;
+  leadId: string;
+  purpose: ConsentPurpose;
+  granted: boolean;
+  source: string;
+  evidenceRef: string | null;
+  recordedBy: string;
+  recordedAt: Date;
+}
+
+export interface Thread {
+  id: string;
+  leadId: string;
+  channel: Channel;
+  initiatedBy: 'customer' | 'business';
+  lastInboundAt: Date | null;
+  createdAt: Date;
+}
+
+export interface Interaction {
+  id: string;
+  threadId: string;
+  leadId: string;
+  direction: 'inbound' | 'outbound' | 'internal_note';
+  summary: string;
+  agentId: string;
+  at: Date;
+  /**
+   * True only for inbound messages logged by a trusted channel bridge. Agent-logged "inbound"
+   * entries are kept as notes but never open reply windows or serve as consent evidence.
+   */
+  verified?: boolean;
+}
+
+export interface FollowUp {
+  id: string;
+  leadId: string;
+  dueAt: Date;
+  reason: string;
+  status: 'pending' | 'done' | 'cancelled';
+  createdBy: string;
+  createdAt: Date;
+}
+
+export const CASE_CATEGORIES = [
+  'technical',
+  'billing',
+  'refund_request',
+  'legal',
+  'complaint',
+  'other',
+] as const;
+export type CaseCategory = (typeof CASE_CATEGORIES)[number];
+export const CASE_STATUSES = ['open', 'pending_customer', 'resolved', 'escalated'] as const;
+export type CaseStatus = (typeof CASE_STATUSES)[number];
+
+export interface SupportCase {
+  id: string;
+  leadId: string;
+  orderId: string | null;
+  category: CaseCategory;
+  status: CaseStatus;
+  summary: string;
+  involvesMoneyOrLegal: boolean;
+  createdBy: string;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export const BOARD_TASK_KINDS = [
+  'escalation',
+  'invoice_due',
+  'draft_approval',
+  'cap_review',
+  'payment_review',
+  'provisioning_failure',
+  'settlement_alert',
+  'merchant_status',
+] as const;
+export type BoardTaskKind = (typeof BOARD_TASK_KINDS)[number];
+
+/** Work items for the human board: escalations, invoice-due alerts, approvals, reviews. */
+export interface BoardTask {
+  id: string;
+  kind: BoardTaskKind;
+  reason: string;
+  orderId: string | null;
+  leadId: string | null;
+  refs: Record<string, string>;
+  status: 'open' | 'resolved';
+  createdBy: string;
+  createdAt: Date;
+  resolvedAt: Date | null;
+  resolvedBy: string | null;
+}
+
+export interface PolicyRef {
+  docId: string;
+  version: number;
+  contentHash: string;
+}
+
+export interface Order {
+  id: string;
+  leadId: string;
+  productType: string;
+  sku: string;
+  operation: 'new' | 'renewal';
+  quantity: number;
+  termMonths: number | null;
+  /** Customer-provided facts validated by the product plugin schema (e.g. domain). */
+  facts: Record<string, unknown>;
+  state: OrderState;
+  holdReason: string | null;
+  currentQuoteId: string | null;
+  /** Policy versions the customer explicitly accepted before charging. */
+  acceptedPolicies: PolicyRef[] | null;
+  acceptedAt: Date | null;
+  confirmation: ProvisioningConfirmation | null;
+  provisioningResult: ProvisioningResultRecord | null;
+  createdBy: string;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface ProvisioningConfirmation {
+  values: Record<string, string>;
+  confirmedAt: Date;
+  recordedBy: string;
+  threadId: string | null;
+}
+
+export interface ProvisioningResultRecord {
+  status: 'succeeded' | 'failed';
+  externalRef: string | null;
+  reason: string | null;
+  at: Date;
+}
+
+export interface FxApplied {
+  from: string;
+  to: string;
+  rateMicros: string;
+  bufferBps: number;
+}
+
+export interface Quote {
+  id: string;
+  orderId: string;
+  productType: string;
+  sku: string;
+  quantity: number;
+  termMonths: number | null;
+  /** Billable units = quantity × term (if priced per month) — computed by code. */
+  billableUnits: number;
+  listUnitPriceMinor: number;
+  listCurrency: string;
+  fx: FxApplied | null;
+  amountMinor: number;
+  currency: string;
+  priceTableVersion: string;
+  policyRefs: PolicyRef[];
+  validUntil: Date;
+  createdAt: Date;
+}
+
+export type ChargeStatus =
+  | 'creating'
+  | 'qr_issued'
+  | 'paid'
+  | 'expired'
+  | 'cancel_requested'
+  | 'cancelled'
+  | 'failed'
+  | 'rejected_mismatch';
+
+export interface Charge {
+  id: string;
+  quoteId: string;
+  orderId: string;
+  provider: string;
+  idempotencyKey: string;
+  amountMinor: number;
+  currency: string;
+  status: ChargeStatus;
+  providerChargeId: string | null;
+  providerReference: string | null;
+  expiresAt: Date | null;
+  /** Exactly as returned by the provider — never constructed or rewritten by us. */
+  qr: ChargeQr | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface ChargeQr {
+  payload: string | null;
+  imagePngBase64: string | null;
+  imageUrl: string | null;
+  pageUrl: string | null;
+}
+
+export type PaymentEventStatus = 'pending' | 'processed' | 'ignored' | 'rejected';
+
+export interface PaymentEventRecord {
+  id: string;
+  provider: string;
+  eventId: string;
+  eventType: string;
+  /** Minimized projection of the provider payload (no payer data). */
+  data: Record<string, unknown>;
+  signedAt: Date;
+  receivedAt: Date;
+  status: PaymentEventStatus;
+  outcome: string | null;
+  processedAt: Date | null;
+}
+
+/**
+ * - payment_received: GROSS amount of a verified `charge.paid` event (no commission, no net).
+ * - settlement_reported: provider-reported dispersion (gross/commission/net/count in refs); amount = net.
+ * - reversal: correcting entry written by code (board CLI), referencing the reversed entry.
+ */
+export type LedgerEntryKind = 'payment_received' | 'settlement_reported' | 'reversal';
+
+export interface LedgerEntryInput {
+  kind: LedgerEntryKind;
+  orderId: string | null;
+  amountMinor: number;
+  currency: string;
+  /** Provider and reference fields, event id, paid timestamp, late flag … (no PII). */
+  refs: Record<string, string | number | boolean | null>;
+  reversesEntryId: string | null;
+  memo: string;
+  createdBy: string;
+}
+
+export interface LedgerEntry extends LedgerEntryInput {
+  id: string;
+  seq: number;
+  at: Date;
+  prevHash: string;
+  entryHash: string;
+}
+
+export type OutboundKind = 'reply' | 'transactional' | 'marketing' | 'first_contact' | 'paid_ad';
+export type OutboxStatus = 'sent' | 'pending_approval' | 'approved' | 'rejected' | 'blocked';
+
+export interface OutboxMessage {
+  id: string;
+  leadId: string;
+  threadId: string | null;
+  channel: Channel;
+  kind: OutboundKind;
+  templateId: string | null;
+  orderId: string | null;
+  body: string;
+  band: 'auto' | 'draft_for_approval' | 'never';
+  reasons: string[];
+  status: OutboxStatus;
+  createdBy: string;
+  createdAt: Date;
+  decidedBy: string | null;
+  decidedAt: Date | null;
+}
+
+/**
+ * `channel_gateway` is NOT an LLM agent: it is the deterministic channel bridge (e.g. the WhatsApp or
+ * web-chat webhook receiver) and the only identity whose inbound messages count as verified.
+ */
+export type AgentRole =
+  'attention' | 'sales' | 'support' | 'marketing' | 'finance_supervisor' | 'ceo' | 'qa' | 'channel_gateway';
+export const AGENT_ROLES: readonly AgentRole[] = [
+  'attention',
+  'sales',
+  'support',
+  'marketing',
+  'finance_supervisor',
+  'ceo',
+  'qa',
+  'channel_gateway',
+];
+
+/** Roles whose identity is a trusted, non-LLM channel bridge. */
+export const TRUSTED_CHANNEL_ROLES: readonly AgentRole[] = ['channel_gateway'];
+
+export interface AgentIdentity {
+  agentId: string;
+  role: AgentRole;
+}
+
+export interface AgentRecord extends AgentIdentity {
+  name: string;
+  tokenHash: string;
+  active: boolean;
+  createdAt: Date;
+}
+
+export interface AuditRecord {
+  at: Date;
+  agentId: string;
+  role: string;
+  tool: string;
+  outcome: 'ok' | 'denied' | 'invalid' | 'error' | 'rate_limited';
+  errorCode: string | null;
+  correlationId: string;
+  durationMs: number;
+}
