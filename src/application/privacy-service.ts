@@ -1,0 +1,81 @@
+import { notFound } from '../domain/errors.js';
+import { TERMINAL_STATES } from '../domain/order/state-machine.js';
+import type { AppContext } from './context.js';
+import type { CrmService } from './crm-service.js';
+
+/**
+ * Data-subject rights and retention. Erasure removes conversational data and PII; orders and the
+ * ledger keep non-PII references (ids, amounts) needed for accounting obligations.
+ */
+export class PrivacyService {
+  constructor(
+    private readonly ctx: AppContext,
+    private readonly crm: CrmService,
+  ) {}
+
+  async exportSubject(leadId: string) {
+    const { repos } = this.ctx;
+    const lead = await repos.leads.get(leadId);
+    if (!lead) throw notFound('Lead', leadId);
+    return {
+      lead,
+      consents: await repos.consents.listForLead(leadId),
+      threads: await repos.threads.listForLead(leadId),
+      interactions: await repos.interactions.listForLead(leadId),
+      followUps: await repos.followUps.listForLead(leadId),
+      cases: await repos.cases.listForLead(leadId),
+      orders: await repos.orders.listForLead(leadId),
+    };
+  }
+
+  /** Board-only erasure (CLI). Returns what was done. */
+  async eraseSubject(leadId: string) {
+    const { repos, clock } = this.ctx;
+    const lead = await repos.leads.get(leadId);
+    if (!lead) throw notFound('Lead', leadId);
+    const orders = await repos.orders.listForLead(leadId);
+    await this.ctx.tx.run(async (tx) => {
+      await tx.interactions.deleteForLead(leadId);
+      await tx.threads.deleteForLead(leadId);
+      await tx.followUps.deleteForLead(leadId);
+      await tx.outbox.deleteForLead(leadId);
+      await tx.boardTasks.redactForLead(leadId); // before cases are deleted (case-linked tasks)
+      await tx.cases.deleteForLead(leadId);
+      for (const o of orders) await tx.orders.redactPersonalData(o.id, clock.now());
+      // Consents (source/evidence and any marketing opt-in) go with the subject in every case; an
+      // erased subject can never be contacted again (no handle) and must not block future purges.
+      await tx.consents.deleteForLead(leadId);
+      if (orders.length === 0) {
+        await tx.leads.delete(leadId);
+      } else {
+        // Keep a pseudonymous lead row so orders/ledger references stay valid; mark it erased so the
+        // retention purge does not pick it up again.
+        await tx.leads.update(leadId, { displayName: null, contactHandle: null });
+        await tx.leads.markErased(leadId, clock.now());
+      }
+    });
+    return { leadId, deleted: orders.length === 0, ordersRedacted: orders.length };
+  }
+
+  /**
+   * Retention purge: leads inactive beyond the retention window, without current marketing
+   * consent and without open (non-terminal) orders, are erased.
+   */
+  async purge(opts: { dryRun: boolean }) {
+    const { repos, clock, rules } = this.ctx;
+    const cutoff = new Date(clock.now().getTime() - rules.retentionDays * 86_400_000);
+    const candidates = await repos.leads.listInactiveSince(cutoff);
+    const purged: string[] = [];
+    for (const lead of candidates) {
+      if (await this.crm.hasConsent(lead.id, 'marketing')) continue;
+      const orders = await repos.orders.listForLead(lead.id);
+      const openOrder = orders.some(
+        (o) => !TERMINAL_STATES.includes(o.state) && o.state !== 'expired' && o.state !== 'failed',
+      );
+      if (openOrder) continue;
+      if (!opts.dryRun) await this.eraseSubject(lead.id);
+      purged.push(lead.id);
+    }
+    return { cutoff: cutoff.toISOString(), dryRun: opts.dryRun, count: purged.length, leadIds: purged };
+  }
+}

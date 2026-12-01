@@ -1,0 +1,16 @@
+{
+  "_notice": "EXAMPLE / FICTITIOUS figures for development and tests only. Not real prices of any business. Real price tables are deployment config (PRICE_TABLE_FILE outside git, or `pnpm board load-prices`).",
+  "version": "example-2026-01",
+  "chargeCurrency": "BOB",
+  "fx": [{ "from": "USD", "to": "BOB", "rate": "7.000000", "bufferBps": 250 }],
+  "prices": [
+    { "productType": "workspace", "sku": "ws-starter", "currency": "USD", "unitPriceMinor": 111 },
+    { "productType": "workspace", "sku": "ws-standard", "currency": "USD", "unitPriceMinor": 222 },
+    { "productType": "virtual-card", "sku": "vc-load-tier-a", "currency": "BOB", "unitPriceMinor": 3333 },
+    { "productType": "virtual-card", "sku": "vc-load-tier-b", "currency": "BOB", "unitPriceMinor": 4444 },
+    { "productType": "mobile-topup", "sku": "topup-small", "currency": "BOB", "unitPriceMinor": 1111 },
+    { "productType": "mobile-topup", "sku": "topup-medium", "currency": "BOB", "unitPriceMinor": 2222 },
+    { "productType": "software-subscription", "sku": "sw-monthly", "currency": "USD", "unitPriceMinor": 123 },
+    { "productType": "software-subscription", "sku": "sw-annual", "currency": "USD", "unitPriceMinor": 123 }
+  ]
+}

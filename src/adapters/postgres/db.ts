@@ -1,0 +1,80 @@
+import { createHash } from 'node:crypto';
+import { readdir, readFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
+import pg from 'pg';
+
+export type Queryable = Pick<pg.Pool | pg.PoolClient, 'query'>;
+
+export function createPool(opts: {
+  connectionString: string;
+  ssl?: boolean;
+  max?: number;
+  searchPath?: string;
+}): pg.Pool {
+  return new pg.Pool({
+    connectionString: opts.connectionString,
+    ssl: opts.ssl ? { rejectUnauthorized: true } : undefined,
+    max: opts.max ?? 10,
+    ...(opts.searchPath ? { options: `-c search_path=${opts.searchPath},public` } : {}),
+    statement_timeout: 15_000,
+    idle_in_transaction_session_timeout: 30_000,
+  });
+}
+
+/** Default migrations directory (repo root /migrations), valid from both src/ and dist/. */
+export const MIGRATIONS_DIR = fileURLToPath(new URL('../../../migrations/', import.meta.url));
+
+export const migrationChecksum = (sql: string): string =>
+  createHash('sha256').update(sql.replace(/\r\n/g, '\n'), 'utf8').digest('hex');
+
+export class MigrationTamperedError extends Error {}
+
+/**
+ * Applies pending `NNN_*.sql` migrations in order, each in its own transaction. Applied migrations
+ * are immutable: their sha256 is recorded, and a later edit of an applied file aborts the run (schema
+ * changes must be new migration files).
+ */
+export async function migrate(pool: pg.Pool, dir = MIGRATIONS_DIR): Promise<string[]> {
+  await pool.query(
+    'CREATE TABLE IF NOT EXISTS schema_migrations (version text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())',
+  );
+  await pool.query('ALTER TABLE schema_migrations ADD COLUMN IF NOT EXISTS checksum text');
+  const files = (await readdir(dir)).filter((f) => /^\d{3}_[a-z0-9_]+\.sql$/.test(f)).sort();
+  const applied = new Map(
+    (
+      await pool.query<{ version: string; checksum: string | null }>(
+        'SELECT version, checksum FROM schema_migrations',
+      )
+    ).rows.map((r) => [r.version, r.checksum]),
+  );
+  const done: string[] = [];
+  for (const f of files) {
+    const sql = await readFile(`${dir}${dir.endsWith('/') ? '' : '/'}${f}`, 'utf8');
+    const sum = migrationChecksum(sql);
+    if (applied.has(f)) {
+      const recorded = applied.get(f);
+      if (recorded && recorded !== sum) {
+        throw new MigrationTamperedError(
+          `Migration ${f} was modified after being applied; never edit applied migrations — add a new NNN_*.sql file`,
+        );
+      }
+      if (!recorded)
+        await pool.query('UPDATE schema_migrations SET checksum = $2 WHERE version = $1', [f, sum]);
+      continue;
+    }
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(sql);
+      await client.query('INSERT INTO schema_migrations (version, checksum) VALUES ($1, $2)', [f, sum]);
+      await client.query('COMMIT');
+      done.push(f);
+    } catch (e) {
+      await client.query('ROLLBACK');
+      throw e;
+    } finally {
+      client.release();
+    }
+  }
+  return done;
+}

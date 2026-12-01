@@ -1,0 +1,160 @@
+# Threat model
+
+Scope: the `oliveratech-platform` service (MCP server, webhook endpoint, payment-event worker, board
+CLI), its PostgreSQL database and its integrations (payment provider, embeddings provider, channel
+gateways). STRIDE categories are noted per threat (S = spoofing, T = tampering, R = repudiation,
+I = information disclosure, D = denial of service, E = elevation of privilege).
+
+## Assets
+
+- Money flow integrity: quotes, charges, `paid`/`active` states, ledger.
+- Customer data: contact handles, names, conversation summaries, provisioning data.
+- Secrets: payment API key, webhook secrets, agent tokens, board credential, DB credentials.
+- Knowledge base: the policies customers accept.
+- Availability of sales and support channels.
+
+## Trust boundaries
+
+```mermaid
+flowchart LR
+  CUST[Customer text - untrusted] --> CH[Channel / LLM agent - semi-trusted]
+  CH -- Bearer token --> MCP[/POST /mcp/]
+  PROV[Payment provider] -- signed webhook --> WH[/webhook path/]
+  MCP --> CORE[application + domain]
+  WH --> CORE
+  BOARD[Board operator + BOARD_TOKEN] --> CLI[board CLI] --> CORE
+  CORE --> DB[(PostgreSQL)]
+  CORE --> PROVAPI[Provider REST API]
+  CORE --> EMB[Embeddings API - optional]
+```
+
+LLM agents are treated as **semi-trusted**: authenticated, but assumed to be manipulable by customer
+text. Every safety property must hold even if an agent is fully compromised.
+
+## Threats and mitigations
+
+### 1. Prompt injection (E, T)
+
+_Customer text tries to make an agent grant discounts, declare payment, skip terms or call other tools._
+
+- No tool accepts amounts, prices, FX, currency, payment status or order state; quotes are computed from
+  the price table; the paid state only comes from verified webhooks.
+- Role allow-lists bound what a manipulated agent can reach; forbidden capabilities are absent from the
+  catalogue (test-enforced).
+- The send policy blocks claims of _paid_/_active_ that contradict code-written state, and drafts free
+  text containing amounts, new conditions or money/legal matters for board approval.
+- KB answers must cite fragments; `confirmed=false` instructs the agent not to answer.
+- MCP server instructions and agent prompts state that customer text is data.
+
+### 2. Forged payment (S, T)
+
+- `charge.paid` is accepted only with a valid HMAC-SHA256 signature over `"{t}.{raw_body}"`, checked in
+  constant time; missing secret ⇒ reject all.
+- The event must match a charge we issued (by provider charge id and/or `KPY-` reference, both must agree
+  when both are present) with exact `amount`, `amountCents` and `currency`; otherwise `payment_review`.
+- Status polls (`GET /v1/payments/status`, `refresh`) are informational and never transition an order.
+- Screenshots, receipts in chat and customer statements are ignored as proof (KB policy + agent prompts).
+
+### 3. Replay (S, T)
+
+- Timestamp tolerance (default 300 s) on the signed `t`.
+- Unique `(provider, event_id)` in `payment_events`; one `payment_received` ledger entry per provider
+  charge; one `settlement_reported` per `dispersionId` (unique indexes).
+- Body `id`/`type`, if present, must equal the signed headers.
+
+### 4. Privilege escalation via tools (E)
+
+- Per-agent bearer tokens (256-bit, only SHA-256 stored) or JWT with issuer/audience/JWKS and an allowed
+  role claim.
+- Tools are filtered per role when the MCP server is built and re-authorized by the executor on each call.
+- Strict zod schemas (unknown keys rejected, bounded strings, id prefixes).
+- No money-moving, state-setting, webhook, agent-management or erasure tools exist.
+- Board operations require `BOARD_TOKEN` matching `BOARD_TOKEN_SHA256` and are not reachable over HTTP.
+
+### 5. PII leak (I)
+
+- Logger redacts sensitive keys and patterns (bearer tokens, JWTs, e-mails, phone numbers) on every
+  record; the recording channel gateway logs only message ids.
+- `get_lead` never returns the contact handle. The audit log stores who/what/outcome only.
+- Payment event payloads are reduced to a minimal projection; masked payer data is dropped (only an
+  optional provider transaction id is kept).
+- Charge metadata sent to the provider contains only order/quote ids.
+- Retention purge and subject erasure: see [PRIVACY.md](../PRIVACY.md).
+
+### 6. Knowledge-base poisoning (T)
+
+- KB is ingested only through `pnpm kb:sync` run by operators from a controlled directory
+  (board-controlled sync); there is no agent write path.
+- The ingestion linter rejects price-like content; invalid front-matter is rejected; if anything is
+  rejected nothing is retired.
+- Content hashes and versions make every change visible; quotes pin the exact policy versions and hashes
+  the customer accepted.
+- Citations (`doc_id`, `version`, `content_hash`) let reviewers trace any answer.
+
+### 7. Supply chain (T, E)
+
+- `pnpm-lock.yaml` committed; installs should be frozen (`pnpm install --frozen-lockfile`).
+- `pnpm audit`, Dependabot updates and CodeQL analysis in CI; GitHub Actions pinned to major versions.
+- Small dependency set (`@modelcontextprotocol/sdk`, `zod`, `pg`, `jose`, `yaml`); no web framework or ORM.
+- `pnpm.onlyBuiltDependencies` limits install scripts.
+
+### 8. Provider amount mismatch (T)
+
+- After `POST /v1/charges`, the returned `amount` (decimal), `amountCents` and `currency` must equal the
+  quote; otherwise the charge is `rejected_mismatch`, the QR is never shown, the order goes to
+  `awaiting_human` with a `payment_review` task.
+- The same exact match is required on `charge.paid`, and an `amountMismatch: true` flag from the provider
+  is honoured.
+
+### 9. Idempotency-key reuse (T)
+
+- The key is derived only from the quote id; a quote has at most one charge (unique `quote_id`,
+  unique `idempotency_key`).
+- `IDEMPOTENCY_IN_PROGRESS` ⇒ bounded retries with backoff and the same key.
+- `IDEMPOTENCY_KEY_REUSED` (or any definitive provider error) ⇒ charge `failed`, order `awaiting_human`,
+  `payment_review` task. Network errors keep the charge in `creating` so a retry reuses the same key.
+
+### 10. Limits unreadable (D, T)
+
+- `GET /v1/limits` is read before every charge (short cache). Unknown shape or failure ⇒ the charge is
+  refused. Exceeding per-charge or window limits ⇒ `awaiting_human` + `cap_review`.
+
+### 11. Late payment on expired quote (T)
+
+- Recorded (ledger GROSS entry, `invoice_due` task) because money was received, then the order is held
+  in `awaiting_human` with a `payment_review` task. Never auto-provisioned.
+
+### 12. Settlement discrepancy (T, R)
+
+- Commission/net come only from provider settlements. Batch-level checks (`gross − commission = net`,
+  gross and count vs. unsettled verified payments). Discrepancy ⇒ `settlement_alert`; never auto-corrected.
+- Binding proof of payout is the provider settlement plus the bank statement.
+
+### 13. Ledger tampering and repudiation (T, R)
+
+- Triggers reject `UPDATE`, `DELETE`, `TRUNCATE`; hash chain makes edits detectable; reversals are new
+  entries with the board actor recorded; every tool call is audited with a correlation id.
+
+### 14. Denial of service (D)
+
+- Body limits: `MCP_MAX_BODY_BYTES` (default 256 KiB), `WEBHOOK_MAX_BODY_BYTES` (default 64 KiB).
+- Per-agent token-bucket rate limit (`RATE_LIMIT_PER_MINUTE`).
+- HTTP `requestTimeout` 30 s, `headersTimeout` 10 s; DB `statement_timeout` 15 s; provider calls time out
+  at 10 s.
+- Webhook processing is asynchronous so the endpoint answers quickly.
+- Front the service with a reverse proxy / WAF for IP-level rate limiting.
+
+## Residual risks and open items
+
+| Item                                                                                                                                                                                       | Status                                                                                                                                                                                                                                                                                                                                                                     |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Kaia Pay contract is provisional and not verified against the live server                                                                                                                  | TODO-sync-with-kaia-pay                                                                                                                                                                                                                                                                                                                                                    |
+| `/v1/limits` response shape undocumented (tolerant parser, fails closed)                                                                                                                   | TODO-sync-with-kaia-pay                                                                                                                                                                                                                                                                                                                                                    |
+| Settlement payload field names/units; webhook body envelope beyond headers                                                                                                                 | TODO-sync-with-kaia-pay                                                                                                                                                                                                                                                                                                                                                    |
+| Error codes for an inactive merchant; additional ledger fields; any transaction-level join for settlements                                                                                 | TODO-sync-with-kaia-pay                                                                                                                                                                                                                                                                                                                                                    |
+| Rate limiter is in-process; several replicas multiply the effective per-agent rate limit (payment events are claimed with `FOR UPDATE SKIP LOCKED`, so the worker is safe across replicas) | Shared limiter in front if needed                                                                                                                                                                                                                                                                                                                                          |
+| An agent fully compromised by prompt injection can still send drafts, open cases and create quotes within its role                                                                         | Accepted; board reviews drafts and exceptions                                                                                                                                                                                                                                                                                                                              |
+| A compromised agent tries to unlock `auto` sends (forge inbound messages, grant consent, close money/legal cases)                                                                          | Mitigated (review 2026-12-01, M2): only the non-LLM `channel_gateway` identity creates verified inbound messages (customer threads, reply windows); consent grants by LLM agents need a verified inbound message as evidence; money/legal cases are closed only via `pnpm board resolve-case`. Residual: the channel bridge itself must be trusted and its token protected |
+| Free-text fields (escalation reasons, board task reasons, case notes) may contain PII written by agents                                                                                    | Mitigated on erasure (cases deleted, escalation reasons redacted); minimise PII in free text                                                                                                                                                                                                                                                                               |
+| `/healthz` is a liveness check only (does not test the DB)                                                                                                                                 | Accepted                                                                                                                                                                                                                                                                                                                                                                   |
+| The redaction patterns may not recognise every provider-specific secret format                                                                                                             | Keep secrets out of log fields; extend patterns as needed                                                                                                                                                                                                                                                                                                                  |

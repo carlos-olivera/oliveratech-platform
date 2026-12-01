@@ -1,0 +1,984 @@
+import type pg from 'pg';
+import { DomainError } from '../../domain/errors.js';
+import type { KbCandidate, KbChunk, KbDocument, KbSearchFilter } from '../../domain/kb/model.js';
+import { GENESIS_HASH, ledgerEntryHash } from '../../domain/ledger.js';
+import type {
+  BoardTask,
+  Charge,
+  Lead,
+  LedgerEntry,
+  LedgerEntryInput,
+  Order,
+  OutboxMessage,
+  PaymentEventRecord,
+  Quote,
+  SupportCase,
+} from '../../domain/model.js';
+import type { Repos, TransactionRunner } from '../../ports/repositories.js';
+import type { Queryable } from './db.js';
+
+/* eslint-disable @typescript-eslint/no-explicit-any -- row mappers convert untyped pg rows */
+type Row = Record<string, any>;
+
+const d = (v: unknown): Date => (v instanceof Date ? v : new Date(String(v)));
+const dn = (v: unknown): Date | null => (v === null || v === undefined ? null : d(v));
+const num = (v: unknown): number => Number(v);
+const j = (v: unknown) => JSON.stringify(v);
+/** pgvector returns NaN cosine distance for zero-norm vectors; never let NaN reach scoring. */
+const finite = (n: number) => (Number.isFinite(n) ? n : 0);
+
+function isUniqueViolation(e: unknown): boolean {
+  return typeof e === 'object' && e !== null && (e as { code?: string }).code === '23505';
+}
+
+const toLead = (r: Row): Lead => ({
+  id: r.id,
+  displayName: r.display_name,
+  contactChannel: r.contact_channel,
+  contactHandle: r.contact_handle,
+  stage: r.stage,
+  locale: r.locale,
+  createdAt: d(r.created_at),
+  lastActivityAt: d(r.last_activity_at),
+  erasedAt: dn(r.erased_at),
+});
+
+function reviveConfirmation(v: any): Order['confirmation'] {
+  return v ? { ...v, confirmedAt: d(v.confirmedAt) } : null;
+}
+function reviveProvisioning(v: any): Order['provisioningResult'] {
+  return v ? { ...v, at: d(v.at) } : null;
+}
+
+const toOrder = (r: Row): Order => ({
+  id: r.id,
+  leadId: r.lead_id,
+  productType: r.product_type,
+  sku: r.sku,
+  operation: r.operation,
+  quantity: r.quantity,
+  termMonths: r.term_months,
+  facts: r.facts,
+  state: r.state,
+  holdReason: r.hold_reason,
+  currentQuoteId: r.current_quote_id,
+  acceptedPolicies: r.accepted_policies,
+  acceptedAt: dn(r.accepted_at),
+  confirmation: reviveConfirmation(r.confirmation),
+  provisioningResult: reviveProvisioning(r.provisioning_result),
+  createdBy: r.created_by,
+  createdAt: d(r.created_at),
+  updatedAt: d(r.updated_at),
+});
+
+const toQuote = (r: Row): Quote => ({
+  id: r.id,
+  orderId: r.order_id,
+  productType: r.product_type,
+  sku: r.sku,
+  quantity: r.quantity,
+  termMonths: r.term_months,
+  billableUnits: r.billable_units,
+  listUnitPriceMinor: num(r.list_unit_price_minor),
+  listCurrency: r.list_currency,
+  fx: r.fx,
+  amountMinor: num(r.amount_minor),
+  currency: r.currency,
+  priceTableVersion: r.price_table_version,
+  policyRefs: r.policy_refs,
+  validUntil: d(r.valid_until),
+  createdAt: d(r.created_at),
+});
+
+const toCharge = (r: Row): Charge => ({
+  id: r.id,
+  quoteId: r.quote_id,
+  orderId: r.order_id,
+  provider: r.provider,
+  idempotencyKey: r.idempotency_key,
+  amountMinor: num(r.amount_minor),
+  currency: r.currency,
+  status: r.status,
+  providerChargeId: r.provider_charge_id,
+  providerReference: r.provider_reference,
+  expiresAt: dn(r.expires_at),
+  qr: r.qr,
+  createdAt: d(r.created_at),
+  updatedAt: d(r.updated_at),
+});
+
+const toLedger = (r: Row): LedgerEntry => ({
+  id: r.id,
+  seq: num(r.seq),
+  at: d(r.at),
+  kind: r.kind,
+  orderId: r.order_id,
+  amountMinor: num(r.amount_minor),
+  currency: r.currency,
+  refs: r.refs,
+  reversesEntryId: r.reverses_entry_id,
+  memo: r.memo,
+  createdBy: r.created_by,
+  prevHash: r.prev_hash,
+  entryHash: r.entry_hash,
+});
+
+const toTask = (r: Row): BoardTask => ({
+  id: r.id,
+  kind: r.kind,
+  reason: r.reason,
+  orderId: r.order_id,
+  leadId: r.lead_id,
+  refs: r.refs,
+  status: r.status,
+  createdBy: r.created_by,
+  createdAt: d(r.created_at),
+  resolvedAt: dn(r.resolved_at),
+  resolvedBy: r.resolved_by,
+});
+
+const toCase = (r: Row): SupportCase => ({
+  id: r.id,
+  leadId: r.lead_id,
+  orderId: r.order_id,
+  category: r.category,
+  status: r.status,
+  summary: r.summary,
+  involvesMoneyOrLegal: r.involves_money_or_legal,
+  createdBy: r.created_by,
+  createdAt: d(r.created_at),
+  updatedAt: d(r.updated_at),
+});
+
+const toOutbox = (r: Row): OutboxMessage => ({
+  id: r.id,
+  leadId: r.lead_id,
+  threadId: r.thread_id,
+  channel: r.channel,
+  kind: r.kind,
+  templateId: r.template_id,
+  orderId: r.order_id,
+  body: r.body,
+  band: r.band,
+  reasons: r.reasons,
+  status: r.status,
+  createdBy: r.created_by,
+  createdAt: d(r.created_at),
+  decidedBy: r.decided_by,
+  decidedAt: dn(r.decided_at),
+});
+
+const toEvent = (r: Row): PaymentEventRecord => ({
+  id: r.id,
+  provider: r.provider,
+  eventId: r.event_id,
+  eventType: r.event_type,
+  data: r.data,
+  signedAt: d(r.signed_at),
+  receivedAt: d(r.received_at),
+  status: r.status,
+  outcome: r.outcome,
+  processedAt: dn(r.processed_at),
+});
+
+const toKbDoc = (r: Row): KbDocument => ({
+  id: r.id,
+  docId: r.doc_id,
+  version: r.version,
+  kind: r.kind,
+  title: r.title,
+  locale: r.locale,
+  productType: r.product_type,
+  policyKey: r.policy_key,
+  sourceRef: r.source_ref,
+  facts: r.facts,
+  content: r.content,
+  status: r.status,
+  validFrom: d(r.valid_from),
+  validTo: dn(r.valid_to),
+  publishedBy: r.published_by,
+  contentHash: r.content_hash,
+  embeddingModel: r.embedding_model,
+  syncSource: r.sync_source,
+  createdAt: d(r.created_at),
+});
+
+/** Builds a sanitized OR-tsquery from free text (letters/digits only → safe for to_tsquery). */
+export function toOrTsQuery(text: string): string | null {
+  const toks = [
+    ...new Set(
+      text
+        .toLowerCase()
+        .split(/[^\p{L}\p{N}]+/u)
+        .filter((t) => t.length > 2),
+    ),
+  ].slice(0, 16);
+  return toks.length ? toks.join(' | ') : null;
+}
+
+const vecLiteral = (v: number[]) => `[${v.map((x) => (Number.isFinite(x) ? x.toFixed(7) : '0')).join(',')}]`;
+
+const KB_VALID_SQL = `d.status <> 'draft' AND d.valid_from <= $1 AND (d.valid_to IS NULL OR d.valid_to > $1)
+  AND ($2::text IS NULL OR d.product_type IS NULL OR d.product_type = $2)
+  AND ($3::text IS NULL OR d.locale = $3)`;
+
+/**
+ * Postgres repositories bound to a Queryable (pool or a transaction client). `inTx` tells the
+ * ledger whether it must open its own transaction for the serialized append.
+ */
+export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolean }): Repos {
+  // Unique violations surface as a safe `conflict` (constraint name only, no row data) instead of an
+  // opaque internal error.
+  const q = async <T extends Row = Row>(sql: string, params: unknown[] = []) => {
+    try {
+      return await db.query<T>(sql, params);
+    } catch (e) {
+      if (isUniqueViolation(e)) {
+        const constraint = (e as { constraint?: string }).constraint ?? 'unique';
+        throw new DomainError('conflict', `Duplicate record (${constraint})`);
+      }
+      throw e;
+    }
+  };
+  const one = async <T>(sql: string, params: unknown[], map: (r: Row) => T): Promise<T | null> => {
+    const r = await q(sql, params);
+    return r.rows[0] ? map(r.rows[0]) : null;
+  };
+  const many = async <T>(sql: string, params: unknown[], map: (r: Row) => T): Promise<T[]> =>
+    (await q(sql, params)).rows.map(map);
+
+  async function appendLedger(client: Queryable, e: LedgerEntryInput, at: Date): Promise<LedgerEntry> {
+    if (!Number.isSafeInteger(e.amountMinor))
+      throw new DomainError('invalid_input', 'Ledger amount must be integer');
+    // Serialize appends so seq and the hash chain are gap-free and linear.
+    await client.query(`SELECT pg_advisory_xact_lock(hashtext('ledger_entries'))`);
+    const prev = (await client.query('SELECT seq, entry_hash FROM ledger_entries ORDER BY seq DESC LIMIT 1'))
+      .rows[0];
+    const seq = prev ? Number(prev.seq) + 1 : 1;
+    const prevHash: string = prev?.entry_hash ?? GENESIS_HASH;
+    const entryHash = ledgerEntryHash(prevHash, seq, at, e);
+    const id = `led_${String(seq).padStart(8, '0')}`;
+    try {
+      const r = await client.query(
+        `INSERT INTO ledger_entries (id, seq, at, kind, order_id, amount_minor, currency, refs, reverses_entry_id, memo, created_by, prev_hash, entry_hash)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING *`,
+        [
+          id,
+          seq,
+          at,
+          e.kind,
+          e.orderId,
+          e.amountMinor,
+          e.currency,
+          j(e.refs),
+          e.reversesEntryId,
+          e.memo,
+          e.createdBy,
+          prevHash,
+          entryHash,
+        ],
+      );
+      return toLedger(r.rows[0] as Row);
+    } catch (err) {
+      if (isUniqueViolation(err)) throw new DomainError('conflict', 'Ledger entry already recorded');
+      throw err;
+    }
+  }
+
+  const ledger = {
+    async append(e: LedgerEntryInput, at: Date) {
+      if (opts.inTx) return appendLedger(db, e, at);
+      const client = await opts.pool.connect();
+      try {
+        await client.query('BEGIN');
+        const r = await appendLedger(client, e, at);
+        await client.query('COMMIT');
+        return r;
+      } catch (err) {
+        await client.query('ROLLBACK');
+        throw err;
+      } finally {
+        client.release();
+      }
+    },
+  };
+
+  const ledgerReader: Repos['ledgerReader'] = {
+    get: (id) => one('SELECT * FROM ledger_entries WHERE id = $1', [id], toLedger),
+    findPaymentForCharge: (p, c) =>
+      one(
+        `SELECT * FROM ledger_entries WHERE kind = 'payment_received' AND refs->>'paymentProvider' = $1 AND refs->>'chargeId' = $2`,
+        [p, c],
+        toLedger,
+      ),
+    findSettlement: (p, id) =>
+      one(
+        `SELECT * FROM ledger_entries WHERE kind = 'settlement_reported' AND refs->>'paymentProvider' = $1 AND refs->>'dispersionId' = $2`,
+        [p, id],
+        toLedger,
+      ),
+    findReversalOf: (id) => one('SELECT * FROM ledger_entries WHERE reverses_entry_id = $1', [id], toLedger),
+    list: (o) =>
+      many(
+        'SELECT * FROM ledger_entries WHERE ($1::timestamptz IS NULL OR at >= $1) AND ($2::timestamptz IS NULL OR at < $2) ORDER BY seq LIMIT $3',
+        [o.from ?? null, o.to ?? null, o.limit ?? 1000],
+        toLedger,
+      ),
+    async summarize(o) {
+      const r = await q(
+        `SELECT kind, currency, COUNT(*) AS n, COALESCE(SUM(amount_minor), 0) AS s FROM ledger_entries
+         WHERE ($1::timestamptz IS NULL OR at >= $1) AND ($2::timestamptz IS NULL OR at < $2)
+         GROUP BY kind, currency ORDER BY kind, currency`,
+        [o.from ?? null, o.to ?? null],
+      );
+      return r.rows.map((x) => ({ kind: x.kind, currency: x.currency, count: num(x.n), sumMinor: num(x.s) }));
+    },
+    listRecentByKind: (kind, limit) =>
+      many(
+        'SELECT * FROM ledger_entries WHERE kind = $1 ORDER BY seq DESC LIMIT $2',
+        [kind, limit],
+        toLedger,
+      ),
+    async reconciliationTotals(provider, currency) {
+      const r = (
+        await q(
+          `SELECT
+             COALESCE(SUM(amount_minor) FILTER (WHERE kind = 'payment_received'), 0) AS pg,
+             COUNT(*) FILTER (WHERE kind = 'payment_received') AS pc,
+             COALESCE(SUM((refs->>'grossMinor')::bigint) FILTER (WHERE kind = 'settlement_reported'), 0) AS sg,
+             COALESCE(SUM((refs->>'count')::bigint) FILTER (WHERE kind = 'settlement_reported'), 0) AS sc
+           FROM ledger_entries l
+           WHERE refs->>'paymentProvider' = $1 AND currency = $2
+             AND NOT EXISTS (SELECT 1 FROM ledger_entries r WHERE r.reverses_entry_id = l.id)`,
+          [provider, currency],
+        )
+      ).rows[0] as Row;
+      return {
+        paymentsGrossMinor: num(r.pg),
+        paymentsCount: num(r.pc),
+        settledGrossMinor: num(r.sg),
+        settledCount: num(r.sc),
+      };
+    },
+  };
+
+  const kb: Repos['kb'] = {
+    getActive: (docId) =>
+      one(`SELECT * FROM kb_documents WHERE doc_id = $1 AND status = 'active'`, [docId], toKbDoc),
+    async maxVersion(docId) {
+      const r = await q('SELECT COALESCE(MAX(version), 0) AS v FROM kb_documents WHERE doc_id = $1', [docId]);
+      return num(r.rows[0]?.v ?? 0);
+    },
+    async publish(doc: KbDocument, chunks: KbChunk[]) {
+      const run = async (c: Queryable) => {
+        await c.query(
+          `UPDATE kb_documents SET status = 'retired', valid_to = GREATEST(valid_from, $2) WHERE doc_id = $1 AND status = 'active'`,
+          [doc.docId, doc.validFrom],
+        );
+        await c.query(
+          `INSERT INTO kb_documents (id, doc_id, version, kind, title, locale, product_type, policy_key, source_ref, facts, content, status,
+             valid_from, valid_to, published_by, content_hash, embedding_model, sync_source, created_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)`,
+          [
+            doc.id,
+            doc.docId,
+            doc.version,
+            doc.kind,
+            doc.title,
+            doc.locale,
+            doc.productType,
+            doc.policyKey,
+            doc.sourceRef,
+            j(doc.facts),
+            doc.content,
+            doc.status,
+            doc.validFrom,
+            doc.validTo,
+            doc.publishedBy,
+            doc.contentHash,
+            doc.embeddingModel,
+            doc.syncSource,
+            doc.createdAt,
+          ],
+        );
+        for (const ch of chunks) {
+          await c.query(
+            'INSERT INTO kb_chunks (id, document_id, chunk_index, text, embedding, embedding_model) VALUES ($1,$2,$3,$4,$5::public.vector,$6)',
+            [ch.id, ch.documentId, ch.chunkIndex, ch.text, vecLiteral(ch.embedding), ch.embeddingModel],
+          );
+        }
+      };
+      if (opts.inTx) return run(db);
+      const client = await opts.pool.connect();
+      try {
+        await client.query('BEGIN');
+        await run(client);
+        await client.query('COMMIT');
+      } catch (e) {
+        await client.query('ROLLBACK');
+        throw e;
+      } finally {
+        client.release();
+      }
+    },
+    async retire(docId, at) {
+      await q(
+        `UPDATE kb_documents SET status = 'retired', valid_to = GREATEST(valid_from, $2) WHERE doc_id = $1 AND status = 'active'`,
+        [docId, at],
+      );
+    },
+    listActive: (f) =>
+      many(
+        `SELECT * FROM kb_documents WHERE status = 'active' AND ($1::text IS NULL OR sync_source = $1)`,
+        [f?.syncSource ?? null],
+        toKbDoc,
+      ),
+    findValid: (f) =>
+      many(
+        `SELECT d.* FROM kb_documents d WHERE ${KB_VALID_SQL}
+           AND ($4::text IS NULL OR d.doc_id = $4) AND ($5::text IS NULL OR d.policy_key = $5) AND ($6::text IS NULL OR d.kind = $6)
+         ORDER BY d.doc_id, d.version DESC`,
+        [f.asOf, f.productType, f.locale, f.docId ?? null, f.policyKey ?? null, f.kind ?? null],
+        toKbDoc,
+      ),
+    async search(embedding: number[], text: string, f: KbSearchFilter, k: number): Promise<KbCandidate[]> {
+      const tsq = toOrTsQuery(text);
+      const r = await q(
+        `WITH valid AS (SELECT d.* FROM kb_documents d WHERE ${KB_VALID_SQL}),
+         vec AS (SELECT c.id FROM kb_chunks c JOIN valid v ON v.id = c.document_id ORDER BY c.embedding <=> $4::public.vector LIMIT $6),
+         txt AS (SELECT c.id FROM kb_chunks c JOIN valid v ON v.id = c.document_id
+                 WHERE $5::text IS NOT NULL AND c.tsv @@ to_tsquery('simple', $5)
+                 ORDER BY ts_rank(c.tsv, to_tsquery('simple', $5)) DESC LIMIT $6)
+         SELECT c.id AS chunk_id, c.document_id, c.chunk_index, c.text, c.embedding_model,
+                1 - (c.embedding <=> $4::public.vector) AS vector_score,
+                CASE WHEN $5::text IS NULL THEN 0 ELSE ts_rank(c.tsv, to_tsquery('simple', $5)) END AS text_rank,
+                row_to_json(v.*) AS doc
+         FROM kb_chunks c JOIN valid v ON v.id = c.document_id
+         WHERE c.id IN (SELECT id FROM vec UNION SELECT id FROM txt)`,
+        [f.asOf, f.productType, f.locale, vecLiteral(embedding), tsq, k],
+      );
+      return r.rows.map((row) => ({
+        chunk: {
+          id: row.chunk_id,
+          documentId: row.document_id,
+          chunkIndex: row.chunk_index,
+          text: row.text,
+          embeddingModel: row.embedding_model,
+        },
+        document: toKbDoc(row.doc),
+        vectorScore: finite(Number(row.vector_score)),
+        textRank: finite(Number(row.text_rank)),
+      }));
+    },
+  };
+
+  return {
+    leads: {
+      async insert(l) {
+        await q(
+          `INSERT INTO leads (id, display_name, contact_channel, contact_handle, stage, locale, created_at, last_activity_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+          [
+            l.id,
+            l.displayName,
+            l.contactChannel,
+            l.contactHandle,
+            l.stage,
+            l.locale,
+            l.createdAt,
+            l.lastActivityAt,
+          ],
+        );
+      },
+      get: (id) => one('SELECT * FROM leads WHERE id = $1', [id], toLead),
+      findByContact: (ch, h) =>
+        one('SELECT * FROM leads WHERE contact_channel = $1 AND contact_handle = $2', [ch, h], toLead),
+      async update(id, p) {
+        await q(
+          `UPDATE leads SET
+             display_name = CASE WHEN $2 THEN $3 ELSE display_name END,
+             stage = COALESCE($4, stage), locale = COALESCE($5, locale),
+             last_activity_at = COALESCE($6, last_activity_at),
+             contact_handle = CASE WHEN $7 THEN $8 ELSE contact_handle END
+           WHERE id = $1`,
+          [
+            id,
+            'displayName' in p,
+            p.displayName ?? null,
+            p.stage ?? null,
+            p.locale ?? null,
+            p.lastActivityAt ?? null,
+            'contactHandle' in p,
+            p.contactHandle ?? null,
+          ],
+        );
+      },
+      listInactiveSince: (before) =>
+        many('SELECT * FROM leads WHERE last_activity_at < $1 AND erased_at IS NULL', [before], toLead),
+      async markErased(id, at) {
+        await q('UPDATE leads SET erased_at = $2 WHERE id = $1', [id, at]);
+      },
+      async delete(id) {
+        await q('DELETE FROM leads WHERE id = $1', [id]);
+      },
+    },
+    consents: {
+      async insert(c) {
+        await q(
+          'INSERT INTO consents (id, lead_id, purpose, granted, source, evidence_ref, recorded_by, recorded_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)',
+          [c.id, c.leadId, c.purpose, c.granted, c.source, c.evidenceRef, c.recordedBy, c.recordedAt],
+        );
+      },
+      listForLead: (id) =>
+        many('SELECT * FROM consents WHERE lead_id = $1 ORDER BY recorded_at', [id], (r) => ({
+          id: r.id,
+          leadId: r.lead_id,
+          purpose: r.purpose,
+          granted: r.granted,
+          source: r.source,
+          evidenceRef: r.evidence_ref,
+          recordedBy: r.recorded_by,
+          recordedAt: d(r.recorded_at),
+        })),
+      async deleteForLead(id) {
+        await q('DELETE FROM consents WHERE lead_id = $1', [id]);
+      },
+    },
+    threads: {
+      async insert(t) {
+        await q(
+          'INSERT INTO threads (id, lead_id, channel, initiated_by, last_inbound_at, created_at) VALUES ($1,$2,$3,$4,$5,$6)',
+          [t.id, t.leadId, t.channel, t.initiatedBy, t.lastInboundAt, t.createdAt],
+        );
+      },
+      get: (id) =>
+        one('SELECT * FROM threads WHERE id = $1', [id], (r) => ({
+          id: r.id,
+          leadId: r.lead_id,
+          channel: r.channel,
+          initiatedBy: r.initiated_by,
+          lastInboundAt: dn(r.last_inbound_at),
+          createdAt: d(r.created_at),
+        })),
+      async touchInbound(id, at) {
+        await q('UPDATE threads SET last_inbound_at = $2 WHERE id = $1', [id, at]);
+      },
+      listForLead: (id) =>
+        many('SELECT * FROM threads WHERE lead_id = $1 ORDER BY created_at DESC', [id], (r) => ({
+          id: r.id,
+          leadId: r.lead_id,
+          channel: r.channel,
+          initiatedBy: r.initiated_by,
+          lastInboundAt: dn(r.last_inbound_at),
+          createdAt: d(r.created_at),
+        })),
+      async deleteForLead(id) {
+        await q('DELETE FROM threads WHERE lead_id = $1', [id]);
+      },
+    },
+    interactions: {
+      async insert(i) {
+        await q(
+          'INSERT INTO interactions (id, thread_id, lead_id, direction, summary, agent_id, at, verified) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)',
+          [i.id, i.threadId, i.leadId, i.direction, i.summary, i.agentId, i.at, i.verified === true],
+        );
+      },
+      listForLead: (id) =>
+        many('SELECT * FROM interactions WHERE lead_id = $1 ORDER BY at', [id], (r) => ({
+          id: r.id,
+          threadId: r.thread_id,
+          leadId: r.lead_id,
+          direction: r.direction,
+          summary: r.summary,
+          agentId: r.agent_id,
+          at: d(r.at),
+          verified: r.verified === true,
+        })),
+      async deleteForLead(id) {
+        await q('DELETE FROM interactions WHERE lead_id = $1', [id]);
+      },
+    },
+    followUps: {
+      async insert(f) {
+        await q(
+          'INSERT INTO follow_ups (id, lead_id, due_at, reason, status, created_by, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7)',
+          [f.id, f.leadId, f.dueAt, f.reason, f.status, f.createdBy, f.createdAt],
+        );
+      },
+      listForLead: (id) =>
+        many('SELECT * FROM follow_ups WHERE lead_id = $1 ORDER BY due_at', [id], (r) => ({
+          id: r.id,
+          leadId: r.lead_id,
+          dueAt: d(r.due_at),
+          reason: r.reason,
+          status: r.status,
+          createdBy: r.created_by,
+          createdAt: d(r.created_at),
+        })),
+      async deleteForLead(id) {
+        await q('DELETE FROM follow_ups WHERE lead_id = $1', [id]);
+      },
+    },
+    cases: {
+      async insert(c) {
+        await q(
+          `INSERT INTO cases (id, lead_id, order_id, category, status, summary, involves_money_or_legal, created_by, created_at, updated_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+          [
+            c.id,
+            c.leadId,
+            c.orderId,
+            c.category,
+            c.status,
+            c.summary,
+            c.involvesMoneyOrLegal,
+            c.createdBy,
+            c.createdAt,
+            c.updatedAt,
+          ],
+        );
+      },
+      get: (id) => one('SELECT * FROM cases WHERE id = $1', [id], toCase),
+      async update(id, p) {
+        await q(
+          'UPDATE cases SET status = COALESCE($2, status), summary = COALESCE($3, summary), updated_at = COALESCE($4, updated_at) WHERE id = $1',
+          [id, p.status ?? null, p.summary ?? null, p.updatedAt ?? null],
+        );
+      },
+      listOpenForLead: (id) =>
+        many(`SELECT * FROM cases WHERE lead_id = $1 AND status <> 'resolved'`, [id], toCase),
+      listForLead: (id) => many('SELECT * FROM cases WHERE lead_id = $1', [id], toCase),
+      async deleteForLead(id) {
+        await q('DELETE FROM cases WHERE lead_id = $1', [id]);
+      },
+    },
+    boardTasks: {
+      async insert(t) {
+        await q(
+          `INSERT INTO board_tasks (id, kind, reason, order_id, lead_id, refs, status, created_by, created_at, resolved_at, resolved_by)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+          [
+            t.id,
+            t.kind,
+            t.reason,
+            t.orderId,
+            t.leadId,
+            j(t.refs),
+            t.status,
+            t.createdBy,
+            t.createdAt,
+            t.resolvedAt,
+            t.resolvedBy,
+          ],
+        );
+      },
+      get: (id) => one('SELECT * FROM board_tasks WHERE id = $1', [id], toTask),
+      listOpen: () => many(`SELECT * FROM board_tasks WHERE status = 'open' ORDER BY created_at`, [], toTask),
+      async resolve(id, by, at) {
+        await q(
+          `UPDATE board_tasks SET status = 'resolved', resolved_by = $2, resolved_at = $3 WHERE id = $1`,
+          [id, by, at],
+        );
+      },
+      async redactForLead(leadId) {
+        // Only escalations carry agent-written free text; system task reasons are fixed codes.
+        await q(
+          `UPDATE board_tasks SET reason = '[erased]'
+           WHERE kind = 'escalation'
+             AND (lead_id = $1
+                  OR order_id IN (SELECT id FROM orders WHERE lead_id = $1)
+                  OR refs->>'caseId' IN (SELECT id FROM cases WHERE lead_id = $1))`,
+          [leadId],
+        );
+      },
+    },
+    orders: {
+      async insert(o) {
+        await q(
+          `INSERT INTO orders (id, lead_id, product_type, sku, operation, quantity, term_months, facts, state, hold_reason, current_quote_id,
+             accepted_policies, accepted_at, confirmation, provisioning_result, created_by, created_at, updated_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)`,
+          [
+            o.id,
+            o.leadId,
+            o.productType,
+            o.sku,
+            o.operation,
+            o.quantity,
+            o.termMonths,
+            j(o.facts),
+            o.state,
+            o.holdReason,
+            o.currentQuoteId,
+            o.acceptedPolicies ? j(o.acceptedPolicies) : null,
+            o.acceptedAt,
+            o.confirmation ? j(o.confirmation) : null,
+            o.provisioningResult ? j(o.provisioningResult) : null,
+            o.createdBy,
+            o.createdAt,
+            o.updatedAt,
+          ],
+        );
+      },
+      get: (id) => one('SELECT * FROM orders WHERE id = $1', [id], toOrder),
+      listForLead: (id) => many('SELECT * FROM orders WHERE lead_id = $1 ORDER BY created_at', [id], toOrder),
+      async transition(id, from, to, at, holdReason) {
+        const r = await q(
+          'UPDATE orders SET state = $3, hold_reason = $5, updated_at = $4 WHERE id = $1 AND state = $2',
+          [id, from, to, at, holdReason ?? null],
+        );
+        return r.rowCount === 1;
+      },
+      async setCurrentQuote(id, quoteId, at) {
+        await q('UPDATE orders SET current_quote_id = $2, updated_at = $3 WHERE id = $1', [id, quoteId, at]);
+      },
+      async setAcceptedPolicies(id, refs, at) {
+        await q('UPDATE orders SET accepted_policies = $2, accepted_at = $3, updated_at = $3 WHERE id = $1', [
+          id,
+          refs ? j(refs) : null,
+          at,
+        ]);
+      },
+      async setConfirmation(id, c, at) {
+        await q('UPDATE orders SET confirmation = $2, updated_at = $3 WHERE id = $1', [
+          id,
+          c ? j(c) : null,
+          at,
+        ]);
+      },
+      async setProvisioningResult(id, r, at) {
+        await q('UPDATE orders SET provisioning_result = $2, updated_at = $3 WHERE id = $1', [
+          id,
+          r ? j(r) : null,
+          at,
+        ]);
+      },
+      async redactPersonalData(id, at) {
+        await q(
+          `UPDATE orders SET facts = '{"redacted": true}'::jsonb,
+             confirmation = CASE WHEN confirmation IS NULL THEN NULL ELSE jsonb_set(confirmation, '{values}',
+               COALESCE((SELECT jsonb_object_agg(k, '[erased]') FROM jsonb_object_keys(confirmation->'values') AS k), '{}'::jsonb)) END,
+             updated_at = $2
+           WHERE id = $1`,
+          [id, at],
+        );
+      },
+    },
+    quotes: {
+      async insert(x) {
+        await q(
+          `INSERT INTO quotes (id, order_id, product_type, sku, quantity, term_months, billable_units, list_unit_price_minor, list_currency, fx,
+             amount_minor, currency, price_table_version, policy_refs, valid_until, created_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
+          [
+            x.id,
+            x.orderId,
+            x.productType,
+            x.sku,
+            x.quantity,
+            x.termMonths,
+            x.billableUnits,
+            x.listUnitPriceMinor,
+            x.listCurrency,
+            x.fx ? j(x.fx) : null,
+            x.amountMinor,
+            x.currency,
+            x.priceTableVersion,
+            j(x.policyRefs),
+            x.validUntil,
+            x.createdAt,
+          ],
+        );
+      },
+      get: (id) => one('SELECT * FROM quotes WHERE id = $1', [id], toQuote),
+    },
+    charges: {
+      // A second charge for the same quote violates `charges.quote_id UNIQUE`; `q()` maps it to `conflict`.
+      async insert(c) {
+        await q(
+          `INSERT INTO charges (id, quote_id, order_id, provider, idempotency_key, amount_minor, currency, status, provider_charge_id,
+             provider_reference, expires_at, qr, created_at, updated_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
+          [
+            c.id,
+            c.quoteId,
+            c.orderId,
+            c.provider,
+            c.idempotencyKey,
+            c.amountMinor,
+            c.currency,
+            c.status,
+            c.providerChargeId,
+            c.providerReference,
+            c.expiresAt,
+            c.qr ? j(c.qr) : null,
+            c.createdAt,
+            c.updatedAt,
+          ],
+        );
+      },
+      get: (id) => one('SELECT * FROM charges WHERE id = $1', [id], toCharge),
+      getByQuote: (id) => one('SELECT * FROM charges WHERE quote_id = $1', [id], toCharge),
+      getByProviderChargeId: (p, id) =>
+        one('SELECT * FROM charges WHERE provider = $1 AND provider_charge_id = $2', [p, id], toCharge),
+      getByProviderReference: (p, r) =>
+        one('SELECT * FROM charges WHERE provider = $1 AND provider_reference = $2', [p, r], toCharge),
+      async update(id, p) {
+        await q(
+          `UPDATE charges SET status = COALESCE($2, status), provider_charge_id = COALESCE($3, provider_charge_id),
+             provider_reference = COALESCE($4, provider_reference), expires_at = COALESCE($5, expires_at),
+             qr = COALESCE($6, qr), updated_at = COALESCE($7, updated_at)
+           WHERE id = $1`,
+          [
+            id,
+            p.status ?? null,
+            p.providerChargeId ?? null,
+            p.providerReference ?? null,
+            p.expiresAt ?? null,
+            p.qr ? j(p.qr) : null,
+            p.updatedAt ?? null,
+          ],
+        );
+      },
+    },
+    paymentEvents: {
+      async insertIfNew(e) {
+        const r = await q(
+          `INSERT INTO payment_events (id, provider, event_id, event_type, data, signed_at, received_at, status, outcome, processed_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT (provider, event_id) DO NOTHING`,
+          [
+            e.id,
+            e.provider,
+            e.eventId,
+            e.eventType,
+            j(e.data),
+            e.signedAt,
+            e.receivedAt,
+            e.status,
+            e.outcome,
+            e.processedAt,
+          ],
+        );
+        return r.rowCount === 1;
+      },
+      listPending: (limit) =>
+        many(
+          `SELECT * FROM payment_events WHERE status = 'pending' ORDER BY received_at LIMIT $1`,
+          [limit],
+          toEvent,
+        ),
+      async claim(id) {
+        const r = await q(
+          `SELECT id FROM payment_events WHERE id = $1 AND status = 'pending' FOR UPDATE SKIP LOCKED`,
+          [id],
+        );
+        return r.rows.length === 1;
+      },
+      async markDone(id, status, outcome, at) {
+        await q('UPDATE payment_events SET status = $2, outcome = $3, processed_at = $4 WHERE id = $1', [
+          id,
+          status,
+          outcome,
+          at,
+        ]);
+      },
+    },
+    ledger,
+    ledgerReader,
+    outbox: {
+      async insert(m) {
+        await q(
+          `INSERT INTO outbox (id, lead_id, thread_id, channel, kind, template_id, order_id, body, band, reasons, status, created_by, created_at, decided_by, decided_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
+          [
+            m.id,
+            m.leadId,
+            m.threadId,
+            m.channel,
+            m.kind,
+            m.templateId,
+            m.orderId,
+            m.body,
+            m.band,
+            j(m.reasons),
+            m.status,
+            m.createdBy,
+            m.createdAt,
+            m.decidedBy,
+            m.decidedAt,
+          ],
+        );
+      },
+      get: (id) => one('SELECT * FROM outbox WHERE id = $1', [id], toOutbox),
+      async decide(id, status, by, at) {
+        await q('UPDATE outbox SET status = $2, decided_by = $3, decided_at = $4 WHERE id = $1', [
+          id,
+          status,
+          by,
+          at,
+        ]);
+      },
+      listPendingApproval: () =>
+        many(`SELECT * FROM outbox WHERE status = 'pending_approval' ORDER BY created_at`, [], toOutbox),
+      async deleteForLead(id) {
+        await q('DELETE FROM outbox WHERE lead_id = $1', [id]);
+      },
+    },
+    agents: {
+      async insert(a) {
+        await q(
+          'INSERT INTO agents (agent_id, name, role, token_hash, active, created_at) VALUES ($1,$2,$3,$4,$5,$6)',
+          [a.agentId, a.name, a.role, a.tokenHash, a.active, a.createdAt],
+        );
+      },
+      findByTokenHash: (h) =>
+        one('SELECT * FROM agents WHERE token_hash = $1', [h], (r) => ({
+          agentId: r.agent_id,
+          name: r.name,
+          role: r.role,
+          tokenHash: r.token_hash,
+          active: r.active,
+          createdAt: d(r.created_at),
+        })),
+      get: (id) =>
+        one('SELECT * FROM agents WHERE agent_id = $1', [id], (r) => ({
+          agentId: r.agent_id,
+          name: r.name,
+          role: r.role,
+          tokenHash: r.token_hash,
+          active: r.active,
+          createdAt: d(r.created_at),
+        })),
+      async setActive(id, active) {
+        await q('UPDATE agents SET active = $2 WHERE agent_id = $1', [id, active]);
+      },
+    },
+    audit: {
+      async insert(r) {
+        await q(
+          'INSERT INTO audit_log (at, agent_id, role, tool, outcome, error_code, correlation_id, duration_ms) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)',
+          [r.at, r.agentId, r.role, r.tool, r.outcome, r.errorCode, r.correlationId, r.durationMs],
+        );
+      },
+    },
+    kb,
+  };
+}
+
+export function pgTx(pool: pg.Pool): TransactionRunner {
+  return {
+    async run(fn) {
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        const r = await fn(createPgRepos(client, { pool, inTx: true }));
+        await client.query('COMMIT');
+        return r;
+      } catch (e) {
+        await client.query('ROLLBACK');
+        throw e;
+      } finally {
+        client.release();
+      }
+    },
+  };
+}

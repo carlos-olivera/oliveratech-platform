@@ -1,0 +1,84 @@
+# Security Policy
+
+## Reporting a vulnerability
+
+Please report vulnerabilities **privately** through GitHub:
+
+1. Open the repository's **Security** tab.
+2. Choose **Report a vulnerability** (GitHub private vulnerability reporting / security advisories).
+3. Describe the issue, affected version/commit, reproduction steps and impact.
+
+Do **not** open public issues, pull requests or discussions for security problems, and do not include
+real customer data, secrets or payment credentials in reports. Maintainers will acknowledge the report on
+the advisory thread, coordinate a fix and credit you if you wish.
+
+## Supported versions
+
+The project is pre-1.0. Only the **latest 0.x release** receives security fixes.
+
+| Version    | Supported |
+| ---------- | --------- |
+| latest 0.x | yes       |
+| older 0.x  | no        |
+
+## Threat model summary
+
+The system runs AI agents against real money flows, so the main concerns are: prompt injection through
+customer text, forged or replayed payment notifications, privilege escalation through MCP tools, PII
+leakage, knowledge-base poisoning, supply-chain compromise and denial of service. The full analysis,
+mitigations and residual risks are in [docs/threat-model.md](docs/threat-model.md).
+
+Core design answers:
+
+- **Agents cannot move money or change state.** No MCP tool accepts amounts, prices, FX, currency,
+  payment status or order state. Forbidden capabilities (`payment:mark_paid`, `order:set_state`,
+  `ledger:write`, `refund:issue`, `webhook:configure`, `agent:manage`, `privacy:erase`, …) are enforced by
+  a test over the whole tool catalogue.
+- **Only verified webhooks mark payments.** See below.
+- **Fail closed** on missing secrets, unreadable provider limits, amount/currency mismatches and missing
+  policies.
+
+## Secrets handling
+
+- No default secrets exist; every secret comes from the environment and is validated at boot. Error
+  messages name variables, never values.
+- Secrets in scope: `KAIA_PAY_API_KEY`, `KAIA_PAY_WEBHOOK_SECRET`, `KAIA_PAY_WEBHOOK_SECRET_PREVIOUS`,
+  `EMBEDDINGS_API_KEY`, `DATABASE_URL` credentials, agent bearer tokens, `BOARD_TOKEN`. Keep them in a
+  secret manager; never commit `.env`, real price tables or the private KB (all git-ignored).
+- Agent tokens are 256-bit random values shown once by `pnpm board create-agent`; only their SHA-256 is
+  stored. The board credential is checked by comparing SHA-256(`BOARD_TOKEN`) with `BOARD_TOKEN_SHA256` in
+  constant time.
+- The logger redacts sensitive keys (tokens, secrets, authorization, signatures, contact data, message
+  bodies) and patterns (bearer tokens, JWTs, e-mails, phone-like numbers) before writing.
+
+## Webhook verification
+
+- Signature header `t=<unix>,v1=<hex>`; HMAC-SHA256 with the webhook secret over `"{t}.{raw_body}"`
+  using the **raw** request body; constant-time comparison; several `v1` values accepted during provider
+  rotation; our own previous secret (`KAIA_PAY_WEBHOOK_SECRET_PREVIOUS`) accepted during our rotation.
+- Timestamp tolerance `KAIA_PAY_WEBHOOK_TOLERANCE_SECONDS` (default 300 s).
+- Event ids (`evt_…`) are deduplicated by a unique DB constraint.
+- No secret configured ⇒ every webhook is rejected.
+- Only `charge.paid` with exact charge, amount and currency match can mark an order paid. Provider status
+  polls never do. Screenshots or customer statements are never proof of payment.
+
+Details: [docs/payments-kaia-pay.md](docs/payments-kaia-pay.md).
+
+## Least privilege
+
+- **Agents:** per-role tool allow-lists, deny by default; the tool list itself is filtered per role; every
+  call is re-authorized, rate-limited per agent and audited (no arguments or results stored).
+- **Humans:** privileged operations exist only in the board CLI behind the board credential.
+- **Database:** run the application with a role that has only `SELECT, INSERT` on `ledger_entries`, and
+  run migrations with a separate role ([docs/deployment.md](docs/deployment.md)). The ledger also rejects
+  `UPDATE`/`DELETE`/`TRUNCATE` with triggers.
+- **Payment provider:** the merchant API key is used only server-side; webhook registration is an
+  owner/ops action outside agent reach.
+
+## Hardening checklist for operators
+
+- `NODE_ENV=production` (enables the boot guards: Postgres required, fake provider and dev bootstrap
+  rejected, example KB rejected, explicit price source required, `DNS_RESOLVER=node` required).
+- HTTPS termination in front of the service; expose only `/mcp`, the webhook path and `/healthz`.
+- Rotate agent tokens (`deactivate-agent` + `create-agent`) and webhook secrets periodically.
+- Run `pnpm audit` and keep dependencies current.

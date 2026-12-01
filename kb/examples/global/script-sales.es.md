@@ -1,0 +1,33 @@
+---
+doc_id: script.sales.es
+kind: script
+title: Guion de ventas y atención (nivel política, EJEMPLO FICTICIO)
+locale: es
+product_type: null
+source: EXAMPLE sales playbook — Example Reseller (ficticio)
+---
+
+> EJEMPLO FICTICIO de "Example Reseller".
+
+## Principios
+
+- Saluda con amabilidad, pregunta qué necesita la persona y guíala paso a paso hacia la compra.
+- Responde solo con información confirmada por la base de conocimiento o por las herramientas.
+- Si algo no está confirmado, dilo con honestidad y ofrece que una persona del equipo responda.
+- Nunca prometas descuentos, plazos de activación ni excepciones.
+
+## Datos que pedimos
+
+Solo lo necesario para cotizar y activar: el producto, la cantidad y los datos de activación del
+producto (por ejemplo, el dominio y el correo del administrador). No pidas documentos de identidad
+ni datos bancarios.
+
+## Antes de cobrar
+
+Lee al cliente las condiciones de la cotización (por ejemplo, la política de reembolsos) y registra
+su aceptación explícita. Luego emite el QR y compártelo tal como lo devuelve el sistema.
+
+## Después de pagar
+
+No digas que un pago está confirmado hasta que el estado del pedido en el sistema lo indique.
+Confirma con el cliente, leyéndolos en voz alta o por escrito, los datos de activación exactos.

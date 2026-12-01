@@ -1,0 +1,442 @@
+import { DomainError } from '../../domain/errors.js';
+import type { KbCandidate, KbChunk, KbDocument, KbSearchFilter } from '../../domain/kb/model.js';
+import { GENESIS_HASH, ledgerEntryHash } from '../../domain/ledger.js';
+import type {
+  AgentRecord,
+  AuditRecord,
+  BoardTask,
+  Charge,
+  Consent,
+  FollowUp,
+  Interaction,
+  Lead,
+  LedgerEntry,
+  LedgerEntryInput,
+  Order,
+  OutboxMessage,
+  PaymentEventRecord,
+  Quote,
+  SupportCase,
+  Thread,
+} from '../../domain/model.js';
+import type { OrderState } from '../../domain/order/state-machine.js';
+import type { Repos, TransactionRunner } from '../../ports/repositories.js';
+import { contentTokens, cosine } from '../embeddings/index.js';
+
+/**
+ * In-memory adapters for unit tests and local development. Values are cloned on the way in and out
+ * so callers cannot mutate stored state by reference (mirrors database semantics).
+ */
+const clone = <T>(v: T): T => structuredClone(v);
+const maxDate = (a: Date, b: Date): Date => (a.getTime() >= b.getTime() ? a : b);
+
+class Table<T> {
+  readonly rows = new Map<string, T>();
+  put(id: string, v: T) {
+    this.rows.set(id, clone(v));
+  }
+  get(id: string): T | null {
+    const v = this.rows.get(id);
+    return v === undefined ? null : clone(v);
+  }
+  all(): T[] {
+    return [...this.rows.values()].map(clone);
+  }
+  patch(id: string, p: Partial<T>) {
+    const v = this.rows.get(id);
+    if (v) this.rows.set(id, { ...v, ...clone(p) });
+  }
+  deleteWhere(pred: (v: T) => boolean) {
+    for (const [k, v] of this.rows) if (pred(v)) this.rows.delete(k);
+  }
+}
+
+export class MemoryLedger {
+  private readonly entries: LedgerEntry[] = [];
+
+  async append(e: LedgerEntryInput, at: Date): Promise<LedgerEntry> {
+    if (!Number.isSafeInteger(e.amountMinor))
+      throw new DomainError('invalid_input', 'Ledger amount must be integer');
+    const provider = e.refs.paymentProvider;
+    if (
+      e.kind === 'payment_received' &&
+      this.entries.some(
+        (x) =>
+          x.kind === 'payment_received' &&
+          x.refs.paymentProvider === provider &&
+          x.refs.chargeId === e.refs.chargeId,
+      )
+    ) {
+      throw new DomainError('conflict', 'Payment already recorded for charge');
+    }
+    if (
+      e.kind === 'settlement_reported' &&
+      this.entries.some(
+        (x) =>
+          x.kind === 'settlement_reported' &&
+          x.refs.paymentProvider === provider &&
+          x.refs.dispersionId === e.refs.dispersionId,
+      )
+    ) {
+      throw new DomainError('conflict', 'Settlement already recorded');
+    }
+    const prev = this.entries.at(-1);
+    const seq = (prev?.seq ?? 0) + 1;
+    const prevHash = prev?.entryHash ?? GENESIS_HASH;
+    const entry: LedgerEntry = {
+      ...clone(e),
+      id: `led_${String(seq).padStart(8, '0')}`,
+      seq,
+      at: new Date(at),
+      prevHash,
+      entryHash: ledgerEntryHash(prevHash, seq, at, e),
+    };
+    this.entries.push(Object.freeze(entry));
+    return clone(entry);
+  }
+
+  async get(id: string) {
+    const e = this.entries.find((x) => x.id === id);
+    return e ? clone(e) : null;
+  }
+  async findPaymentForCharge(provider: string, chargeId: string) {
+    const e = this.entries.find(
+      (x) =>
+        x.kind === 'payment_received' && x.refs.paymentProvider === provider && x.refs.chargeId === chargeId,
+    );
+    return e ? clone(e) : null;
+  }
+  async findSettlement(provider: string, dispersionId: string) {
+    const e = this.entries.find(
+      (x) =>
+        x.kind === 'settlement_reported' &&
+        x.refs.paymentProvider === provider &&
+        x.refs.dispersionId === dispersionId,
+    );
+    return e ? clone(e) : null;
+  }
+  async findReversalOf(entryId: string) {
+    const e = this.entries.find((x) => x.reversesEntryId === entryId);
+    return e ? clone(e) : null;
+  }
+  async list(opts: { from?: Date; to?: Date; limit?: number }) {
+    return this.entries
+      .filter((e) => (!opts.from || e.at >= opts.from) && (!opts.to || e.at < opts.to))
+      .slice(0, opts.limit ?? 1000)
+      .map(clone);
+  }
+  async summarize(opts: { from?: Date; to?: Date }) {
+    const totals = new Map<
+      string,
+      { kind: LedgerEntry['kind']; currency: string; count: number; sumMinor: number }
+    >();
+    for (const e of this.entries) {
+      if ((opts.from && e.at < opts.from) || (opts.to && e.at >= opts.to)) continue;
+      const key = `${e.kind}:${e.currency}`;
+      const t = totals.get(key) ?? { kind: e.kind, currency: e.currency, count: 0, sumMinor: 0 };
+      t.count += 1;
+      t.sumMinor += e.amountMinor;
+      totals.set(key, t);
+    }
+    return [...totals.values()];
+  }
+  async listRecentByKind(kind: LedgerEntry['kind'], limit: number) {
+    return this.entries
+      .filter((e) => e.kind === kind)
+      .slice(-limit)
+      .reverse()
+      .map(clone);
+  }
+  async reconciliationTotals(provider: string, currency: string) {
+    const t = { paymentsGrossMinor: 0, paymentsCount: 0, settledGrossMinor: 0, settledCount: 0 };
+    const reversed = new Set(this.entries.map((e) => e.reversesEntryId).filter((x): x is string => !!x));
+    for (const e of this.entries) {
+      if (e.refs.paymentProvider !== provider || e.currency !== currency) continue;
+      if (reversed.has(e.id)) continue;
+      if (e.kind === 'payment_received') {
+        t.paymentsGrossMinor += e.amountMinor;
+        t.paymentsCount += 1;
+      } else if (e.kind === 'settlement_reported') {
+        t.settledGrossMinor += Number(e.refs.grossMinor ?? 0);
+        t.settledCount += Number(e.refs.count ?? 0);
+      }
+    }
+    return t;
+  }
+  /** Test helper: the raw frozen entries (attempting to mutate them throws). */
+  rawEntries(): readonly LedgerEntry[] {
+    return this.entries;
+  }
+}
+
+function validAt(d: KbDocument, asOf: Date): boolean {
+  return d.status !== 'draft' && d.validFrom <= asOf && (d.validTo === null || d.validTo > asOf);
+}
+
+export class MemoryKbStore {
+  readonly docs = new Table<KbDocument>();
+  readonly chunks = new Table<KbChunk>();
+
+  async getActive(docId: string) {
+    return this.docs.all().find((d) => d.docId === docId && d.status === 'active') ?? null;
+  }
+  async maxVersion(docId: string) {
+    return Math.max(
+      0,
+      ...this.docs
+        .all()
+        .filter((d) => d.docId === docId)
+        .map((d) => d.version),
+    );
+  }
+  async publish(doc: KbDocument, chunks: KbChunk[]) {
+    const prev = await this.getActive(doc.docId);
+    if (prev)
+      this.docs.patch(prev.id, { status: 'retired', validTo: maxDate(prev.validFrom, doc.validFrom) });
+    this.docs.put(doc.id, doc);
+    for (const c of chunks) this.chunks.put(c.id, c);
+  }
+  async retire(docId: string, at: Date) {
+    const prev = await this.getActive(docId);
+    if (prev) this.docs.patch(prev.id, { status: 'retired', validTo: maxDate(prev.validFrom, at) });
+  }
+  async listActive(filter?: { syncSource?: string }) {
+    return this.docs
+      .all()
+      .filter((d) => d.status === 'active' && (!filter?.syncSource || d.syncSource === filter.syncSource));
+  }
+  async findValid(q: { docId?: string; policyKey?: string; kind?: KbDocument['kind'] } & KbSearchFilter) {
+    return this.docs
+      .all()
+      .filter(
+        (d) =>
+          validAt(d, q.asOf) &&
+          (!q.docId || d.docId === q.docId) &&
+          (!q.policyKey || d.policyKey === q.policyKey) &&
+          (!q.kind || d.kind === q.kind) &&
+          (q.productType === null || d.productType === null || d.productType === q.productType) &&
+          (q.locale === null || d.locale === q.locale),
+      );
+  }
+  async search(
+    queryEmbedding: number[],
+    queryText: string,
+    filter: KbSearchFilter,
+    k: number,
+  ): Promise<KbCandidate[]> {
+    const docs = new Map((await this.findValid(filter)).map((d) => [d.id, d]));
+    const qTokens = new Set(contentTokens(queryText));
+    return this.chunks
+      .all()
+      .filter((c) => docs.has(c.documentId))
+      .map((c) => {
+        const toks = contentTokens(c.text);
+        const textRank = toks.filter((t) => qTokens.has(t)).length / Math.max(1, Math.sqrt(toks.length));
+        const { embedding, ...chunk } = c;
+        return {
+          chunk,
+          document: docs.get(c.documentId) as KbDocument,
+          vectorScore: cosine(queryEmbedding, embedding),
+          textRank,
+        };
+      })
+      .sort((a, b) => b.vectorScore + b.textRank - (a.vectorScore + a.textRank))
+      .slice(0, k);
+  }
+}
+
+export interface MemoryRepos extends Repos {
+  ledger: MemoryLedger;
+  ledgerReader: MemoryLedger;
+  kb: MemoryKbStore;
+  auditRecords: AuditRecord[];
+}
+
+export function createMemoryRepos(): MemoryRepos {
+  const leads = new Table<Lead>();
+  const consents = new Table<Consent>();
+  const threads = new Table<Thread>();
+  const interactions = new Table<Interaction>();
+  const followUps = new Table<FollowUp>();
+  const cases = new Table<SupportCase>();
+  const tasks = new Table<BoardTask>();
+  const orders = new Table<Order>();
+  const quotes = new Table<Quote>();
+  const charges = new Table<Charge>();
+  const events = new Table<PaymentEventRecord>();
+  const outbox = new Table<OutboxMessage>();
+  const agents = new Table<AgentRecord>();
+  const auditRecords: AuditRecord[] = [];
+  const ledger = new MemoryLedger();
+
+  return {
+    auditRecords,
+    leads: {
+      insert: async (l) => leads.put(l.id, l),
+      get: async (id) => leads.get(id),
+      findByContact: async (ch, h) =>
+        leads.all().find((l) => l.contactChannel === ch && l.contactHandle === h) ?? null,
+      update: async (id, p) => leads.patch(id, p),
+      listInactiveSince: async (before) =>
+        leads.all().filter((l) => l.lastActivityAt < before && !l.erasedAt),
+      markErased: async (id, at) => leads.patch(id, { erasedAt: at }),
+      delete: async (id) => leads.deleteWhere((l) => l.id === id),
+    },
+    consents: {
+      insert: async (c) => consents.put(c.id, c),
+      listForLead: async (id) => consents.all().filter((c) => c.leadId === id),
+      deleteForLead: async (id) => consents.deleteWhere((c) => c.leadId === id),
+    },
+    threads: {
+      insert: async (t) => threads.put(t.id, t),
+      get: async (id) => threads.get(id),
+      touchInbound: async (id, at) => threads.patch(id, { lastInboundAt: at }),
+      listForLead: async (id) => threads.all().filter((t) => t.leadId === id),
+      deleteForLead: async (id) => threads.deleteWhere((t) => t.leadId === id),
+    },
+    interactions: {
+      insert: async (i) => interactions.put(i.id, i),
+      listForLead: async (id) => interactions.all().filter((i) => i.leadId === id),
+      deleteForLead: async (id) => interactions.deleteWhere((i) => i.leadId === id),
+    },
+    followUps: {
+      insert: async (f) => followUps.put(f.id, f),
+      listForLead: async (id) => followUps.all().filter((f) => f.leadId === id),
+      deleteForLead: async (id) => followUps.deleteWhere((f) => f.leadId === id),
+    },
+    cases: {
+      insert: async (c) => cases.put(c.id, c),
+      get: async (id) => cases.get(id),
+      update: async (id, p) => cases.patch(id, p),
+      listOpenForLead: async (id) => cases.all().filter((c) => c.leadId === id && c.status !== 'resolved'),
+      listForLead: async (id) => cases.all().filter((c) => c.leadId === id),
+      deleteForLead: async (id) => cases.deleteWhere((c) => c.leadId === id),
+    },
+    boardTasks: {
+      insert: async (t) => tasks.put(t.id, t),
+      get: async (id) => tasks.get(id),
+      listOpen: async () => tasks.all().filter((t) => t.status === 'open'),
+      resolve: async (id, by, at) => tasks.patch(id, { status: 'resolved', resolvedBy: by, resolvedAt: at }),
+      redactForLead: async (leadId) => {
+        const orderIds = new Set(
+          orders
+            .all()
+            .filter((o) => o.leadId === leadId)
+            .map((o) => o.id),
+        );
+        const caseIds = new Set(
+          cases
+            .all()
+            .filter((c) => c.leadId === leadId)
+            .map((c) => c.id),
+        );
+        for (const t of tasks.all()) {
+          const linked =
+            t.leadId === leadId ||
+            (t.orderId !== null && orderIds.has(t.orderId)) ||
+            (t.refs.caseId !== undefined && caseIds.has(t.refs.caseId));
+          if (linked && t.kind === 'escalation') tasks.patch(t.id, { reason: '[erased]' });
+        }
+      },
+    },
+    orders: {
+      insert: async (o) => orders.put(o.id, o),
+      get: async (id) => orders.get(id),
+      listForLead: async (id) => orders.all().filter((o) => o.leadId === id),
+      transition: async (
+        id: string,
+        from: OrderState,
+        to: OrderState,
+        at: Date,
+        holdReason?: string | null,
+      ) => {
+        const o = orders.get(id);
+        if (!o || o.state !== from) return false;
+        orders.patch(id, { state: to, updatedAt: at, holdReason: holdReason ?? null });
+        return true;
+      },
+      setCurrentQuote: async (id, quoteId, at) =>
+        orders.patch(id, { currentQuoteId: quoteId, updatedAt: at }),
+      setAcceptedPolicies: async (id, refs, at) =>
+        orders.patch(id, { acceptedPolicies: refs, acceptedAt: at, updatedAt: at }),
+      setConfirmation: async (id, c, at) => orders.patch(id, { confirmation: c, updatedAt: at }),
+      setProvisioningResult: async (id, r, at) => orders.patch(id, { provisioningResult: r, updatedAt: at }),
+      redactPersonalData: async (id, at) => {
+        const o = orders.get(id);
+        if (!o) return;
+        orders.patch(id, {
+          facts: { redacted: true },
+          confirmation: o.confirmation
+            ? {
+                ...o.confirmation,
+                values: Object.fromEntries(Object.keys(o.confirmation.values).map((k) => [k, '[erased]'])),
+              }
+            : null,
+          updatedAt: at,
+        });
+      },
+    },
+    quotes: {
+      insert: async (q) => quotes.put(q.id, q),
+      get: async (id) => quotes.get(id),
+    },
+    charges: {
+      insert: async (c) => {
+        if (charges.all().some((x) => x.quoteId === c.quoteId))
+          throw new DomainError('conflict', 'Charge already exists for quote');
+        charges.put(c.id, c);
+      },
+      get: async (id) => charges.get(id),
+      getByQuote: async (qid) => charges.all().find((c) => c.quoteId === qid) ?? null,
+      getByProviderChargeId: async (p, id) =>
+        charges.all().find((c) => c.provider === p && c.providerChargeId === id) ?? null,
+      getByProviderReference: async (p, r) =>
+        charges.all().find((c) => c.provider === p && c.providerReference === r) ?? null,
+      update: async (id, p) => charges.patch(id, p),
+    },
+    paymentEvents: {
+      insertIfNew: async (e) => {
+        if (events.all().some((x) => x.provider === e.provider && x.eventId === e.eventId)) return false;
+        events.put(e.id, e);
+        return true;
+      },
+      listPending: async (limit) =>
+        events
+          .all()
+          .filter((e) => e.status === 'pending')
+          .sort((a, b) => a.receivedAt.getTime() - b.receivedAt.getTime())
+          .slice(0, limit),
+      claim: async (id) => events.get(id)?.status === 'pending',
+      markDone: async (id, status, outcome, at) => events.patch(id, { status, outcome, processedAt: at }),
+    },
+    ledger,
+    ledgerReader: ledger,
+    outbox: {
+      insert: async (m) => outbox.put(m.id, m),
+      get: async (id) => outbox.get(id),
+      decide: async (id, status, by, at) => outbox.patch(id, { status, decidedBy: by, decidedAt: at }),
+      listPendingApproval: async () => outbox.all().filter((m) => m.status === 'pending_approval'),
+      deleteForLead: async (id) => outbox.deleteWhere((m) => m.leadId === id),
+    },
+    agents: {
+      insert: async (a) => agents.put(a.agentId, a),
+      findByTokenHash: async (h) => agents.all().find((a) => a.tokenHash === h) ?? null,
+      get: async (id) => agents.get(id),
+      setActive: async (id, active) => agents.patch(id, { active }),
+    },
+    audit: {
+      insert: async (r) => {
+        auditRecords.push(clone(r));
+      },
+    },
+    kb: new MemoryKbStore(),
+  };
+}
+
+/**
+ * In-memory "transactions": no isolation or rollback (adequate for tests/dev). Atomicity guarantees
+ * are exercised by the Postgres integration tests.
+ */
+export function memoryTx(repos: Repos): TransactionRunner {
+  return { run: (fn) => fn(repos) };
+}

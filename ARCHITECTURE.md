@@ -1,0 +1,308 @@
+# Architecture
+
+This document describes how `oliveratech-platform` is built and why. It reflects the code in `src/`;
+where the code and this document disagree, the code wins and this document is a bug.
+
+## 1. Principles
+
+1. **MCP is the only operating interface for agents.** Agents (sales, attention, support, marketing,
+   finance supervisor, CEO, QA) and channels (WhatsApp, web chat, ElevenLabs web voice) are MCP clients.
+2. **The money path is deterministic code.** Prices, FX, buffers, quote amounts and expiry, charges,
+   paid/active status and the ledger are computed and written by code. No tool accepts amounts, prices,
+   FX, currency, payment status or order state as input.
+3. **Fail closed.** Missing policies, unreadable provider limits, amount mismatches, unknown charges,
+   unverifiable webhooks: the system stops and escalates to the board instead of guessing.
+4. **Humans decide exceptions** through the board CLI, never through MCP.
+5. **The knowledge base explains; tools state facts.** Figures and statuses never live in the KB.
+
+## 2. Hexagonal layout
+
+```
+src/
+  domain/          Pure rules, no I/O
+    order/state-machine.ts   order lifecycle (transition table)
+    money.ts                 integer minor units, FX micros, basis-point buffers
+    pricing/price-table.ts   price-table schema + computePrice()
+    send-policy.ts           outbound bands: auto / draft_for_approval / never
+    ledger.ts                hash-chain function
+    kb/                      document format, chunking, content hash, price linter
+    products/                ProductTypePlugin contract + registry
+  ports/           Interfaces: repositories, PaymentProvider, PaymentEventVerifier, embeddings, channels, DNS
+  application/     Use cases: quote, charge, payment events, fulfillment, messaging, CRM, KB, KB sync,
+                   privacy, finance, board
+  adapters/        postgres/ (pg + pgvector), memory/, payments/fake-provider.ts,
+                   payments/kaia-pay/{rest-provider,webhook-verifier}.ts, embeddings/, file price table,
+                   recording channel gateway
+  products/        workspace plugin + stub plugins (virtual-card, mobile-topup, software-subscription)
+  mcp/             tools.ts (catalogue), roles.ts (allow-lists), capabilities.ts (forbidden list),
+                   executor.ts (authz → rate limit → validation → handler → audit), auth.ts, rate-limit.ts
+  http/            node:http server: POST /mcp, POST <WEBHOOK_PATH>, GET /healthz
+  cli/             board, migrate, kb-sync, kb-lint, privacy-purge, stdio (dev MCP)
+  config/env.ts    zod-validated environment, boot rules
+  observability/   JSON logger with mandatory redaction
+  app.ts           composition root (wires adapters to ports from config)
+  main.ts          HTTP entry point
+```
+
+Dependencies point inwards: `domain` imports nothing outside itself; `application` depends on `domain`
+and `ports`; adapters implement ports; `app.ts` is the only place that chooses implementations
+(`STORAGE`, `PAYMENT_PROVIDER`, `PRICE_SOURCE`, `EMBEDDINGS_PROVIDER`, `AUTH_MODE`, `DNS_RESOLVER`).
+
+### Request path for a tool call
+
+```mermaid
+sequenceDiagram
+  participant C as MCP client (agent / channel)
+  participant H as http/server.ts (POST /mcp)
+  participant A as mcp/auth.ts
+  participant S as McpServer (per request)
+  participant E as mcp/executor.ts
+  participant SV as application service
+  C->>H: JSON-RPC over Streamable HTTP + Bearer token
+  H->>A: authenticate (token hash lookup or JWT)
+  A-->>H: { agentId, role } or 401
+  H->>S: build server with ONLY the role's tools (stateless)
+  S->>E: execute(identity, tool, args)
+  E->>E: allow-list check → rate limit → strict zod parse
+  E->>SV: handler
+  SV-->>E: result / DomainError
+  E->>E: audit (who, tool, outcome; no args, no results)
+  E-->>C: { ok, data } or { ok:false, error }
+```
+
+## 3. The money path
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant AG as sales agent (MCP)
+  participant Q as QuoteService
+  participant KB as KbService
+  participant CH as ChargeService
+  participant KP as Kaia Pay REST
+  participant WH as webhook endpoint
+  participant PE as PaymentEventService (worker)
+  participant F as FulfillmentService
+  participant B as board
+
+  AG->>Q: check_eligibility(product_type, facts)
+  AG->>Q: create_quote(lead, product_type, sku, quantity, term, facts)
+  Q->>Q: plugin eligibility (code) → computePrice(price table, FX micros, buffer bps)
+  Q->>KB: requiredPolicyRefs (global + product) — missing policy ⇒ fail closed
+  alt quantity/amount cap exceeded or eligibility requires review
+    Q->>B: order → awaiting_human + cap_review task
+  else
+    Q-->>AG: order quoted, quote {amount, valid_until, policies_to_disclose}
+  end
+  AG->>Q: accept_quote_terms(order, quote, exact policy refs)
+  AG->>CH: issue_charge(quote_id)
+  CH->>KP: GET /v1/limits (short cache) — unreadable ⇒ refuse (fail closed)
+  alt over per-charge or window limit
+    CH->>B: order → awaiting_human + cap_review task
+  else
+    CH->>KP: POST /v1/charges (Idempotency-Key derived from quote id)
+    KP-->>CH: chargeId, KPY- reference, amount, amountCents, currency, expiresAt, QR
+    CH->>CH: verify amount + amountCents + currency == quote, else awaiting_human
+    CH-->>AG: QR passed through exactly (send with template charge_qr_link)
+  end
+  KP->>WH: signed event (charge.paid …)
+  WH->>WH: HMAC-SHA256 over "{t}.{raw_body}", 5-min tolerance, constant time
+  WH->>WH: insert payment_events (unique provider+evt_ id) → 200 fast
+  WH->>PE: kick async worker
+  PE->>PE: exact charge/amount/currency match
+  PE->>PE: ledger payment_received (GROSS) + order → paid + invoice_due task
+  PE->>F: advance()
+  AG->>F: confirm_provisioning_data(values, read_back_values)
+  F->>F: paid + confirmed ⇒ data_confirmed → provisioning → plugin provisioner
+  F-->>B: active, or failed + provisioning_failure task
+```
+
+Key properties, all enforced in code:
+
+| Step            | Rule                                                                                                                                | Where                                              |
+| --------------- | ----------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------- |
+| Eligibility     | Checked by code before any quote exists; plugin facts schema is strict                                                              | `QuoteService.createQuote`, plugins                |
+| Price           | Only from the active price table; FX is fixed-point (micros), buffer in basis points, rounding up                                   | `domain/pricing/price-table.ts`, `domain/money.ts` |
+| Caps            | `CAP_MAX_QUANTITY` / `CAP_MAX_AMOUNT_MINOR` ⇒ `awaiting_human` + `cap_review` task                                                  | `QuoteService`                                     |
+| Disclosure      | Required policies (`KB_REQUIRED_POLICY_KEYS` + plugin `requiredPolicyKeys`) attached to the quote; missing ⇒ `policy_not_available` | `KbService.requiredPolicyRefs`                     |
+| Acceptance      | Agent must echo exactly the quote's `policies_to_disclose` (doc id, version, content hash)                                          | `QuoteService.acceptTerms`                         |
+| Limits          | Provider limits read before each charge (cache `PROVIDER_LIMITS_CACHE_SECONDS`); unreadable ⇒ no charge                             | `ChargeService.issueCharge`                        |
+| Idempotency     | `Idempotency-Key = "oat-q-" + sha256("charge:" + quoteId)[0..40]`; one charge per quote (DB unique)                                 | `chargeIdempotencyKey`                             |
+| Provider answer | `amount`, `amountCents` and `currency` must equal the quote; otherwise `rejected_mismatch` + escalation                             | `ChargeService.createAtProvider`                   |
+| Paid            | Only `PaymentEventService` (verified `charge.paid`) can transition to `paid`                                                        | `payment-event-service.ts`                         |
+| Ledger          | `payment_received` with the GROSS amount only; commission/net only from settlements                                                 | same                                               |
+| Invoice         | Every verified payment opens an `invoice_due` board task (tax invoice is issued by humans)                                          | same                                               |
+| Provisioning    | Requires `paid` AND double-confirmed data; idempotency key `prov-<orderId>`; failures never auto-retried                            | `FulfillmentService`                               |
+
+Status polls (`get_order_status` with `poll_provider=true`) are informational only and never transition
+an order.
+
+## 4. Order state machine
+
+Copied from `src/domain/order/state-machine.ts`. Illegal transitions throw.
+
+```mermaid
+stateDiagram-v2
+  [*] --> draft
+  draft --> quoted
+  draft --> awaiting_human
+  draft --> cancelled
+  quoted --> charge_issued
+  quoted --> expired
+  quoted --> cancelled
+  quoted --> awaiting_human
+  charge_issued --> paid: verified charge.paid only
+  charge_issued --> expired
+  charge_issued --> cancelled
+  charge_issued --> awaiting_human
+  paid --> data_confirmed
+  paid --> awaiting_human
+  data_confirmed --> provisioning
+  data_confirmed --> awaiting_human
+  provisioning --> active
+  provisioning --> failed
+  provisioning --> awaiting_human
+  failed --> awaiting_human
+  awaiting_human --> quoted: board release
+  awaiting_human --> cancelled: board cancel
+  expired --> paid: verified late payment
+  expired --> awaiting_human
+  active --> [*]
+  cancelled --> [*]
+```
+
+- Terminal states: `active`, `cancelled`. "Paid or later": `paid`, `data_confirmed`, `provisioning`, `active`,
+  `failed` (failed is only reachable after a verified payment). Whether an order is paid is computed by
+  `isOrderPaid` (paid-or-later state, or its charge marked paid by a verified webhook — covers orders
+  held in `awaiting_human` after payment).
+- `charge.paid` is accepted only with `status` = `paid` | `paid_late`. ANY verified payment received at or
+  after the quote's `validUntil` (late flag or not, order `expired` or still `charge_issued`) is recorded
+  and immediately held (`paid → awaiting_human`, reason `late_payment_on_expired_quote` or
+  `payment_after_quote_expired`); it is never auto-provisioned.
+- An issued QR is reused only while the order is `charge_issued` and neither the QR nor the quote has
+  expired; otherwise the order expires and a new quote is required (the `charge_qr_link` template refuses
+  expired QRs too).
+- The board CLI can only release holds whose reasons are cap/eligibility reviews or provider limits
+  (`quantity_cap_exceeded`, `amount_cap_exceeded`, `eligibility_requires_review`,
+  `provider_per_charge_limit_exceeded`, `provider_window_limit_exceeded`) and only while the quote is still
+  valid; other holds are handled manually.
+
+## 5. What agents can never do
+
+`src/mcp/capabilities.ts` declares capability tags for every tool and a list of **forbidden capabilities**
+that no tool, for any role, may carry; a test asserts it, together with forbidden tool-name patterns.
+
+| Forbidden capability                | Only path that exists                                                |
+| ----------------------------------- | -------------------------------------------------------------------- |
+| `payment:mark_paid`                 | verified `charge.paid` webhook → `PaymentEventService`               |
+| `order:set_state`, `order:activate` | application code via the state machine                               |
+| `provision:run`                     | `FulfillmentService` after payment + confirmation                    |
+| `ledger:write`, `ledger:edit`       | payment worker; reversals via `pnpm board ledger-reverse`            |
+| `price:write`                       | `pnpm board load-prices` / deployment config                         |
+| `refund:issue`                      | humans (refund cases auto-escalate)                                  |
+| `wholesaler:fund`                   | none in code (deliberately absent)                                   |
+| `webhook:configure`                 | owner/ops with the provider API (`pnpm board kaia-pay-webhook-help`) |
+| `draft:approve`                     | `pnpm board approve-draft`                                           |
+| `agent:manage`                      | `pnpm board create-agent` / `deactivate-agent`                       |
+| `privacy:erase`                     | `pnpm board erase-subject`, `pnpm privacy:purge`                     |
+
+Additional tool-level guarantees: strict input schemas with bounded strings; customer text is stored as
+data and never interpreted; tools return code-computed figures (`amount_minor`, `display`) only.
+
+## 6. Outbound send policy
+
+Every outbound message goes through `decideSend()` (`src/domain/send-policy.ts`). Anything not
+explicitly `auto` falls to `draft_for_approval`.
+
+| Band                                               | When                                                                                                                                                                                                                                                                                                                                            |
+| -------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `never` (blocked)                                  | paid ads; text claiming _paid_ when the order is not paid-or-later; text claiming _active_ when the order is not `active`; `payment_confirmed` template on an unpaid order; marketing without marketing consent                                                                                                                                 |
+| `draft_for_approval` (board task `draft_approval`) | any marketing; first contact or a business-initiated thread without transactional opt-in; `transactional` without a template; free text containing amounts; `declares_new_condition=true`; open money/legal case or money/legal wording; reply outside a customer-initiated thread or after `REPLY_WINDOW_HOURS` since the last inbound message |
+| `auto` (sent)                                      | a reply in a customer-initiated thread inside the reply window; an approved transactional template (`quote_summary`, `charge_qr_link`, `quote_reminder`, `payment_confirmed`, `purchase_details`) whose body is rendered by code                                                                                                                |
+
+On board approval the `never` rules are re-evaluated against current state and cannot be overridden.
+
+## 7. Knowledge base
+
+- **Structured policy registry.** Documents (`policy`, `faq`, `script`, `product_sheet`,
+  `contract_summary`) carry `doc_id`, `version`, `valid_from`/`valid_to`, `policy_key`, `product_type`,
+  `locale`, `source` and scalar normative `facts`, all versioned together.
+- **Versioning.** Publishing is idempotent by **content hash** (sha256 of content + meaning-bearing
+  metadata). A changed document becomes version _n+1_; the previous version is retired with
+  `valid_to = new valid_from`. Only one active version per `doc_id` (DB unique index).
+- **Retrieval.** Chunks are embedded into `vector(256)` (pgvector, HNSW cosine) and indexed with a
+  `tsvector` (GIN). Candidates from both are fused with **reciprocal rank fusion** (k = 60), then a
+  confidence score (vector similarity + query-term coverage) is computed. If the top confidence is below
+  `KB_MIN_CONFIDENCE` (default 0.30, tuned for the local hashing embedder; re-tune it for a real
+  embedding model), the result is `confirmed=false` with no fragments and the agent must not answer.
+- **Point in time.** `as_of` selects the versions in force at that instant; every result carries a
+  citation (`doc_id`, `version`, `chunk_id`, validity, `content_hash`).
+- **HARD RULE — no figures in the KB.** Prices, FX rates, buffers, quote amounts and expiry, paid/active
+  status, balances and ledger figures never live in the KB. The ingestion linter
+  (`src/domain/kb/lint.ts`) rejects documents whose title, content or facts contain price-like content,
+  and every KB response carries `structured_data_notice` plus `use_tools_for` (e.g. `get_prices`,
+  `get_order_status`) when the query asks for figures or status.
+
+Details: [docs/knowledge-base.md](docs/knowledge-base.md).
+
+## 8. Multi-product plugin model
+
+Everything product-specific sits behind `ProductTypePlugin` (`src/domain/products/plugin.ts`): SKUs and
+pricing unit, strict facts schema, eligibility, lifecycle, confirmation fields (with `mustMatchFact`),
+required policy keys and a `Provisioner`. Orders, quotes, charges, ledger, CRM and KB are shared. Plugins
+are registered in `src/app.ts`. Details: [docs/products.md](docs/products.md).
+
+## 9. Settlement and reconciliation
+
+- Commission and net amounts are known **only** from the provider's settlement (`settlement.confirmed`
+  webhook, or `GET /v1/settlements/latest` as a read-only backup view for `finance_supervisor`).
+- Each `settlement.confirmed` writes exactly one `settlement_reported` ledger entry per `dispersionId`
+  (DB unique index) with the provider-reported gross, commission, net and count; the entry amount is the
+  reported net.
+- Reconciliation is **batch-level**: reported gross and count are compared with the verified payments
+  not yet covered by earlier settlements, and `gross − commission = net` is checked. Any discrepancy opens
+  a `settlement_alert` board task and is **never auto-corrected**. `settlement.rejected` also raises an
+  alert.
+- The provider's settlement rows carry no charge id or `KPY-` reference, so no per-transaction join is
+  assumed (`TODO-sync-with-kaia-pay`).
+
+## 10. Append-only ledger
+
+- `ledger_entries` has `BEFORE UPDATE OR DELETE` and `BEFORE TRUNCATE` triggers that raise an exception.
+- Each entry stores `prev_hash` and `entry_hash = sha256(canonical(prevHash, seq, at, kind, orderId,
+amountMinor, currency, refs, reversesEntryId, memo, createdBy))`; appends are serialized with an advisory
+  lock so `seq` and the chain are linear.
+- Unique indexes allow one `payment_received` per provider charge, one `settlement_reported` per
+  dispersion, one reversal per entry.
+- Corrections are new `reversal` entries (negated amount, `reverses_entry_id`) written only by
+  `pnpm board ledger-reverse`.
+- Entries hold provider references and amounts, never PII.
+- Recommended in production: the application DB role has only `SELECT, INSERT` on `ledger_entries`
+  ([docs/deployment.md](docs/deployment.md)).
+
+## 11. Payment events pipeline
+
+`POST <WEBHOOK_PATH>` reads the raw body (bounded by `WEBHOOK_MAX_BODY_BYTES`), verifies, inserts into
+`payment_events` (unique `(provider, event_id)` ⇒ replay/redelivery dedupe) and answers `200` immediately.
+An in-process worker drains pending events sequentially (kicked on each new event and every 30 s); a
+processing error marks the event `rejected` and opens a `payment_review` task. The `payment_events` table
+is the durable queue.
+
+## 12. Alternatives considered
+
+| Decision             | Chosen                                                                   | Alternatives                          | Why                                                                                                                                                                                                                         |
+| -------------------- | ------------------------------------------------------------------------ | ------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Vector store         | **pgvector** in the same PostgreSQL                                      | Separate vector DB (Qdrant, Pinecone) | One database, one backup, one transaction boundary; versioned documents and chunks are published atomically; corpus is small (policies, FAQs) so HNSW in Postgres is ample; no extra vendor holding business documents.     |
+| Data access          | **Plain SQL** with `pg`                                                  | ORM / query builder                   | The money path relies on explicit transactions, advisory locks, partial unique indexes and triggers; plain SQL keeps them visible and reviewable. Fewer dependencies.                                                       |
+| HTTP                 | **`node:http`**                                                          | Express / Fastify                     | Three routes; raw-body access is required for HMAC; fewer dependencies and less attack surface.                                                                                                                             |
+| Lint/format          | **ESLint (typescript-eslint, type-aware) + Prettier**                    | Biome                                 | Type-aware rules (`no-floating-promises`, `no-misused-promises`) matter for async money code; Biome is faster but its type-aware coverage is narrower; speed is not a bottleneck at this size.                              |
+| Payment backend path | **Provider REST API with merchant API key**                              | Provider's OAuth MCP server           | The backend needs idempotent charge creation, limits and server-side secrets without a user OAuth flow; the provider MCP cannot write webhooks and does not replace the API key. The MCP remains optional for humans/tools. |
+| MCP transport        | **Stateless Streamable HTTP** (`POST /mcp`, JSON responses, no sessions) | Stateful sessions / SSE               | Each request is authenticated and scoped to one agent; no sticky sessions; horizontal scaling is trivial; nothing to resume.                                                                                                |
+| Async payments       | **In-process worker + `payment_events` table**                           | External queue (Redis, SQS-like)      | The table already gives durability and dedupe; one less moving part at this scale. Revisit when running many replicas.                                                                                                      |
+| Validation           | **zod** (env, tool inputs, price tables, provider payloads)              | Hand-written checks / JSON Schema     | One schema language for boot config, MCP schemas and adapters; strict objects reject unknown keys.                                                                                                                          |
+| Money                | **Integer minor units, bigint FX math**                                  | Floats / decimal libraries            | Exactness with no dependency; conversions to provider decimals are string-based.                                                                                                                                            |
+
+## 13. Stack
+
+Node.js ≥ 20.19, TypeScript (strict), `@modelcontextprotocol/sdk`, `zod`, `pg`, PostgreSQL with `pgvector`,
+`jose` (JWT mode), `yaml` (KB front-matter), Vitest 4, ESLint + Prettier, pnpm.
