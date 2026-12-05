@@ -152,10 +152,12 @@ describe('HTTP surface', () => {
       });
       const body = (await list.json()) as { result: { tools: Array<{ name: string }> } };
       expect(body.result.tools.map((t) => t.name).sort()).toEqual([
+        'get_conversation_stats',
         'get_order_status',
         'get_policy',
         'get_prices',
         'get_quote',
+        'list_unanswered_questions',
         'search_knowledge',
       ]);
 

@@ -20,6 +20,10 @@ export const CAPABILITIES = [
   'message:send',
   'finance:read',
   'tasks:read',
+  /** Aggregated business metrics, abandonment list and KB-gap list (read-only). */
+  'analytics:read',
+  /** Conversation outcomes and unanswered questions only (no PII, nothing money-related). */
+  'analytics:write',
 ] as const;
 export type Capability = (typeof CAPABILITIES)[number];
 

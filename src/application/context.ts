@@ -6,6 +6,7 @@ import type { Logger } from '../observability/logger.js';
 import type { ChannelGateway } from '../ports/misc.js';
 import type { PaymentProvider } from '../ports/payments.js';
 import type { Repos, TransactionRunner } from '../ports/repositories.js';
+import { type AnalyticsEmitter, disabledAnalytics } from './analytics.js';
 import type { KbService } from './kb-service.js';
 
 export interface BusinessRules {
@@ -30,6 +31,13 @@ export interface AppContext {
   channels: ChannelGateway;
   kb: KbService;
   rules: BusinessRules;
+  /** Product analytics (PostHog). Optional: absent = disabled no-op. Emits only after commits. */
+  analytics?: AnalyticsEmitter;
+}
+
+/** The context's analytics emitter, or a disabled one (keeps older wiring/tests valid). */
+export function analyticsOf(ctx: AppContext): AnalyticsEmitter {
+  return ctx.analytics ?? disabledAnalytics(ctx.clock, ctx.logger);
 }
 
 export async function createBoardTask(

@@ -4,7 +4,7 @@ import type { Charge, Order, Quote } from '../domain/model.js';
 import { formatMoney } from '../domain/money.js';
 import { ProviderError, type ProviderCharge, type ProviderLimits } from '../ports/payments.js';
 import type { Repos } from '../ports/repositories.js';
-import { type AppContext, createBoardTask } from './context.js';
+import { analyticsOf, type AppContext, createBoardTask } from './context.js';
 import { isOrderPaid, loadOrder, transitionOrder } from './orders.js';
 import { sameRefs } from './quote-service.js';
 
@@ -334,6 +334,12 @@ export class ChargeService {
       return (await tx.charges.get(charge.id)) as Charge;
     });
     this.decrementCachedWindow(charge.amountMinor);
+    analyticsOf(this.ctx).emit('charge_issued', order.leadId, {
+      product_type: order.productType,
+      provider: charge.provider,
+      amount_minor: charge.amountMinor,
+      currency: charge.currency,
+    });
     return { status: 'charge_issued', charge: updated, reused: false };
   }
 

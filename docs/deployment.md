@@ -71,6 +71,9 @@ process exits naming the variables (never their values).
 | `DNS_RESOLVER`                                       | `node`                        | `offline` for tests                                                                        |
 | `WORKSPACE_EXISTING_TENANT_MX_SUFFIXES`              | empty                         | comma-separated                                                                            |
 | `BOARD_TOKEN` / `BOARD_TOKEN_SHA256` / `BOARD_ACTOR` | —                             | board CLI only (see §6)                                                                    |
+| `POSTHOG_API_KEY` / `POSTHOG_HOST`                   | —                             | optional analytics; set both or neither; host https (e.g. `https://eu.i.posthog.com`)      |
+| `ANALYTICS_PSEUDONYM_KEY`                            | —                             | secret ≥ 32 chars; without it PostHog stays disabled (warning at boot)                     |
+| `ANALYTICS_SWEEP_SECONDS`                            | `300`                         | abandonment sweep interval, 30–86400 (only while analytics is enabled)                     |
 
 Production guards (`NODE_ENV=production`): `STORAGE=postgres`, `PAYMENT_PROVIDER≠fake`,
 `DEV_BOOTSTRAP_AGENTS=false`, `KB_SEED_EXAMPLES=false`, `DNS_RESOLVER=node`, and `PRICE_SOURCE=db` or `PRICE_TABLE_FILE` set.
@@ -99,6 +102,25 @@ never edit a migration that may have been applied anywhere. Two guards enforce t
 - `migrations/checksums.json` pins the checksum of every migration; `test/unit/migrations.test.ts` fails if
   a file is edited, missing from the manifest, or numbered out of sequence. Append new entries; never
   change existing ones.
+
+### Migration 002 (analytics) — rollout notes
+
+`002_analytics.sql` is **additive only**: it creates `conversation_insights`, `unanswered_questions` and
+`analytics_emitted` plus new indexes (`quotes.created_at`, `quotes.valid_until`, `charges.expires_at`
+partial, `leads.created_at`). No existing column or row is changed, and the SQL is re-runnable
+(`IF NOT EXISTS`). The index builds take a short write lock on those tables (small at this scale); run
+`pnpm migrate` in a quiet moment, then deploy the new version. Re-check grants afterwards (the runtime
+role needs `SELECT, INSERT, UPDATE, DELETE` on the three new tables).
+
+Rollout on Railway:
+
+1. Run the migration (one-off `node dist/cli/migrate.js`), deploy. With no PostHog variables the release
+   behaves exactly as before plus the new DB-backed tools.
+2. Only once the PostHog **EU** project exists (project setting "Discard client IP data" on, session
+   recording off), set `POSTHOG_API_KEY`, `POSTHOG_HOST=https://eu.i.posthog.com` and
+   `ANALYTICS_PSEUDONYM_KEY` together, and redeploy. Check the boot log line `listening … analytics:
+"posthog"`.
+3. To turn it off again, remove `POSTHOG_API_KEY` and `POSTHOG_HOST`.
 
 ### Suggested roles
 
@@ -152,6 +174,9 @@ Run daily with the host's scheduler:
 ```bash
 node dist/cli/privacy-purge.js            # add --dry-run to preview the count
 ```
+
+The purge also applies `RETENTION_DAYS` to `conversation_insights` and `unanswered_questions` and keeps
+`analytics_emitted` 90 days (see [analytics.md](analytics.md)).
 
 ## 6. Board CLI
 

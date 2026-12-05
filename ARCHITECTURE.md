@@ -29,10 +29,10 @@ src/
     products/                ProductTypePlugin contract + registry
   ports/           Interfaces: repositories, PaymentProvider, PaymentEventVerifier, embeddings, channels, DNS
   application/     Use cases: quote, charge, payment events, fulfillment, messaging, CRM, KB, KB sync,
-                   privacy, finance, board
+                   privacy, finance, board, analytics (metrics, KB gaps, abandonment sweep)
   adapters/        postgres/ (pg + pgvector), memory/, payments/fake-provider.ts,
                    payments/kaia-pay/{rest-provider,webhook-verifier}.ts, embeddings/, file price table,
-                   recording channel gateway
+                   recording channel gateway, analytics/ (no-op and PostHog sinks)
   products/        workspace plugin + stub plugins (virtual-card, mobile-topup, software-subscription)
   mcp/             tools.ts (catalogue), roles.ts (allow-lists), capabilities.ts (forbidden list),
                    executor.ts (authz → rate limit → validation → handler → audit), auth.ts, rate-limit.ts
@@ -46,7 +46,8 @@ src/
 
 Dependencies point inwards: `domain` imports nothing outside itself; `application` depends on `domain`
 and `ports`; adapters implement ports; `app.ts` is the only place that chooses implementations
-(`STORAGE`, `PAYMENT_PROVIDER`, `PRICE_SOURCE`, `EMBEDDINGS_PROVIDER`, `AUTH_MODE`, `DNS_RESOLVER`).
+(`STORAGE`, `PAYMENT_PROVIDER`, `PRICE_SOURCE`, `EMBEDDINGS_PROVIDER`, `AUTH_MODE`, `DNS_RESOLVER`,
+PostHog analytics sink).
 
 ### Request path for a tool call
 
@@ -302,7 +303,16 @@ is the durable queue.
 | Validation           | **zod** (env, tool inputs, price tables, provider payloads)              | Hand-written checks / JSON Schema     | One schema language for boot config, MCP schemas and adapters; strict objects reject unknown keys.                                                                                                                          |
 | Money                | **Integer minor units, bigint FX math**                                  | Floats / decimal libraries            | Exactness with no dependency; conversions to provider decimals are string-based.                                                                                                                                            |
 
-## 13. Stack
+## 13. Analytics and metrics
+
+The database is the source of truth for funnel, abandonment, conversation outcomes and the KB-gap list;
+agents read them through read-only MCP tools (`analytics:read`), and attention/sales/support record
+outcomes and unanswered questions (`analytics:write`, codes or redacted text only). Optionally, the
+`AnalyticsSink` port exports allow-listed, pseudonymous server-side events to PostHog (EU) after each
+commit, fire-and-forget — analytics can never affect the money path. Details and the role table:
+[docs/analytics.md](docs/analytics.md).
+
+## 14. Stack
 
 Node.js ≥ 20.19, TypeScript (strict), `@modelcontextprotocol/sdk`, `zod`, `pg`, PostgreSQL with `pgvector`,
 `jose` (JWT mode), `yaml` (KB front-matter), Vitest 4, ESLint + Prettier, pnpm.
