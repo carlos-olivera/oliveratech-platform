@@ -1,6 +1,6 @@
 import { DomainError } from '../domain/errors.js';
 import type { Order } from '../domain/model.js';
-import { type AppContext, createBoardTask } from './context.js';
+import { analyticsOf, type AppContext, createBoardTask } from './context.js';
 import { loadOrder, transitionOrder } from './orders.js';
 
 const CONFIRMABLE_STATES: readonly Order['state'][] = ['quoted', 'charge_issued', 'paid'];
@@ -99,7 +99,7 @@ export class FulfillmentService {
       outcome = { status: 'failed' as const, reason: 'provisioner_exception' };
     }
     const now = clock.now();
-    return this.ctx.tx.run(async (tx) => {
+    const final = await this.ctx.tx.run(async (tx) => {
       if (outcome.status === 'succeeded') {
         await tx.orders.setProvisioningResult(
           order.id,
@@ -124,5 +124,9 @@ export class FulfillmentService {
       });
       return failed;
     });
+    analyticsOf(this.ctx).emit(final.state === 'active' ? 'order_active' : 'order_failed', final.leadId, {
+      product_type: final.productType,
+    });
+    return final;
   }
 }

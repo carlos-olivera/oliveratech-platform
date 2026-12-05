@@ -52,18 +52,30 @@ async function main() {
   services.paymentEvents.kick();
   services.whatsapp?.gateway.kick();
 
+  // Server-side abandonment events (read + dedupe-insert only), only when analytics is enabled.
+  const sweepTimer = app.analytics.enabled
+    ? setInterval(() => {
+        services.abandonmentSweep
+          .run()
+          .catch((err: unknown) => logger.warn('abandonment sweep failed', { err }));
+      }, config.ANALYTICS_SWEEP_SECONDS * 1000)
+    : null;
+  sweepTimer?.unref();
+
   server.listen(config.PORT, config.HOST, () => {
     logger.info('listening', {
       port: config.PORT,
       storage: config.STORAGE,
       paymentProvider: config.PAYMENT_PROVIDER,
       whatsapp: config.WHATSAPP_ENABLED,
+      analytics: app.analytics.enabled ? 'posthog' : 'disabled',
     });
   });
 
   const shutdown = () => {
     logger.info('shutting down');
     clearInterval(drainTimer);
+    if (sweepTimer) clearInterval(sweepTimer);
     server.close(() => {
       void app.close().then(() => process.exit(0));
     });
