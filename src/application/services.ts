@@ -1,3 +1,4 @@
+import { AbandonmentSweep, AnalyticsService } from './analytics-service.js';
 import { BoardService } from './board-service.js';
 import { ChargeService, type ChargeServiceOptions } from './charge-service.js';
 import type { AppContext } from './context.js';
@@ -23,6 +24,8 @@ export interface Services {
   board: BoardService;
   privacy: PrivacyService;
   kb: KbService;
+  analytics: AnalyticsService;
+  abandonmentSweep: AbandonmentSweep;
 }
 
 export function createServices(
@@ -45,5 +48,7 @@ export function createServices(
     board: new BoardService(ctx),
     privacy: new PrivacyService(ctx, crm),
     kb: ctx.kb,
+    analytics: new AnalyticsService(ctx, crm),
+    abandonmentSweep: new AbandonmentSweep(ctx),
   };
 }

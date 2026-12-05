@@ -7,7 +7,12 @@ The prompt is Spanish-first; English notes for operators are in _italics_. Repla
 
 `get_lead`, `upsert_lead`, `record_consent`, `log_interaction`, `schedule_follow_up`,
 `search_knowledge`, `get_policy`, `get_prices`, `check_eligibility`, `get_order_status`, `open_case`,
-`escalate_to_human`, `send_message`.
+`escalate_to_human`, `send_message`, `record_conversation_outcome`, `report_unanswered_question`.
+
+_Add to the prompt (see [docs/analytics.md](../analytics.md)): "Al cerrar cada conversación, llama a
+record_conversation_outcome con intent y outcome (sin texto libre). Si search_knowledge no confirma o sus
+fragmentos no cubren la pregunta, llama a report_unanswered_question con la pregunta reformulada SIN nombres
+ni datos de contacto." Unconfirmed searches are recorded automatically; reporting is for partial answers._
 
 _Not available: quoting and charging (`create_quote`, `get_quote`, `accept_quote_terms`, `issue_charge`)
 belong to the sales agent._

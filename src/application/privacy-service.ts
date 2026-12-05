@@ -3,6 +3,8 @@ import { TERMINAL_STATES } from '../domain/order/state-machine.js';
 import type { AppContext } from './context.js';
 import type { CrmService } from './crm-service.js';
 
+export const ANALYTICS_EMITTED_RETENTION_DAYS = 90;
+
 /**
  * Data-subject rights and retention. Erasure removes conversational data and PII; orders and the
  * ledger keep non-PII references (ids, amounts) needed for accounting obligations.
@@ -25,6 +27,7 @@ export class PrivacyService {
       followUps: await repos.followUps.listForLead(leadId),
       cases: await repos.cases.listForLead(leadId),
       orders: await repos.orders.listForLead(leadId),
+      conversationInsights: await repos.insights.listForLead(leadId),
     };
   }
 
@@ -35,6 +38,7 @@ export class PrivacyService {
     if (!lead) throw notFound('Lead', leadId);
     const orders = await repos.orders.listForLead(leadId);
     await this.ctx.tx.run(async (tx) => {
+      await tx.insights.deleteForLead(leadId); // before threads/lead (foreign keys)
       await tx.interactions.deleteForLead(leadId);
       await tx.threads.deleteForLead(leadId);
       await tx.followUps.deleteForLead(leadId);
@@ -76,6 +80,23 @@ export class PrivacyService {
       if (!opts.dryRun) await this.eraseSubject(lead.id);
       purged.push(lead.id);
     }
-    return { cutoff: cutoff.toISOString(), dryRun: opts.dryRun, count: purged.length, leadIds: purged };
+    // Analytics tables follow the same window: insights and KB-gap questions not seen since the cutoff
+    // are deleted (whatever their status); emission dedupe rows are kept 90 days.
+    const analytics = opts.dryRun
+      ? null
+      : {
+          insightsDeleted: await repos.insights.deleteRecordedBefore(cutoff),
+          questionsDeleted: await repos.unansweredQuestions.deleteNotSeenSince(cutoff),
+          emittedDeleted: await repos.analytics.purgeEmittedBefore(
+            new Date(clock.now().getTime() - ANALYTICS_EMITTED_RETENTION_DAYS * 86_400_000),
+          ),
+        };
+    return {
+      cutoff: cutoff.toISOString(),
+      dryRun: opts.dryRun,
+      count: purged.length,
+      leadIds: purged,
+      analytics,
+    };
   }
 }

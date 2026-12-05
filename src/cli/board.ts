@@ -1,5 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { PgPriceTable } from '../adapters/postgres/price-table.js';
+import { presentQuestion } from '../application/analytics-service.js';
+import { UNANSWERED_STATUSES, type UnansweredStatus } from '../domain/analytics.js';
 import { AGENT_ROLES, type AgentRole } from '../domain/model.js';
 import { bootstrap, print, requireBoardCredential, runCli } from './common.js';
 
@@ -22,11 +24,13 @@ import { bootstrap, print, requireBoardCredential, runCli } from './common.js';
  *   pnpm board export-subject <leadId>
  *   pnpm board erase-subject <leadId>
  *   pnpm board kaia-pay-webhook-help          # how ops registers the webhook (no network call)
+ *   pnpm board kb-gaps [--status open|added_to_kb|dismissed|all]
+ *   pnpm board kb-gap-resolve <questionId> --status added_to_kb|dismissed   # human-only, never via MCP
  */
 const HELP = `Usage: pnpm board <command> [args]
 Commands: approve-draft, reject-draft, list-drafts, list-tasks, resolve-task, resolve-case, release-order, cancel-order,
           create-agent, deactivate-agent, load-prices, ledger-reverse, export-subject, erase-subject,
-          kaia-pay-webhook-help`;
+          kb-gaps, kb-gap-resolve, kaia-pay-webhook-help`;
 
 const WEBHOOK_HELP = `Kaia Pay webhook registration (ops/owner only, never agents) — contract provisional, TODO-sync-with-kaia-pay.
 
@@ -48,6 +52,16 @@ runCli(async () => {
   const s = app.services;
   const arg = (i: number, name: string) => {
     const v = args[i];
+    if (!v) throw new Error(`Missing argument: ${name}`);
+    return v;
+  };
+  // `--name value` flags (kb-gap commands); positionals are the remaining arguments.
+  const flag = (name: string): string | undefined => {
+    const i = args.indexOf(`--${name}`);
+    return i >= 0 ? args[i + 1] : undefined;
+  };
+  const positional = (i: number, name: string) => {
+    const v = args.filter((a, j) => !a.startsWith('--') && !args[j - 1]?.startsWith('--'))[i];
     if (!v) throw new Error(`Missing argument: ${name}`);
     return v;
   };
@@ -114,6 +128,25 @@ runCli(async () => {
         return print(await s.privacy.exportSubject(arg(0, 'leadId')));
       case 'erase-subject':
         return print(await s.privacy.eraseSubject(arg(0, 'leadId')));
+      case 'kb-gaps': {
+        const status = flag('status') ?? 'open';
+        if (status !== 'all' && !UNANSWERED_STATUSES.includes(status as UnansweredStatus))
+          throw new Error(`--status must be one of ${UNANSWERED_STATUSES.join(', ')}, all`);
+        const items = await s.analytics.listUnansweredQuestions({
+          status: status === 'all' ? null : (status as UnansweredStatus),
+          days: null,
+          minOccurrences: 1,
+          limit: 200,
+        });
+        return print(items.map(presentQuestion));
+      }
+      case 'kb-gap-resolve': {
+        const status = flag('status');
+        if (status !== 'added_to_kb' && status !== 'dismissed')
+          throw new Error('--status must be added_to_kb or dismissed');
+        const r = await s.analytics.resolveKbGap(positional(0, 'questionId'), status, actor);
+        return print(r ? presentQuestion(r) : null);
+      }
       default:
         throw new Error(`Unknown command ${cmd}\n${HELP}`);
     }

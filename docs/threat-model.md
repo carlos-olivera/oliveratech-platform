@@ -26,6 +26,7 @@ flowchart LR
   CORE --> DB[(PostgreSQL)]
   CORE --> PROVAPI[Provider REST API]
   CORE --> EMB[Embeddings API - optional]
+  CORE --> PH[PostHog EU - optional, pseudonymous events]
 ```
 
 LLM agents are treated as **semi-trusted**: authenticated, but assumed to be manipulable by customer
@@ -144,6 +145,26 @@ _Customer text tries to make an agent grant discounts, declare payment, skip ter
 - Webhook processing is asynchronous so the endpoint answers quickly.
 - Front the service with a reverse proxy / WAF for IP-level rate limiting.
 
+### 15. Analytics egress and metrics tools (I, E)
+
+_New outbound egress to PostHog (EU) and new MCP metrics tools._ Details: [analytics.md](analytics.md).
+
+- Egress happens only when `POSTHOG_API_KEY`, `POSTHOG_HOST` (https) and `ANALYTICS_PSEUDONYM_KEY` are all
+  set; otherwise the no-op sink makes no network calls. Half-configured PostHog fails at boot; a missing
+  pseudonym key disables analytics (fail closed on privacy).
+- PII leak mitigations: strict per-event allow-list schemas (bounded enums/ints/booleans/slugs), a final
+  regex safety net that drops events with e-mail-, phone/NIT- or URL-like strings, HMAC pseudonymous ids
+  (never the lead id), no person profiles, no GeoIP, no free text, facts, QR data or provider references.
+  Unit tests push phone/e-mail/name/NIT fixtures through the whole money path and assert none reaches the
+  serialized payload.
+- Availability/integrity: capture is fire-and-forget after commit, bounded queue, ≤ 5 s timeouts and
+  bounded retries; analytics failures cannot change business outcomes or block MCP calls/the money path.
+- Metrics tools are deny-by-default per role; none can mutate orders, quotes, charges, the ledger or
+  prices (capability test); the two write tools store only codes or redacted text. Abandoned-quote
+  listings return ids, stage and consent flag only — never contact data. Marking KB gaps resolved is a
+  board CLI action, not an MCP tool.
+- KB-gap text is customer text: stored only after redaction, never interpreted, not linked to a person.
+
 ## Residual risks and open items
 
 | Item                                                                                                                                                                                       | Status                                                                                                                                                                                                                                                                                                                                                                     |
@@ -157,4 +178,5 @@ _Customer text tries to make an agent grant discounts, declare payment, skip ter
 | A compromised agent tries to unlock `auto` sends (forge inbound messages, grant consent, close money/legal cases)                                                                          | Mitigated (review 2026-12-01, M2): only the non-LLM `channel_gateway` identity creates verified inbound messages (customer threads, reply windows); consent grants by LLM agents need a verified inbound message as evidence; money/legal cases are closed only via `pnpm board resolve-case`. Residual: the channel bridge itself must be trusted and its token protected |
 | Free-text fields (escalation reasons, board task reasons, case notes) may contain PII written by agents                                                                                    | Mitigated on erasure (cases deleted, escalation reasons redacted); minimise PII in free text                                                                                                                                                                                                                                                                               |
 | `/healthz` is a liveness check only (does not test the DB)                                                                                                                                 | Accepted                                                                                                                                                                                                                                                                                                                                                                   |
+| KB-gap question text may still contain a customer name or an unusual identifier format after automatic redaction                                                                           | Accepted; not linked to a person, purged by retention, agents instructed not to include names                                                                                                                                                                                                                                                                              |
 | The redaction patterns may not recognise every provider-specific secret format                                                                                                             | Keep secrets out of log fields; extend patterns as needed                                                                                                                                                                                                                                                                                                                  |

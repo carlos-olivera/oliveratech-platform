@@ -2,7 +2,8 @@ import type { Charge, PaymentEventRecord } from '../domain/model.js';
 import { decimalToMinor } from '../domain/money.js';
 import type { NormalizedEventData, PaymentEventVerifier, WebhookRequest } from '../ports/payments.js';
 import type { Repos } from '../ports/repositories.js';
-import { type AppContext, createBoardTask } from './context.js';
+import type { PendingAnalyticsEvent } from './analytics.js';
+import { analyticsOf, type AppContext, createBoardTask } from './context.js';
 import type { FulfillmentService } from './fulfillment-service.js';
 import type { MessagingService } from './messaging-service.js';
 import { loadOrder, transitionOrder } from './orders.js';
@@ -16,6 +17,8 @@ interface ProcessOutcome {
   outcome: string;
   /** Post-commit follow-ups (provisioning attempt, customer notification). */
   paidOrderId?: string;
+  /** Analytics events emitted only after the transaction committed. */
+  analytics?: PendingAnalyticsEvent[];
 }
 
 /**
@@ -112,6 +115,7 @@ export class PaymentEventService {
           continue;
         }
         processed++;
+        analyticsOf(this.ctx).emitAll(result.analytics);
         if (result.paidOrderId) await this.afterPaid(result.paidOrderId);
       }
     }
@@ -293,20 +297,38 @@ export class PaymentEventService {
     // price/FX and conditions hold, so ANY payment after it (late flag or not, order expired or still
     // charge_issued because no charge.expired arrived) is recorded but held for human review.
     const quoteExpired = quote !== null && now.getTime() >= quote.validUntil.getTime();
+    const confirmed = (held: boolean): PendingAnalyticsEvent[] => [
+      {
+        name: 'payment_confirmed',
+        leadId: order.leadId,
+        props: {
+          product_type: order.productType,
+          amount_minor: charge.amountMinor,
+          currency: charge.currency,
+          late,
+          held,
+        },
+      },
+    ];
     if (order.state === 'charge_issued' || order.state === 'expired') {
       const paid = await transitionOrder(tx, order, 'paid', now);
       if (quoteExpired || order.state === 'expired') {
         const reason = late ? 'late_payment_on_expired_quote' : 'payment_after_quote_expired';
         await transitionOrder(tx, paid, 'awaiting_human', now, reason);
         await this.task(tx, 'payment_review', reason, order.id, { eventId: ev.eventId });
-        return { status: 'processed', outcome: 'paid_held_for_review' };
+        return { status: 'processed', outcome: 'paid_held_for_review', analytics: confirmed(true) };
       }
-      return { status: 'processed', outcome: late ? 'paid_late' : 'paid', paidOrderId: order.id };
+      return {
+        status: 'processed',
+        outcome: late ? 'paid_late' : 'paid',
+        paidOrderId: order.id,
+        analytics: confirmed(false),
+      };
     }
     await this.task(tx, 'payment_review', `payment_received_in_state_${order.state}`, order.id, {
       eventId: ev.eventId,
     });
-    return { status: 'processed', outcome: 'paid_in_unexpected_state' };
+    return { status: 'processed', outcome: 'paid_in_unexpected_state', analytics: confirmed(true) };
   }
 
   private async onChargeEnded(

@@ -7,7 +7,13 @@ Spanish-first prompt; English operator notes in _italics_.
 
 `get_lead`, `search_knowledge`, `get_policy`, `get_prices`, `get_order_status`, `get_order`,
 `log_interaction`, `schedule_follow_up`, `confirm_provisioning_data`, `open_case`, `update_case`,
-`escalate_to_human`, `send_message`.
+`escalate_to_human`, `send_message`, `list_unanswered_questions`, `get_conversation_stats`,
+`record_conversation_outcome`, `report_unanswered_question`.
+
+_Add to the prompt (see [docs/analytics.md](../analytics.md)): "Al cerrar cada conversación,
+record_conversation_outcome (intent + outcome, kb_gap=true si faltó información en la KB). Preguntas que la
+KB no cubrió: report_unanswered_question, sin nombres ni datos de contacto." list_unanswered_questions and
+get_conversation_stats are for periodic reviews; marking a gap as resolved is a board action._
 
 _Not available: lead creation, consent recording, quoting and charging. Support cannot refund — refund
 requests become cases that escalate to the board automatically._
