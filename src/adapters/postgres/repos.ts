@@ -1,4 +1,5 @@
 import type pg from 'pg';
+import type { ConversationInsight, QuoteFactRow, UnansweredQuestion } from '../../domain/analytics.js';
 import { DomainError } from '../../domain/errors.js';
 import type { KbCandidate, KbChunk, KbDocument, KbSearchFilter } from '../../domain/kb/model.js';
 import { GENESIS_HASH, ledgerEntryHash } from '../../domain/ledger.js';
@@ -261,6 +262,77 @@ const toKbDoc = (r: Row): KbDocument => ({
   syncSource: r.sync_source,
   createdAt: d(r.created_at),
 });
+
+const toInsight = (r: Row): ConversationInsight => ({
+  id: r.id,
+  threadId: r.thread_id,
+  leadId: r.lead_id,
+  channel: r.channel,
+  locale: r.locale,
+  intent: r.intent,
+  outcome: r.outcome,
+  kbGap: r.kb_gap,
+  recordedBy: r.recorded_by,
+  recordedAt: d(r.recorded_at),
+  recordedDay: r.recorded_day_text,
+});
+
+const toQuestion = (r: Row): UnansweredQuestion => ({
+  id: r.id,
+  questionHash: r.question_hash,
+  question: r.question,
+  locale: r.locale,
+  channel: r.channel,
+  intent: r.intent,
+  status: r.status,
+  occurrences: num(r.occurrences),
+  firstSeenAt: d(r.first_seen_at),
+  lastSeenAt: d(r.last_seen_at),
+  bestScore: r.best_score === null ? null : num(r.best_score),
+  resolvedBy: r.resolved_by,
+  resolvedAt: dn(r.resolved_at),
+});
+
+const toQuoteFact = (r: Row): QuoteFactRow => ({
+  quoteId: r.quote_id,
+  orderId: r.order_id,
+  leadId: r.lead_id,
+  productType: r.product_type,
+  sku: r.sku,
+  quantity: r.quantity,
+  amountMinor: num(r.amount_minor),
+  currency: r.currency,
+  quoteCreatedAt: d(r.quote_created_at),
+  validUntil: d(r.valid_until),
+  orderState: r.order_state,
+  termsAccepted: r.terms_accepted,
+  leadStage: r.lead_stage,
+  channel: r.channel,
+  chargeId: r.charge_id,
+  chargeProvider: r.charge_provider,
+  chargeStatus: r.charge_status,
+  chargeExpiresAt: dn(r.charge_expires_at),
+  chargeUpdatedAt: dn(r.charge_updated_at),
+});
+
+/** Read model shared by every analytics query (same join as the in-memory adapter). */
+const QUOTE_FACTS_SQL = `SELECT q.id AS quote_id, q.order_id, o.lead_id, q.product_type, q.sku, q.quantity, q.amount_minor,
+    q.currency, q.created_at AS quote_created_at, q.valid_until, o.state AS order_state,
+    (o.accepted_at IS NOT NULL) AS terms_accepted, l.stage AS lead_stage, l.contact_channel AS channel,
+    c.id AS charge_id, c.provider AS charge_provider, c.status AS charge_status, c.expires_at AS charge_expires_at,
+    c.updated_at AS charge_updated_at
+  FROM quotes q
+  JOIN orders o ON o.id = q.order_id
+  JOIN leads l ON l.id = o.lead_id
+  LEFT JOIN charges c ON c.quote_id = q.id`;
+
+/** SQL twin of `isAbandonedQuote` / `abandonmentStage` (domain/analytics.ts); `$2` is "now". */
+const ABANDONED_QUOTE_SQL = `q.valid_until < $2 AND o.state IN ('quoted','charge_issued','expired')
+  AND (c.status IS NULL OR c.status <> 'paid')`;
+const STAGE_SQL = `(CASE WHEN c.status IN ('qr_issued','expired') THEN 'qr_issued' ELSE 'quoted_only' END)`;
+/** SQL twin of `isAbandonedCharge`. */
+const ABANDONED_CHARGE_SQL = `c.status IN ('qr_issued','expired') AND c.expires_at IS NOT NULL AND c.expires_at < $2
+  AND o.state IN ('charge_issued','expired')`;
 
 /** Builds a sanitized OR-tsquery from free text (letters/digits only → safe for to_tsquery). */
 export function toOrTsQuery(text: string): string | null {
@@ -1219,6 +1291,162 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
       },
     },
     kb,
+    insights: {
+      async insertOnce(i) {
+        const r = await q(
+          `INSERT INTO conversation_insights (id, thread_id, lead_id, channel, locale, intent, outcome, kb_gap, recorded_by, recorded_at, recorded_day)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::date)
+           ON CONFLICT (lead_id, (COALESCE(thread_id, '')), intent, outcome, recorded_day) DO NOTHING
+           RETURNING *, to_char(recorded_day, 'YYYY-MM-DD') AS recorded_day_text`,
+          [
+            i.id,
+            i.threadId,
+            i.leadId,
+            i.channel,
+            i.locale,
+            i.intent,
+            i.outcome,
+            i.kbGap,
+            i.recordedBy,
+            i.recordedAt,
+            i.recordedDay,
+          ],
+        );
+        if (r.rows[0]) return { insight: toInsight(r.rows[0]), duplicate: false };
+        const existing = await one(
+          `SELECT *, to_char(recorded_day, 'YYYY-MM-DD') AS recorded_day_text FROM conversation_insights
+           WHERE lead_id = $1 AND COALESCE(thread_id, '') = COALESCE($2::text, '') AND intent = $3 AND outcome = $4
+             AND recorded_day = $5::date`,
+          [i.leadId, i.threadId, i.intent, i.outcome, i.recordedDay],
+          toInsight,
+        );
+        if (!existing) throw new DomainError('conflict', 'Conversation outcome could not be recorded');
+        return { insight: existing, duplicate: true };
+      },
+      listForLead: (id) =>
+        many(
+          `SELECT *, to_char(recorded_day, 'YYYY-MM-DD') AS recorded_day_text FROM conversation_insights
+           WHERE lead_id = $1 ORDER BY recorded_at, id`,
+          [id],
+          toInsight,
+        ),
+      list: (f) =>
+        many(
+          `SELECT *, to_char(recorded_day, 'YYYY-MM-DD') AS recorded_day_text FROM conversation_insights
+           WHERE recorded_at >= $1 AND recorded_at < $2 AND ($3::text IS NULL OR channel = $3) AND ($4::text IS NULL OR intent = $4)
+           ORDER BY recorded_at, id LIMIT $5`,
+          [f.from, f.to, f.channel ?? null, f.intent ?? null, f.limit],
+          toInsight,
+        ),
+      async deleteForLead(id) {
+        await q('DELETE FROM conversation_insights WHERE lead_id = $1', [id]);
+      },
+      async deleteRecordedBefore(before) {
+        return (await q('DELETE FROM conversation_insights WHERE recorded_at < $1', [before])).rowCount ?? 0;
+      },
+    },
+    unansweredQuestions: {
+      async upsert(x) {
+        const r = await q(
+          `INSERT INTO unanswered_questions (id, question_hash, question, locale, channel, intent, status, occurrences,
+             first_seen_at, last_seen_at, best_score, resolved_by, resolved_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+           ON CONFLICT (question_hash, locale) DO UPDATE SET
+             occurrences = unanswered_questions.occurrences + 1,
+             last_seen_at = GREATEST(unanswered_questions.last_seen_at, EXCLUDED.last_seen_at),
+             best_score = CASE WHEN unanswered_questions.best_score IS NULL THEN EXCLUDED.best_score
+                               WHEN EXCLUDED.best_score IS NULL THEN unanswered_questions.best_score
+                               ELSE GREATEST(unanswered_questions.best_score, EXCLUDED.best_score) END,
+             intent = COALESCE(unanswered_questions.intent, EXCLUDED.intent),
+             channel = COALESCE(unanswered_questions.channel, EXCLUDED.channel),
+             status = CASE WHEN unanswered_questions.status = 'added_to_kb' THEN 'open' ELSE unanswered_questions.status END,
+             resolved_by = CASE WHEN unanswered_questions.status = 'added_to_kb' THEN NULL ELSE unanswered_questions.resolved_by END,
+             resolved_at = CASE WHEN unanswered_questions.status = 'added_to_kb' THEN NULL ELSE unanswered_questions.resolved_at END
+           RETURNING *`,
+          [
+            x.id,
+            x.questionHash,
+            x.question,
+            x.locale,
+            x.channel,
+            x.intent,
+            x.status,
+            x.occurrences,
+            x.firstSeenAt,
+            x.lastSeenAt,
+            x.bestScore,
+            x.resolvedBy,
+            x.resolvedAt,
+          ],
+        );
+        return toQuestion(r.rows[0] as Row);
+      },
+      get: (id) => one('SELECT * FROM unanswered_questions WHERE id = $1', [id], toQuestion),
+      list: (f) =>
+        many(
+          `SELECT * FROM unanswered_questions
+           WHERE ($1::text IS NULL OR status = $1) AND ($2::timestamptz IS NULL OR last_seen_at >= $2) AND occurrences >= $3
+           ORDER BY occurrences DESC, last_seen_at DESC, id LIMIT $4`,
+          [f.status, f.seenSince, f.minOccurrences, f.limit],
+          toQuestion,
+        ),
+      async setStatus(id, status, by, at) {
+        await q(
+          'UPDATE unanswered_questions SET status = $2, resolved_by = $3, resolved_at = $4 WHERE id = $1',
+          [id, status, by, at],
+        );
+      },
+      async deleteNotSeenSince(before) {
+        return (await q('DELETE FROM unanswered_questions WHERE last_seen_at < $1', [before])).rowCount ?? 0;
+      },
+    },
+    analytics: {
+      quoteCohort: (f) =>
+        many(
+          `${QUOTE_FACTS_SQL}
+           WHERE q.created_at >= $1 AND q.created_at < $2 AND ($3::text IS NULL OR q.product_type = $3)
+             AND ($4::text IS NULL OR l.contact_channel = $4)
+           ORDER BY q.created_at, q.id LIMIT $5`,
+          [f.from, f.to, f.productType ?? null, f.channel ?? null, f.limit],
+          toQuoteFact,
+        ),
+      async countLeadsCreated(f) {
+        const r = await q(
+          `SELECT COUNT(*) AS n FROM leads WHERE created_at >= $1 AND created_at < $2 AND ($3::text IS NULL OR contact_channel = $3)`,
+          [f.from, f.to, f.channel ?? null],
+        );
+        return num(r.rows[0]?.n ?? 0);
+      },
+      listAbandonedQuotes: (f) =>
+        many(
+          `${QUOTE_FACTS_SQL}
+           WHERE q.valid_until >= $1 AND ${ABANDONED_QUOTE_SQL}
+             AND ($3::text IS NULL OR ${STAGE_SQL} = $3)
+             AND (NOT $4 OR NOT EXISTS (SELECT 1 FROM analytics_emitted e WHERE e.kind = 'quote_abandoned' AND e.ref_id = q.id))
+           ORDER BY q.valid_until, q.id LIMIT $5`,
+          [f.expiredFrom, f.expiredTo, f.stage ?? null, f.notEmitted === true, f.limit],
+          toQuoteFact,
+        ),
+      listAbandonedCharges: (f) =>
+        many(
+          `${QUOTE_FACTS_SQL}
+           WHERE c.expires_at >= $1 AND ${ABANDONED_CHARGE_SQL}
+             AND (NOT $3 OR NOT EXISTS (SELECT 1 FROM analytics_emitted e WHERE e.kind = 'qr_abandoned' AND e.ref_id = c.id))
+           ORDER BY c.expires_at, c.id LIMIT $4`,
+          [f.expiredFrom, f.expiredTo, f.notEmitted === true, f.limit],
+          toQuoteFact,
+        ),
+      async markEmitted(kind, refId, at) {
+        const r = await q(
+          'INSERT INTO analytics_emitted (kind, ref_id, emitted_at) VALUES ($1,$2,$3) ON CONFLICT (kind, ref_id) DO NOTHING',
+          [kind, refId, at],
+        );
+        return r.rowCount === 1;
+      },
+      async purgeEmittedBefore(before) {
+        return (await q('DELETE FROM analytics_emitted WHERE emitted_at < $1', [before])).rowCount ?? 0;
+      },
+    },
   };
 }
 

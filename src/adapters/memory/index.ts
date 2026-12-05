@@ -1,3 +1,11 @@
+import {
+  abandonmentStage,
+  type ConversationInsight,
+  isAbandonedCharge,
+  isAbandonedQuote,
+  type QuoteFactRow,
+  type UnansweredQuestion,
+} from '../../domain/analytics.js';
 import { DomainError } from '../../domain/errors.js';
 import type { KbCandidate, KbChunk, KbDocument, KbSearchFilter } from '../../domain/kb/model.js';
 import { GENESIS_HASH, ledgerEntryHash } from '../../domain/ledger.js';
@@ -276,6 +284,49 @@ export function createMemoryRepos(): MemoryRepos {
   const waUsage = new Table<WhatsAppUsageMonth>();
   const auditRecords: AuditRecord[] = [];
   const ledger = new MemoryLedger();
+  const insights = new Table<ConversationInsight>();
+  const questions = new Table<UnansweredQuestion>();
+  const emitted = new Map<string, Date>();
+
+  /** Same join as the Postgres read model: quote ⋈ order ⋈ lead ⟕ charge. */
+  const quoteFacts = (): QuoteFactRow[] => {
+    const chargeByQuote = new Map(charges.all().map((c) => [c.quoteId, c]));
+    const out: QuoteFactRow[] = [];
+    for (const q of quotes.all()) {
+      const o = orders.get(q.orderId);
+      const l = o ? leads.get(o.leadId) : null;
+      if (!o || !l) continue;
+      const c = chargeByQuote.get(q.id) ?? null;
+      out.push({
+        quoteId: q.id,
+        orderId: o.id,
+        leadId: l.id,
+        productType: q.productType,
+        sku: q.sku,
+        quantity: q.quantity,
+        amountMinor: q.amountMinor,
+        currency: q.currency,
+        quoteCreatedAt: q.createdAt,
+        validUntil: q.validUntil,
+        orderState: o.state,
+        termsAccepted: o.acceptedAt !== null,
+        leadStage: l.stage,
+        channel: l.contactChannel,
+        chargeId: c?.id ?? null,
+        chargeProvider: c?.provider ?? null,
+        chargeStatus: c?.status ?? null,
+        chargeExpiresAt: c?.expiresAt ?? null,
+        chargeUpdatedAt: c?.updatedAt ?? null,
+      });
+    }
+    return out;
+  };
+  const inRange = (d: Date | null, from: Date, to: Date) =>
+    d !== null && d.getTime() >= from.getTime() && d.getTime() < to.getTime();
+  const byTimeThenId =
+    <T>(time: (r: T) => Date | null, id: (r: T) => string | null) =>
+    (a: T, b: T) =>
+      (time(a)?.getTime() ?? 0) - (time(b)?.getTime() ?? 0) || String(id(a)).localeCompare(String(id(b)));
 
   return {
     auditRecords,
@@ -548,6 +599,167 @@ export function createMemoryRepos(): MemoryRepos {
       },
     },
     kb: new MemoryKbStore(),
+    insights: {
+      insertOnce: async (i) => {
+        const existing = insights
+          .all()
+          .find(
+            (x) =>
+              x.leadId === i.leadId &&
+              (x.threadId ?? '') === (i.threadId ?? '') &&
+              x.intent === i.intent &&
+              x.outcome === i.outcome &&
+              x.recordedDay === i.recordedDay,
+          );
+        if (existing) return { insight: existing, duplicate: true };
+        insights.put(i.id, i);
+        return { insight: clone(i), duplicate: false };
+      },
+      listForLead: async (id) => insights.all().filter((x) => x.leadId === id),
+      list: async (q) =>
+        insights
+          .all()
+          .filter(
+            (x) =>
+              inRange(x.recordedAt, q.from, q.to) &&
+              (!q.channel || x.channel === q.channel) &&
+              (!q.intent || x.intent === q.intent),
+          )
+          .sort(
+            byTimeThenId(
+              (x) => x.recordedAt,
+              (x) => x.id,
+            ),
+          )
+          .slice(0, q.limit),
+      deleteForLead: async (id) => insights.deleteWhere((x) => x.leadId === id),
+      deleteRecordedBefore: async (before) => {
+        const n = insights.all().filter((x) => x.recordedAt < before).length;
+        insights.deleteWhere((x) => x.recordedAt < before);
+        return n;
+      },
+    },
+    unansweredQuestions: {
+      upsert: async (q) => {
+        const existing = questions
+          .all()
+          .find((x) => x.questionHash === q.questionHash && x.locale === q.locale);
+        if (!existing) {
+          questions.put(q.id, q);
+          return clone(q);
+        }
+        const best =
+          existing.bestScore === null
+            ? q.bestScore
+            : q.bestScore === null
+              ? existing.bestScore
+              : Math.max(existing.bestScore, q.bestScore);
+        questions.patch(existing.id, {
+          occurrences: existing.occurrences + 1,
+          lastSeenAt: maxDate(existing.lastSeenAt, q.lastSeenAt),
+          bestScore: best,
+          intent: existing.intent ?? q.intent,
+          channel: existing.channel ?? q.channel,
+          ...(existing.status === 'added_to_kb'
+            ? { status: 'open' as const, resolvedBy: null, resolvedAt: null }
+            : {}),
+        });
+        return questions.get(existing.id) as UnansweredQuestion;
+      },
+      get: async (id) => questions.get(id),
+      list: async (q) =>
+        questions
+          .all()
+          .filter(
+            (x) =>
+              (!q.status || x.status === q.status) &&
+              (!q.seenSince || x.lastSeenAt >= q.seenSince) &&
+              x.occurrences >= q.minOccurrences,
+          )
+          .sort(
+            (a, b) =>
+              b.occurrences - a.occurrences ||
+              b.lastSeenAt.getTime() - a.lastSeenAt.getTime() ||
+              a.id.localeCompare(b.id),
+          )
+          .slice(0, q.limit),
+      setStatus: async (id, status, by, at) =>
+        questions.patch(id, { status, resolvedBy: by, resolvedAt: at }),
+      deleteNotSeenSince: async (before) => {
+        const n = questions.all().filter((x) => x.lastSeenAt < before).length;
+        questions.deleteWhere((x) => x.lastSeenAt < before);
+        return n;
+      },
+    },
+    analytics: {
+      quoteCohort: async (q) =>
+        quoteFacts()
+          .filter(
+            (r) =>
+              inRange(r.quoteCreatedAt, q.from, q.to) &&
+              (!q.productType || r.productType === q.productType) &&
+              (!q.channel || r.channel === q.channel),
+          )
+          .sort(
+            byTimeThenId(
+              (r) => r.quoteCreatedAt,
+              (r) => r.quoteId,
+            ),
+          )
+          .slice(0, q.limit),
+      countLeadsCreated: async (q) =>
+        leads
+          .all()
+          .filter((l) => inRange(l.createdAt, q.from, q.to) && (!q.channel || l.contactChannel === q.channel))
+          .length,
+      listAbandonedQuotes: async (q) =>
+        quoteFacts()
+          .filter(
+            (r) =>
+              inRange(r.validUntil, q.expiredFrom, q.expiredTo) &&
+              isAbandonedQuote(r, q.expiredTo) &&
+              (!q.stage || abandonmentStage(r) === q.stage) &&
+              !(q.notEmitted && emitted.has(`quote_abandoned:${r.quoteId}`)),
+          )
+          .sort(
+            byTimeThenId(
+              (r) => r.validUntil,
+              (r) => r.quoteId,
+            ),
+          )
+          .slice(0, q.limit),
+      listAbandonedCharges: async (q) =>
+        quoteFacts()
+          .filter(
+            (r) =>
+              inRange(r.chargeExpiresAt, q.expiredFrom, q.expiredTo) &&
+              isAbandonedCharge(r, q.expiredTo) &&
+              !(q.notEmitted && emitted.has(`qr_abandoned:${r.chargeId}`)),
+          )
+          .sort(
+            byTimeThenId(
+              (r) => r.chargeExpiresAt,
+              (r) => r.chargeId,
+            ),
+          )
+          .slice(0, q.limit),
+      markEmitted: async (kind, refId, at) => {
+        const key = `${kind}:${refId}`;
+        if (emitted.has(key)) return false;
+        emitted.set(key, new Date(at));
+        return true;
+      },
+      purgeEmittedBefore: async (before) => {
+        let n = 0;
+        for (const [k, at] of emitted) {
+          if (at < before) {
+            emitted.delete(k);
+            n++;
+          }
+        }
+        return n;
+      },
+    },
   };
 }
 

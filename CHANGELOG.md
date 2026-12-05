@@ -28,6 +28,26 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Privacy export/erasure cover WhatsApp records and unprocessed webhook data.
 - Migration `002_whatsapp.sql` (additive; widens the outbox status check).
 
+### Added (analytics & agent-readable metrics — see docs/analytics.md)
+
+- Migration `003_analytics.sql` (additive): `conversation_insights`, `unanswered_questions`,
+  `analytics_emitted` and read indexes; memory and Postgres adapters with identical semantics.
+- Optional PostHog (EU) export through a new `AnalyticsSink` port: `NoopAnalyticsSink` /
+  `PostHogAnalyticsSink` (global `fetch`, bounded queue, batching, retries, never throws). Enabled only with
+  `POSTHOG_API_KEY` + `POSTHOG_HOST` + `ANALYTICS_PSEUDONYM_KEY`; HMAC pseudonymous ids, strict per-event
+  allow-list plus PII safety net, no person profiles, no GeoIP.
+- Server-side events after commit: `lead_created`, `quote_created`, `terms_accepted`, `charge_issued`,
+  `payment_confirmed`, `order_active`, `order_failed`, `conversation_outcome`, `kb_gap_detected`, and
+  `quote_abandoned` / `qr_abandoned` from the exactly-once `AbandonmentSweep`
+  (`ANALYTICS_SWEEP_SECONDS`).
+- MCP tools (capabilities `analytics:read` / `analytics:write`, deny by default): `get_funnel_stats`,
+  `list_abandoned_quotes`, `list_unanswered_questions`, `get_conversation_stats`,
+  `record_conversation_outcome`, `report_unanswered_question`.
+- Automatic KB-gap capture when `search_knowledge` has no confident answer (redacted, deduplicated);
+  board CLI `kb-gaps` and `kb-gap-resolve` (human-only).
+- Privacy: insights are exported/erased with the subject; `privacy:purge` applies `RETENTION_DAYS` to
+  insights and KB-gap questions and keeps `analytics_emitted` 90 days.
+
 ### Fixed (independent review 2026-12-01 — see docs/reviews/2026-12-01-antigravity.md)
 
 - Money path: `charge.paid` requires status `paid`/`paid_late`; any payment at/after quote expiry is held

@@ -308,40 +308,49 @@ Deny by default: a tool not granted to a role is neither listed nor callable, an
 authorization on every call. All input schemas are strict (unknown keys rejected). Source of truth:
 `src/mcp/tools.ts` and `src/mcp/roles.ts`.
 
-| Tool                         | Roles                                                  | Read-only |
-| ---------------------------- | ------------------------------------------------------ | --------- |
-| `get_lead`                   | attention, sales, support, marketing                   | yes       |
-| `upsert_lead`                | attention, sales, marketing, channel_gateway           | no        |
-| `record_consent`             | attention, sales, marketing, channel_gateway¹          | no        |
-| `move_lead_stage`            | sales                                                  | no        |
-| `log_interaction`            | attention, sales, support, marketing, channel_gateway¹ | no        |
-| `schedule_follow_up`         | attention, sales, support                              | no        |
-| `search_knowledge`           | attention, sales, support, marketing, ceo, qa          | yes       |
-| `get_policy`                 | attention, sales, support, marketing, ceo, qa          | yes       |
-| `get_prices`                 | attention, sales, support, marketing, ceo, qa          | yes       |
-| `check_eligibility`          | attention, sales                                       | yes       |
-| `create_quote`               | sales                                                  | no        |
-| `get_quote`                  | sales, finance_supervisor, ceo, qa                     | yes       |
-| `accept_quote_terms`         | sales                                                  | no        |
-| `issue_charge`               | sales                                                  | no        |
-| `get_order_status`           | attention, sales, support, finance_supervisor, ceo, qa | yes       |
-| `get_order`                  | support, finance_supervisor, ceo                       | yes       |
-| `confirm_provisioning_data`  | sales, support                                         | no        |
-| `open_case`                  | attention, support                                     | no        |
-| `update_case`                | support (not `resolved` for billing/refund/legal)      | no        |
-| `escalate_to_human`          | attention, sales, support, finance_supervisor, ceo     | no        |
-| `send_message`               | attention, sales, support, marketing                   | no        |
-| `list_pending_conversations` | attention                                              | yes       |
-| `read_conversation`          | attention                                              | yes       |
-| `mark_conversation_handled`  | attention                                              | no        |
-| `get_ledger_summary`         | finance_supervisor, ceo                                | yes       |
-| `get_settlement_info`        | finance_supervisor                                     | yes       |
-| `list_board_tasks`           | finance_supervisor, ceo                                | yes       |
+| Tool                          | Roles                                                  | Read-only |
+| ----------------------------- | ------------------------------------------------------ | --------- |
+| `get_lead`                    | attention, sales, support, marketing                   | yes       |
+| `upsert_lead`                 | attention, sales, marketing, channel_gateway           | no        |
+| `record_consent`              | attention, sales, marketing, channel_gateway¹          | no        |
+| `move_lead_stage`             | sales                                                  | no        |
+| `log_interaction`             | attention, sales, support, marketing, channel_gateway¹ | no        |
+| `schedule_follow_up`          | attention, sales, support                              | no        |
+| `search_knowledge`            | attention, sales, support, marketing, ceo, qa          | yes       |
+| `get_policy`                  | attention, sales, support, marketing, ceo, qa          | yes       |
+| `get_prices`                  | attention, sales, support, marketing, ceo, qa          | yes       |
+| `check_eligibility`           | attention, sales                                       | yes       |
+| `create_quote`                | sales                                                  | no        |
+| `get_quote`                   | sales, finance_supervisor, ceo, qa                     | yes       |
+| `accept_quote_terms`          | sales                                                  | no        |
+| `issue_charge`                | sales                                                  | no        |
+| `get_order_status`            | attention, sales, support, finance_supervisor, ceo, qa | yes       |
+| `get_order`                   | support, finance_supervisor, ceo                       | yes       |
+| `confirm_provisioning_data`   | sales, support                                         | no        |
+| `open_case`                   | attention, support                                     | no        |
+| `update_case`                 | support (not `resolved` for billing/refund/legal)      | no        |
+| `escalate_to_human`           | attention, sales, support, finance_supervisor, ceo     | no        |
+| `send_message`                | attention, sales, support, marketing                   | no        |
+| `list_pending_conversations`  | attention                                              | yes       |
+| `read_conversation`           | attention                                              | yes       |
+| `mark_conversation_handled`   | attention                                              | no        |
+| `get_ledger_summary`          | finance_supervisor, ceo                                | yes       |
+| `get_settlement_info`         | finance_supervisor                                     | yes       |
+| `list_board_tasks`            | finance_supervisor, ceo                                | yes       |
+| `get_funnel_stats`            | ceo, finance_supervisor, marketing²                    | yes       |
+| `list_abandoned_quotes`       | ceo, finance_supervisor, sales                         | yes       |
+| `list_unanswered_questions`   | ceo, marketing, support, qa                            | yes       |
+| `get_conversation_stats`      | ceo, marketing, support, qa                            | yes       |
+| `record_conversation_outcome` | attention, sales, support                              | no        |
+| `report_unanswered_question`  | attention, sales, support                              | no        |
 
 ¹ `channel_gateway` is not an LLM agent: it is the deterministic channel bridge (e.g. the WhatsApp/web-chat
 webhook receiver). Only inbound messages it logs are `verified`; only verified inbound messages open
 customer threads / reply windows (needed for `auto` replies) and serve as evidence for consent grants
 recorded by LLM agents. Inbound text logged by an LLM agent is kept as a note but unlocks nothing.
+
+² Revenue per currency is included only for `finance_supervisor` and `ceo`. Analytics tools, KB gaps and
+the optional PostHog export: [docs/analytics.md](docs/analytics.md).
 
 Agent system-prompt templates: [docs/agents/](docs/agents/). Channel notes: [docs/channels/elevenlabs.md](docs/channels/elevenlabs.md), [docs/whatsapp.md](docs/whatsapp.md).
 
@@ -351,18 +360,19 @@ Every command (except `help` and `kaia-pay-webhook-help`) requires `BOARD_TOKEN`
 SHA-256 equals `BOARD_TOKEN_SHA256` (deployment config), and `STORAGE=postgres`. `BOARD_ACTOR` labels the
 actor in records.
 
-| Command                                                                             | Effect                                                                           |
-| ----------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
-| `pnpm board list-tasks` / `resolve-task <taskId>`                                   | Open board tasks (escalations, invoice due, reviews, alerts)                     |
-| `pnpm board resolve-case <caseId>`                                                  | Close a billing/refund/legal case (agents cannot)                                |
-| `pnpm board list-drafts` / `approve-draft <messageId>` / `reject-draft <messageId>` | Outbound drafts awaiting approval (`never` rules are re-checked on approval)     |
-| `pnpm board release-order <orderId>` / `cancel-order <orderId>`                     | Release an order held for caps or provider limits back to `quoted`, or cancel it |
-| `pnpm board create-agent <name> <role>` / `deactivate-agent <agentId>`              | Agent identities (token printed once; only its hash is stored)                   |
-| `pnpm board load-prices <file.json>`                                                | Validate and activate a price-table version                                      |
-| `pnpm board ledger-reverse <entryId> <reason…>`                                     | Append a reversal entry (the original is never modified)                         |
-| `pnpm board export-subject <leadId>` / `erase-subject <leadId>`                     | Data-subject rights                                                              |
-| `pnpm board kaia-pay-webhook-help`                                                  | How the owner registers the provider webhook (no network call)                   |
-| `pnpm board whatsapp-usage [YYYY-MM]`                                               | WhatsApp service messages this month (UTC) vs the free allowance                 |
+| Command                                                                                      | Effect                                                                           |
+| -------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| `pnpm board list-tasks` / `resolve-task <taskId>`                                            | Open board tasks (escalations, invoice due, reviews, alerts)                     |
+| `pnpm board resolve-case <caseId>`                                                           | Close a billing/refund/legal case (agents cannot)                                |
+| `pnpm board list-drafts` / `approve-draft <messageId>` / `reject-draft <messageId>`          | Outbound drafts awaiting approval (`never` rules are re-checked on approval)     |
+| `pnpm board release-order <orderId>` / `cancel-order <orderId>`                              | Release an order held for caps or provider limits back to `quoted`, or cancel it |
+| `pnpm board create-agent <name> <role>` / `deactivate-agent <agentId>`                       | Agent identities (token printed once; only its hash is stored)                   |
+| `pnpm board load-prices <file.json>`                                                         | Validate and activate a price-table version                                      |
+| `pnpm board ledger-reverse <entryId> <reason…>`                                              | Append a reversal entry (the original is never modified)                         |
+| `pnpm board export-subject <leadId>` / `erase-subject <leadId>`                              | Data-subject rights                                                              |
+| `pnpm board kaia-pay-webhook-help`                                                           | How the owner registers the provider webhook (no network call)                   |
+| `pnpm board whatsapp-usage [YYYY-MM]`                                                        | WhatsApp service messages this month (UTC) vs the free allowance                 |
+| `pnpm board kb-gaps [--status open]` / `kb-gap-resolve <id> --status added_to_kb\|dismissed` | Review the KB-gap list and mark gaps covered or dismissed (humans only)          |
 
 Other CLIs: `pnpm migrate`, `pnpm kb:lint`, `pnpm kb:sync`, `pnpm privacy:purge` — see
 [docs/knowledge-base.md](docs/knowledge-base.md) and [docs/deployment.md](docs/deployment.md).

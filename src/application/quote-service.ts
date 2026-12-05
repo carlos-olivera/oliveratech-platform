@@ -2,7 +2,7 @@ import { DomainError, notFound } from '../domain/errors.js';
 import type { Order, PolicyRef, Quote } from '../domain/model.js';
 import { formatMoney } from '../domain/money.js';
 import { computePrice } from '../domain/pricing/price-table.js';
-import { type AppContext, createBoardTask } from './context.js';
+import { analyticsOf, type AppContext, createBoardTask } from './context.js';
 import { loadOrder, transitionOrder } from './orders.js';
 
 export interface CreateQuoteInput {
@@ -184,6 +184,16 @@ export class QuoteService {
       return order;
     });
     await repos.leads.update(lead.id, { stage: 'quoted', lastActivityAt: now });
+    analyticsOf(this.ctx).emit('quote_created', lead.id, {
+      product_type: quote.productType,
+      sku: quote.sku,
+      operation: input.operation,
+      quantity: quote.quantity,
+      amount_minor: quote.amountMinor,
+      currency: quote.currency,
+      channel: lead.contactChannel,
+      held: order.state === 'awaiting_human',
+    });
     return { order, quote, eligibility };
   }
 
@@ -216,6 +226,7 @@ export class QuoteService {
       );
     }
     await repos.orders.setAcceptedPolicies(order.id, quote.policyRefs, clock.now());
+    analyticsOf(this.ctx).emit('terms_accepted', order.leadId, { product_type: order.productType });
     return { orderId: order.id, acceptedPolicies: quote.policyRefs };
   }
 }
