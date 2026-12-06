@@ -178,6 +178,10 @@ BOARD_TOKEN="$TOKEN" node dist/cli/board.js create-agent web-voice attention
 
 `create-agent` prints the agent token once; store it in the agent runtime's secret store immediately.
 
+To avoid showing the token at all, generate it where the agent runtime keeps its secrets and register it by
+reference: `BOARD_TOKEN="$TOKEN" OT_MCP_TOKEN_QA=<token from the secret store> node dist/cli/board.js create-agent web-qa qa --token-env OT_MCP_TOKEN_QA`.
+Only the hash is stored, the command is idempotent for the same token and role, and the token is never printed.
+
 ## 7. Network exposure
 
 | Path                  | Exposure                                                                         |
