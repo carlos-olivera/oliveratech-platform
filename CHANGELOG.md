@@ -7,6 +7,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+- Board CLI: `create-agent <name> <role> --token-env VAR` registers a bearer token generated elsewhere (read from `$VAR`, stored hashed, idempotent, never printed), so operators can provision agent identities without the token passing through a terminal or logs.
+
 ### Added (WhatsApp Cloud API channel)
 
 - Direct WhatsApp Cloud API integration (no BSP), off by default (`WHATSAPP_ENABLED`). Webhook at
