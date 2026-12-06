@@ -24,6 +24,9 @@ its jurisdiction.
 | Ledger                   | `ledger_entries`                                             | none: amounts, currency, provider references, event ids                                                                                         | accounting                                                 |
 | Agents                   | `agents`                                                     | none (agent names, token hashes)                                                                                                                | authentication                                             |
 | Knowledge base           | `kb_documents`, `kb_chunks`                                  | none expected (business policies)                                                                                                               | answers with citations                                     |
+| Conversation insights    | `conversation_insights`                                      | linked to a lead: channel, locale, intent and outcome codes, KB-gap flag — no free text                                                         | service quality metrics                                    |
+| Unanswered questions     | `unanswered_questions`                                       | none intended: redacted question text (e-mails, phone/NIT-like numbers, URLs stripped), no lead/thread link; names cannot be fully excluded     | KB-gap list for improving the knowledge base               |
+| Analytics emission log   | `analytics_emitted`                                          | none (event kind + quote/charge id, timestamp)                                                                                                  | exactly-once server-side analytics events                  |
 
 Logs: structured JSON with mandatory redaction of contact data, names, message bodies, tokens and
 secrets.
@@ -58,15 +61,18 @@ Typical mapping (to be confirmed by the controller for its jurisdiction):
   than the window, that have no current marketing consent and no open order (states other than `active`,
   `cancelled`, `expired`, `failed`).
 - Ledger entries and order/charge records are kept for accounting obligations without PII.
+- The same purge deletes `conversation_insights` recorded before the window (they are also deleted with
+  their lead on erasure) and `unanswered_questions` whose last occurrence is older than the window
+  (whatever their status); `analytics_emitted` rows are kept 90 days.
 
 ## Data-subject rights
 
 Performed by the board through the CLI (board credential required):
 
-| Right                | Command                              | Effect                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| -------------------- | ------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Access / portability | `pnpm board export-subject <leadId>` | JSON with lead, consents, threads, interactions, follow-ups, cases and orders                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| Erasure              | `pnpm board erase-subject <leadId>`  | deletes interactions, threads, follow-ups, outbox messages, cases, WhatsApp message records, work items and unprocessed WhatsApp webhook data mentioning the subject; redacts escalation reasons in board tasks (linked to the lead directly or via its orders); redacts order facts and confirmed provisioning values; deletes consents; if the lead has no orders the lead is deleted, otherwise a pseudonymous lead row (no name, no handle, `erased_at` set — skipped by later purges) is kept so order and ledger references stay valid |
+| Right                | Command                              | Effect                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| -------------------- | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Access / portability | `pnpm board export-subject <leadId>` | JSON with lead, consents, threads, interactions, follow-ups, cases, orders, WhatsApp message records, work items and conversation insights                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| Erasure              | `pnpm board erase-subject <leadId>`  | deletes conversation insights, interactions, threads, follow-ups, outbox messages, cases, WhatsApp message records, work items and unprocessed WhatsApp webhook data mentioning the subject; redacts escalation reasons in board tasks (linked to the lead directly or via its orders); redacts order facts and confirmed provisioning values; deletes consents; if the lead has no orders the lead is deleted, otherwise a pseudonymous lead row (no name, no handle, `erased_at` set — skipped by later purges) is kept so order and ledger references stay valid |
 
 The ledger keeps only non-PII references (ids, amounts, provider references). Rectification is done by
 the agent updating the lead (`upsert_lead`) or by the board.
@@ -83,6 +89,14 @@ Depending on configuration:
   customer's WhatsApp id and the outbound messages/template parameters.
 - **Channel providers** (web chat, ElevenLabs web voice): process the conversation
   itself under their own terms; they act as MCP clients of this service.
+- **Product analytics (PostHog, EU host)** — only when `POSTHOG_API_KEY`, `POSTHOG_HOST` and
+  `ANALYTICS_PSEUDONYM_KEY` are configured. Server-side events carry a pseudonymous id (HMAC-SHA256 of the
+  lead id with a secret key; the lead id itself is never sent) and allow-listed, non-personal properties
+  only (product type, SKU, quantity, amount and currency, channel, intent/outcome codes, flags); no person
+  profiles (`$process_person_profile: false`), no GeoIP. The website (separate repo) uses posthog-js
+  cookieless (`persistence: 'memory'`), without session recording, autocapture or `identify()`, and
+  respects Do-Not-Track. Erasure in PostHog: delete the subject's `distinct_id` (procedure in
+  [docs/analytics.md](docs/analytics.md)); rotating the pseudonym key unlinks past events.
 - **Hosting and database provider** chosen by the deployer.
 
 ## Security of processing
