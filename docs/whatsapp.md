@@ -125,6 +125,20 @@ Templates (register them in WhatsApp Manager with these names, category **Utilit
 | `payment_confirmed` | order id |                    |                 |             |          |
 | `purchase_details`  | order id | product × quantity | order state     |             |          |
 
+Parameter values are customer-facing Spanish, never empty, and the rendered body reuses the same
+strings (only the displayed text changes; stored dates stay ISO / `timestamptz`):
+
+- **Dates** (`valid until`, `expires at`) are in America/La_Paz (UTC−4, no DST), without seconds:
+  `7 dic 2026, 23:52 (hora de Bolivia)` (`formatBoliviaDateTime`, `src/domain/time.ts`).
+- **Order state** is a Spanish label, never the internal state: `pendiente de pago`, `pagado`,
+  `en activación`, … (`ORDER_STATE_LABELS_ES`, `src/domain/customer-copy.ts`); an unexpected value
+  is shown as `en proceso`.
+- **Policies** are `«title» v«version»` joined with `, `. The title comes from the active KB
+  document; if the KB has none, from `POLICY_NAMES_ES` (e.g. `Términos v2`); otherwise the generic
+  `Condiciones v«version»`. The doc_id is never shown.
+- **`charge_qr_link`**: a missing/blank provider reference is sent as `sin referencia`; a missing
+  expiry as `la fecha indicada en el QR` (no date is invented).
+
 The Graph API call is `POST https://graph.facebook.com/<WHATSAPP_GRAPH_VERSION>/<WHATSAPP_PHONE_NUMBER_ID>/messages`
 with `Authorization: Bearer <WHATSAPP_ACCESS_TOKEN>` and a timeout. Failures are not retried
 automatically. The outbox message becomes `failed` and the delivery record keeps Meta's error code.

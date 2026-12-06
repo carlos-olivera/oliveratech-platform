@@ -1,7 +1,14 @@
+import {
+  CHARGE_EXPIRY_MISSING_ES,
+  CHARGE_REFERENCE_MISSING_ES,
+  orderStateLabelEs,
+  policyLabelEs,
+} from '../domain/customer-copy.js';
 import { DomainError, notFound } from '../domain/errors.js';
 import type { Lead, Order, OutboundKind, OutboxMessage, Thread } from '../domain/model.js';
 import { formatMoney } from '../domain/money.js';
 import { decideSend, type SendDecision, type TransactionalTemplate } from '../domain/send-policy.js';
+import { formatBoliviaDateTime } from '../domain/time.js';
 import { presentCharge } from './charge-service.js';
 import { type AppContext, createBoardTask } from './context.js';
 import type { CrmService } from './crm-service.js';
@@ -32,7 +39,9 @@ type DeliveryOutcome = { status: 'sent' } | { status: 'failed'; failure: string 
 
 /**
  * Every outbound message goes through the send policy. Templates are rendered by code from data
- * written by code (quote, charge QR links as returned by the provider, order state).
+ * written by code (quote, charge QR links as returned by the provider, order state). Template
+ * parameters are customer-facing Spanish (dates in Bolivia time, state labels, policy titles), never
+ * empty, and the rendered body reuses the same strings.
  */
 export class MessagingService {
   constructor(
@@ -53,12 +62,18 @@ export class MessagingService {
     switch (templateId) {
       case 'quote_summary': {
         if (!quote) throw new DomainError('invalid_input', 'Order has no quote');
-        const policies = quote.policyRefs.map((p) => `${p.docId} v${p.version}`).join(', ');
+        const labels: string[] = [];
+        for (const p of quote.policyRefs) {
+          const doc = await repos.kb.getActive(p.docId);
+          labels.push(policyLabelEs(p, doc?.title ?? null));
+        }
+        const policies = labels.join(', ');
         const item = `${order.productType}/${order.sku} × ${quote.quantity}`;
-        const params = [quote.id, item, formatMoney(quote), quote.validUntil.toISOString(), policies];
+        const until = formatBoliviaDateTime(quote.validUntil);
+        const params = [quote.id, item, formatMoney(quote), until, policies];
         const body = es
-          ? `Cotización ${quote.id}: ${order.productType}/${order.sku} × ${quote.quantity}${quote.termMonths ? ` (${quote.termMonths} meses)` : ''}. Total: ${formatMoney(quote)}. Válida hasta ${quote.validUntil.toISOString()}. Condiciones aplicables: ${policies}.`
-          : `Quote ${quote.id}: ${order.productType}/${order.sku} × ${quote.quantity}${quote.termMonths ? ` (${quote.termMonths} months)` : ''}. Total: ${formatMoney(quote)}. Valid until ${quote.validUntil.toISOString()}. Applicable conditions: ${policies}.`;
+          ? `Cotización ${quote.id}: ${order.productType}/${order.sku} × ${quote.quantity}${quote.termMonths ? ` (${quote.termMonths} meses)` : ''}. Total: ${formatMoney(quote)}. Válida hasta ${until}. Condiciones aplicables: ${policies}.`
+          : `Quote ${quote.id}: ${order.productType}/${order.sku} × ${quote.quantity}${quote.termMonths ? ` (${quote.termMonths} months)` : ''}. Total: ${formatMoney(quote)}. Valid until ${until}. Applicable conditions: ${policies}.`;
         return { body, params };
       }
       case 'charge_qr_link': {
@@ -75,17 +90,16 @@ export class MessagingService {
         const c = presentCharge(charge);
         const link = c.qr_page_url ?? c.qr_image_url;
         if (!link) throw new DomainError('invalid_input', 'Provider returned no QR link for this charge');
+        const reference = c.provider_reference?.trim() || CHARGE_REFERENCE_MISSING_ES;
+        const expires = charge.expiresAt ? formatBoliviaDateTime(charge.expiresAt) : CHARGE_EXPIRY_MISSING_ES;
         const body = es
-          ? `Para pagar ${c.display}, abre tu QR: ${link} (referencia ${c.provider_reference}, vence ${c.expires_at}).`
-          : `To pay ${c.display}, open your QR: ${link} (reference ${c.provider_reference}, expires ${c.expires_at}).`;
-        return {
-          body,
-          params: [c.display, link, String(c.provider_reference ?? ''), String(c.expires_at ?? '')],
-        };
+          ? `Para pagar ${c.display}, abre tu QR: ${link} (referencia ${reference}, vence ${expires}).`
+          : `To pay ${c.display}, open your QR: ${link} (reference ${reference}, expires ${expires}).`;
+        return { body, params: [c.display, link, reference, expires] };
       }
       case 'quote_reminder': {
         if (!quote) throw new DomainError('invalid_input', 'Order has no quote');
-        const until = quote.validUntil.toISOString();
+        const until = formatBoliviaDateTime(quote.validUntil);
         return {
           body: es
             ? `Recordatorio: tu cotización ${quote.id} vence el ${until}.`
@@ -102,11 +116,12 @@ export class MessagingService {
         };
       case 'purchase_details': {
         const item = `${order.productType}/${order.sku} × ${order.quantity}`;
+        const state = orderStateLabelEs(order.state);
         return {
           body: es
-            ? `Detalle de tu pedido ${order.id}: ${item}. Estado: ${order.state}.`
-            : `Your order ${order.id}: ${item}. Status: ${order.state}.`,
-          params: [order.id, item, order.state],
+            ? `Detalle de tu pedido ${order.id}: ${item}. Estado: ${state}.`
+            : `Your order ${order.id}: ${item}. Status: ${state}.`,
+          params: [order.id, item, state],
         };
       }
     }
