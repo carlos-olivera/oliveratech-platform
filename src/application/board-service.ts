@@ -4,6 +4,9 @@ import type { AgentRole } from '../domain/model.js';
 import type { AppContext } from './context.js';
 import { loadOrder, transitionOrder } from './orders.js';
 
+/** Same alphabet the MCP bearer parser accepts, with a 32-character floor for registered tokens. */
+export const AGENT_TOKEN_RE = /^[A-Za-z0-9._~+/=-]{32,4096}$/;
+
 export function hashToken(token: string): string {
   return createHash('sha256').update(token, 'utf8').digest('hex');
 }
@@ -28,6 +31,39 @@ export class BoardService {
       createdAt: this.ctx.clock.now(),
     });
     return { agentId, role, token };
+  }
+
+  /**
+   * Registers an agent identity for a bearer token that was generated elsewhere (for example by the
+   * operator, directly into the agent runtime's secret store, so it never has to be shown or copied).
+   * Only the hash is stored. Idempotent: the same token for the same role returns the existing agent;
+   * the same token under another role is refused. The token is never echoed back.
+   */
+  async registerAgent(name: string, role: AgentRole, token: string) {
+    if (!AGENT_TOKEN_RE.test(token)) {
+      throw new DomainError(
+        'invalid_input',
+        'Agent token must be 32-4096 characters from [A-Za-z0-9._~+/=-]',
+      );
+    }
+    const tokenHash = hashToken(token);
+    const existing = await this.ctx.repos.agents.findByTokenHash(tokenHash);
+    if (existing) {
+      if (existing.role !== role) {
+        throw new DomainError('conflict', 'This token is already registered for a different role');
+      }
+      return { agentId: existing.agentId, role, status: 'already_registered' as const };
+    }
+    const agentId = this.ctx.ids.next('agent');
+    await this.ctx.repos.agents.insert({
+      agentId,
+      name,
+      role,
+      tokenHash,
+      active: true,
+      createdAt: this.ctx.clock.now(),
+    });
+    return { agentId, role, status: 'registered' as const };
   }
 
   async deactivateAgent(agentId: string) {

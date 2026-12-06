@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { PgPriceTable } from '../adapters/postgres/price-table.js';
-import { AGENT_ROLES, type AgentRole } from '../domain/model.js';
 import { bootstrap, print, requireBoardCredential, runCli } from './common.js';
+import { parseCreateAgentArgs } from './create-agent-args.js';
 
 /**
  * Board CLI — the privileged path for humans. Not reachable through MCP. Every command requires the
@@ -16,6 +16,7 @@ import { bootstrap, print, requireBoardCredential, runCli } from './common.js';
  *   pnpm board release-order <orderId>        # cap review approved → quoted
  *   pnpm board cancel-order <orderId>
  *   pnpm board create-agent <name> <role>     # prints the agent token ONCE
+ *   pnpm board create-agent <name> <role> --token-env VAR   # registers the token held in $VAR (never printed)
  *   pnpm board deactivate-agent <agentId>
  *   pnpm board load-prices <file.json>        # validates and activates a price table version
  *   pnpm board ledger-reverse <entryId> <reason…>
@@ -87,9 +88,12 @@ runCli(async () => {
       case 'cancel-order':
         return print(await s.board.decideHeldOrder(arg(0, 'orderId'), 'cancel', actor));
       case 'create-agent': {
-        const role = arg(1, 'role') as AgentRole;
-        if (!AGENT_ROLES.includes(role)) throw new Error(`role must be one of ${AGENT_ROLES.join(', ')}`);
-        const a = await s.board.createAgent(arg(0, 'name'), role);
+        const plan = parseCreateAgentArgs(args);
+        if (plan.mode === 'register') {
+          // The token comes from an environment variable and is never printed.
+          return print(await s.board.registerAgent(plan.name, plan.role, plan.token));
+        }
+        const a = await s.board.createAgent(plan.name, plan.role);
         return print({
           ...a,
           note: 'Store this token in the agent runtime secret store now; it is not shown again.',
