@@ -4,7 +4,17 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createPool, migrate } from '../../src/adapters/postgres/db.js';
 import { PgPriceTable } from '../../src/adapters/postgres/price-table.js';
 import { createPgRepos, pgTx } from '../../src/adapters/postgres/repos.js';
-import { createHarness, kaiaWebhook, paidData, quoteAndCharge, type Harness } from '../helpers/harness.js';
+import {
+  createHarness,
+  deliverWa,
+  kaiaWebhook,
+  paidData,
+  quoteAndCharge,
+  signedWa,
+  waInbound,
+  waStatus,
+  type Harness,
+} from '../helpers/harness.js';
 
 /**
  * Integration tests against Postgres + pgvector. They run only when DATABASE_URL is set (CI uses the
@@ -17,9 +27,15 @@ describe.skipIf(!DATABASE_URL)('Postgres adapters (integration)', () => {
   let admin: pg.Pool;
   let pool: pg.Pool;
 
-  async function pgHarness(): Promise<Harness> {
-    return createHarness({ repos: createPgRepos(pool, { pool, inTx: false }), tx: pgTx(pool) });
+  async function pgHarness(opts: { whatsapp?: boolean } = {}): Promise<Harness> {
+    return createHarness({
+      repos: createPgRepos(pool, { pool, inTx: false }),
+      tx: pgTx(pool),
+      whatsapp: opts.whatsapp,
+    });
   }
+  /** Fictitious +1 555 numbers, unique per test (the schema is shared by all tests of the run). */
+  const fakeWaId = () => `1555${String(Math.floor(Math.random() * 1e7)).padStart(7, '0')}`;
 
   beforeAll(async () => {
     admin = createPool({ connectionString: DATABASE_URL as string, max: 2 });
@@ -333,5 +349,88 @@ describe.skipIf(!DATABASE_URL)('Postgres adapters (integration)', () => {
     });
     const list = await h.repos.interactions.listForLead(lead.data.lead_id);
     expect(list.map((i) => i.verified).sort()).toEqual([false, true]);
+  });
+
+  it('WhatsApp (pg): inbound dedupe by wamid, window, work item, statuses, counter and erasure', async () => {
+    const h = await pgHarness({ whatsapp: true });
+    const from = fakeWaId();
+    const wamid = `wamid.TESTPG${randomBytes(6).toString('hex')}`;
+    const payload = waInbound({ at: h.clock.now(), from, wamid, text: 'Hola' });
+    expect(await deliverWa(h, payload)).toEqual({ status: 200, duplicate: false });
+    expect(await deliverWa(h, payload)).toEqual({ status: 200, duplicate: true }); // same bytes
+    await deliverWa(h, waInbound({ at: h.clock.now(), from, wamid, text: 'Hola otra vez' })); // same wamid
+    const lead = await h.repos.leads.findByContact('whatsapp', `+${from}`);
+    expect(lead).not.toBeNull();
+    const leadId = lead!.id;
+    expect(await h.repos.interactions.listForLead(leadId)).toHaveLength(1);
+    const thread = (await h.repos.threads.listForLead(leadId))[0]!;
+    expect(thread.lastInboundAt?.getTime()).toBe(Math.floor(h.clock.now().getTime() / 1000) * 1000);
+
+    // Out-of-order inbound never moves the window backwards.
+    await deliverWa(h, waInbound({ at: new Date(h.clock.now().getTime() - 7_200_000), from, type: 'audio' }));
+    expect((await h.repos.threads.get(thread.id))?.lastInboundAt?.getTime()).toBe(
+      thread.lastInboundAt?.getTime(),
+    );
+    const items = (await h.repos.workItems.listOpen('whatsapp', 100)).filter((w) => w.leadId === leadId);
+    expect(items).toHaveLength(1);
+    expect(items[0]?.pendingCount).toBe(2);
+
+    // The audio got the fixed reply; then a normal reply; status updates stored.
+    const r = await h.call('attention', 'send_message', {
+      lead_id: leadId,
+      thread_id: thread.id,
+      kind: 'reply',
+      body: 'Hola, ¿en qué te ayudo?',
+    });
+    expect(r.data.status).toBe('sent');
+    const rec = await h.repos.whatsappMessages.getByOutbox(r.data.messageId);
+    await deliverWa(h, waStatus({ wamid: rec!.wamid!, status: 'delivered', at: h.clock.now() }));
+    await deliverWa(h, waStatus({ wamid: rec!.wamid!, status: 'sent', at: h.clock.now() }));
+    expect(await h.repos.whatsappMessages.getByWamid(rec!.wamid!)).toMatchObject({
+      status: 'delivered',
+      pricingCategory: 'service',
+    });
+
+    // Failed outbound is a valid outbox status after migration 002.
+    h.wa!.failures.push({ ok: false, errorCode: 131026, reason: 'rejected', retriable: false });
+    const f = await h.call('attention', 'send_message', {
+      lead_id: leadId,
+      thread_id: thread.id,
+      kind: 'reply',
+      body: 'Otro',
+    });
+    expect((await h.repos.outbox.get(f.data.messageId))?.status).toBe('failed');
+
+    // Work item: handled once; a new open item can be created afterwards (partial unique index).
+    expect(await h.repos.workItems.markHandled(items[0]!.id, 'agent', null, h.clock.now())).toBe(true);
+    expect(await h.repos.workItems.markHandled(items[0]!.id, 'agent', null, h.clock.now())).toBe(false);
+    await deliverWa(h, waInbound({ at: h.clock.now(), from, text: 'sigo aquí' }));
+    expect((await h.repos.workItems.listForLead(leadId)).filter((w) => w.status === 'open')).toHaveLength(1);
+
+    // Pending raw event mentioning the customer + erasure.
+    await h.services.whatsapp!.gateway.ingest({
+      ...signedWa(waInbound({ at: h.clock.now(), from, text: 'pendiente' })),
+      receivedAt: h.clock.now(),
+    });
+    await h.services.privacy.eraseSubject(leadId);
+    expect(await h.repos.leads.get(leadId)).toBeNull();
+    expect(await h.repos.whatsappMessages.listForLead(leadId)).toEqual([]);
+    expect(await h.repos.workItems.listForLead(leadId)).toEqual([]);
+    const leftovers = await pool.query(
+      `SELECT count(*)::int AS n FROM whatsapp_events WHERE strpos(COALESCE(data::text, ''), $1) > 0`,
+      [from],
+    );
+    expect(leftovers.rows[0].n).toBe(0);
+  });
+
+  it('WhatsApp (pg): the usage counter is atomic under concurrency and flags only once', async () => {
+    const repos = createPgRepos(pool, { pool, inTx: false });
+    const month = `20${String(Math.floor(Math.random() * 90) + 10)}-0${Math.floor(Math.random() * 9) + 1}`;
+    await Promise.all(Array.from({ length: 20 }, () => repos.whatsappUsage.increment(month, 'service')));
+    expect((await repos.whatsappUsage.get(month))?.serviceSent).toBe(20);
+    const flags = await Promise.all(
+      Array.from({ length: 5 }, () => repos.whatsappUsage.flag(month, 'warned', new Date())),
+    );
+    expect(flags.filter(Boolean)).toHaveLength(1);
   });
 });

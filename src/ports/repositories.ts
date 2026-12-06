@@ -1,5 +1,6 @@
 import type {
   AgentRecord,
+  ChannelWorkItem,
   AuditRecord,
   BoardTask,
   Charge,
@@ -15,6 +16,9 @@ import type {
   Quote,
   SupportCase,
   Thread,
+  WhatsAppEventRecord,
+  WhatsAppMessageRecord,
+  WhatsAppUsageMonth,
 } from '../domain/model.js';
 import type { OrderState } from '../domain/order/state-machine.js';
 import type { KbCandidate, KbChunk, KbDocument, KbSearchFilter } from '../domain/kb/model.js';
@@ -48,6 +52,7 @@ export interface ConsentRepo {
 export interface ThreadRepo {
   insert(t: Thread): Promise<void>;
   get(id: string): Promise<Thread | null>;
+  /** Moves last_inbound_at forward to `at` (never backwards: webhooks can arrive out of order). */
   touchInbound(id: string, at: Date): Promise<void>;
   listForLead(leadId: string): Promise<Thread[]>;
   deleteForLead(leadId: string): Promise<void>;
@@ -177,9 +182,73 @@ export interface LedgerReader {
 export interface OutboxRepo {
   insert(m: OutboxMessage): Promise<void>;
   get(id: string): Promise<OutboxMessage | null>;
-  decide(id: string, status: 'approved' | 'rejected' | 'sent', by: string, at: Date): Promise<void>;
+  decide(
+    id: string,
+    status: 'approved' | 'rejected' | 'sent' | 'failed',
+    by: string,
+    at: Date,
+  ): Promise<void>;
   listPendingApproval(): Promise<OutboxMessage[]>;
   deleteForLead(leadId: string): Promise<void>;
+}
+
+/** Inbox of verified WhatsApp webhook deliveries (processed asynchronously). */
+export interface WhatsAppEventRepo {
+  /** Returns false when the event key already exists (Meta retry of the same delivery). */
+  insertIfNew(e: WhatsAppEventRecord): Promise<boolean>;
+  listPending(limit: number): Promise<WhatsAppEventRecord[]>;
+  /** Inside a transaction: locks the event if still pending (Postgres: FOR UPDATE SKIP LOCKED). */
+  claim(id: string): Promise<boolean>;
+  /** Final state; clears the stored data (minimization). */
+  markDone(id: string, status: 'processed' | 'failed', outcome: string, at: Date): Promise<void>;
+  /** Failed attempt that will be retried; keeps the data. */
+  recordAttempt(id: string, outcome: string): Promise<void>;
+  /** Data-subject erasure: deletes not-yet-processed events that mention the WhatsApp id. */
+  deletePendingMentioning(waId: string): Promise<number>;
+}
+
+export interface WhatsAppMessageRepo {
+  /** Fails with a `conflict` DomainError if the wamid already exists. */
+  insert(m: WhatsAppMessageRecord): Promise<void>;
+  getByWamid(wamid: string): Promise<WhatsAppMessageRecord | null>;
+  getByOutbox(outboxId: string): Promise<WhatsAppMessageRecord | null>;
+  update(
+    id: string,
+    patch: Partial<
+      Pick<
+        WhatsAppMessageRecord,
+        'wamid' | 'status' | 'statusAt' | 'errorCode' | 'errorTitle' | 'pricingCategory' | 'billable'
+      >
+    >,
+  ): Promise<void>;
+  /** Newest first. */
+  listForThread(threadId: string, limit: number): Promise<WhatsAppMessageRecord[]>;
+  lastWithPurpose(threadId: string, purpose: string): Promise<WhatsAppMessageRecord | null>;
+  listForLead(leadId: string): Promise<WhatsAppMessageRecord[]>;
+  deleteForLead(leadId: string): Promise<void>;
+}
+
+export interface WorkItemRepo {
+  /** The open item for the thread, if any. */
+  getOpenForThread(threadId: string): Promise<ChannelWorkItem | null>;
+  get(id: string): Promise<ChannelWorkItem | null>;
+  insert(w: ChannelWorkItem): Promise<void>;
+  /** Refreshes an open item with a new inbound message (count + 1, latest type/time). */
+  bump(id: string, lastMessageType: string, lastInboundAt: Date, at: Date): Promise<void>;
+  /** Returns false if the item was not open. */
+  markHandled(id: string, by: string, note: string | null, at: Date): Promise<boolean>;
+  /** Oldest first. */
+  listOpen(channel: ChannelWorkItem['channel'] | null, limit: number): Promise<ChannelWorkItem[]>;
+  listForLead(leadId: string): Promise<ChannelWorkItem[]>;
+  deleteForLead(leadId: string): Promise<void>;
+}
+
+export interface WhatsAppUsageRepo {
+  /** Atomically increments the month counter and returns the new totals. */
+  increment(month: string, kind: 'service' | 'template'): Promise<WhatsAppUsageMonth>;
+  get(month: string): Promise<WhatsAppUsageMonth | null>;
+  /** Sets the flag once; returns true only for the caller that set it. */
+  flag(month: string, flag: 'warned' | 'exceeded', at: Date): Promise<boolean>;
 }
 
 export interface AgentRepo {
@@ -231,6 +300,10 @@ export interface Repos {
   ledger: LedgerWriter;
   ledgerReader: LedgerReader;
   outbox: OutboxRepo;
+  whatsappEvents: WhatsAppEventRepo;
+  whatsappMessages: WhatsAppMessageRepo;
+  workItems: WorkItemRepo;
+  whatsappUsage: WhatsAppUsageRepo;
   agents: AgentRepo;
   audit: AuditRepo;
   kb: KbStore;

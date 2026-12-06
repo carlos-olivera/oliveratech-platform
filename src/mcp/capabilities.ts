@@ -18,6 +18,8 @@ export const CAPABILITIES = [
   'case:write',
   'escalate',
   'message:send',
+  'conversation:read',
+  'conversation:write',
   'finance:read',
   'tasks:read',
 ] as const;

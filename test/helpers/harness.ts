@@ -1,5 +1,8 @@
 import { RecordingChannelGateway } from '../../src/adapters/channels.js';
 import { HashingEmbedder } from '../../src/adapters/embeddings/index.js';
+import { FakeWhatsAppClient } from '../../src/adapters/whatsapp/fake-client.js';
+import { MetaWhatsAppWebhookVerifier, signWhatsAppPayload } from '../../src/adapters/whatsapp/webhook.js';
+import type { WhatsAppSettings } from '../../src/application/whatsapp-outbound.js';
 import { createMemoryRepos, memoryTx, type MemoryRepos } from '../../src/adapters/memory/index.js';
 import { FakePaymentProvider } from '../../src/adapters/payments/fake-provider.js';
 import {
@@ -36,6 +39,11 @@ import type { Repos, TransactionRunner } from '../../src/ports/repositories.js';
 
 /** Fixture secret for HMAC tests only — not a real secret of any system. */
 export const TEST_WEBHOOK_SECRET = 'whsec_test_fixture_not_a_real_secret';
+/** WhatsApp fixtures (fictitious): app secret, verify token, business phone number id, customer. */
+export const TEST_WA_APP_SECRET = 'wa_app_secret_test_fixture_only';
+export const TEST_WA_VERIFY_TOKEN = 'wa_verify_token_test_fixture';
+export const TEST_WA_PHONE_NUMBER_ID = '100000000000001';
+export const TEST_WA_CUSTOMER = '15550001111';
 
 export const DEFAULT_RULES: BusinessRules = {
   quoteValidityHours: 24,
@@ -53,6 +61,8 @@ export interface Harness {
   provider: FakePaymentProvider;
   wholesaler: FakeWholesaler;
   channels: RecordingChannelGateway;
+  /** Fake Graph API client when the harness was created with `whatsapp`, else null. */
+  wa: FakeWhatsAppClient | null;
   services: Services;
   executor: ToolExecutor;
   logLines: string[];
@@ -73,6 +83,8 @@ export async function createHarness(
     clock?: ManualClock;
     /** Defaults: SequentialIds for fresh in-memory repos; UUIDs when repos are shared (e.g. Postgres). */
     ids?: IdGenerator;
+    /** Enables the WhatsApp channel with a fake Graph client (optionally overriding settings). */
+    whatsapp?: boolean | Partial<WhatsAppSettings>;
   } = {},
 ): Promise<Harness> {
   const clock = opts.clock ?? new ManualClock('2026-03-10T12:00:00.000Z');
@@ -100,6 +112,7 @@ export async function createHarness(
     globalRequiredPolicyKeys: ['refunds', 'quote-validity'],
   });
   const channels = new RecordingChannelGateway();
+  const wa = opts.whatsapp ? new FakeWhatsAppClient() : null;
   const ctx: AppContext = {
     repos,
     tx,
@@ -112,6 +125,22 @@ export async function createHarness(
     channels,
     kb,
     rules: { ...DEFAULT_RULES, ...opts.rules },
+    whatsapp: wa
+      ? {
+          client: wa,
+          verifier: new MetaWhatsAppWebhookVerifier({
+            appSecret: TEST_WA_APP_SECRET,
+            verifyToken: TEST_WA_VERIFY_TOKEN,
+          }),
+          settings: {
+            phoneNumberId: TEST_WA_PHONE_NUMBER_ID,
+            templateLanguage: 'es',
+            freeServiceMonthly: 1000,
+            freeServiceWarnAt: 800,
+            ...(typeof opts.whatsapp === 'object' ? opts.whatsapp : {}),
+          },
+        }
+      : null,
   };
   const verifier = new KaiaPayWebhookVerifier({
     secret: opts.webhookSecret === undefined ? TEST_WEBHOOK_SECRET : opts.webhookSecret,
@@ -135,6 +164,7 @@ export async function createHarness(
     provider,
     wholesaler,
     channels,
+    wa,
     services,
     executor,
     logLines,
@@ -233,4 +263,134 @@ export async function paidData(h: Harness, quoteId: string, overrides: Record<st
     payer: { providerTxId: 'ptx_fixture_1', maskedName: 'J*** P***' },
     ...overrides,
   };
+}
+
+// ---------------------------------------------------------------- WhatsApp (Meta sample payload shapes)
+
+let waSeq = 0;
+/** A fictitious wamid (real ones are opaque base64-ish strings). */
+export const fakeWamid = () => `wamid.TESTFIXTURE${String(++waSeq).padStart(8, '0')}`;
+
+function envelope(value: Record<string, unknown>, phoneNumberId = TEST_WA_PHONE_NUMBER_ID) {
+  return {
+    object: 'whatsapp_business_account',
+    entry: [
+      {
+        id: '100000000000009',
+        changes: [
+          {
+            field: 'messages',
+            value: {
+              messaging_product: 'whatsapp',
+              metadata: { display_phone_number: '15550009999', phone_number_id: phoneNumberId },
+              ...value,
+            },
+          },
+        ],
+      },
+    ],
+  };
+}
+
+/** Inbound message webhook as sent by Meta (text, audio, image …). */
+export function waInbound(o: {
+  at: Date;
+  type?: string;
+  text?: string;
+  wamid?: string;
+  from?: string;
+  phoneNumberId?: string;
+}) {
+  const type = o.type ?? 'text';
+  const from = o.from ?? TEST_WA_CUSTOMER;
+  const content: Record<string, unknown> =
+    type === 'text'
+      ? { text: { body: o.text ?? 'Hola, quiero información' } }
+      : type === 'audio'
+        ? {
+            audio: {
+              mime_type: 'audio/ogg; codecs=opus',
+              sha256: 'fixture',
+              id: '900000000000001',
+              voice: true,
+            },
+          }
+        : type === 'image'
+          ? {
+              image: {
+                caption: o.text ?? 'comprobante',
+                mime_type: 'image/jpeg',
+                sha256: 'fixture',
+                id: '900000000000002',
+              },
+            }
+          : { [type]: {} };
+  return envelope(
+    {
+      contacts: [{ profile: { name: 'Cliente Ficticio' }, wa_id: from }],
+      messages: [
+        {
+          from,
+          id: o.wamid ?? fakeWamid(),
+          timestamp: String(Math.floor(o.at.getTime() / 1000)),
+          type,
+          ...content,
+        },
+      ],
+    },
+    o.phoneNumberId,
+  );
+}
+
+/** Status webhook (sent, delivered, read, failed) for an outbound wamid. */
+export function waStatus(o: {
+  wamid: string;
+  status: 'sent' | 'delivered' | 'read' | 'failed';
+  at: Date;
+  errorCode?: number;
+  category?: string;
+}) {
+  return envelope({
+    statuses: [
+      {
+        id: o.wamid,
+        status: o.status,
+        timestamp: String(Math.floor(o.at.getTime() / 1000)),
+        recipient_id: TEST_WA_CUSTOMER,
+        ...(o.status === 'failed'
+          ? {
+              errors: [
+                {
+                  code: o.errorCode ?? 131026,
+                  title: 'Message undeliverable',
+                  error_data: { details: 'Message Undeliverable.' },
+                },
+              ],
+            }
+          : {
+              conversation: { id: 'CONVERSATION_ID_FIXTURE', origin: { type: o.category ?? 'service' } },
+              pricing: {
+                billable: (o.category ?? 'service') !== 'service',
+                pricing_model: 'PMP',
+                category: o.category ?? 'service',
+              },
+            }),
+      },
+    ],
+  });
+}
+
+/** Raw body + headers as the HTTP layer receives them, signed with the test app secret. */
+export function signedWa(payload: unknown, secret = TEST_WA_APP_SECRET) {
+  const rawBody = Buffer.from(JSON.stringify(payload), 'utf8');
+  return { rawBody, signature: signWhatsAppPayload(secret, rawBody) };
+}
+
+/** Ingests a signed payload and drains the async worker. */
+export async function deliverWa(h: Harness, payload: unknown) {
+  const gw = h.services.whatsapp?.gateway;
+  if (!gw) throw new Error('harness created without whatsapp');
+  const r = await gw.ingest({ ...signedWa(payload), receivedAt: h.clock.now() });
+  await gw.processPending();
+  return r;
 }
