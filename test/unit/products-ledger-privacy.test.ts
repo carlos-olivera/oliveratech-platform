@@ -280,6 +280,9 @@ describe('messaging and board approval', () => {
     });
     expect(r.data.band).toBe('auto');
     expect(h.channels.delivered.at(-1)?.body).toContain('https://example.invalid/fake-qr/1');
+    // Expiry in Bolivia time (charge QR valid 15 min from 2026-03-10T12:00Z), never raw ISO.
+    expect(h.channels.delivered.at(-1)?.body).toContain('vence 10 mar 2026, 08:15 (hora de Bolivia)');
+    expect(h.channels.delivered.at(-1)?.body).not.toMatch(/\d{4}-\d{2}-\d{2}T/);
     const blocked = await h.call('sales', 'send_message', {
       lead_id: leadId,
       thread_id: thread?.id,

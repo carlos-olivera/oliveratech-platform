@@ -260,7 +260,7 @@ describe('M1 transient provider errors keep the charge retryable with the same k
       amountMinor: 100,
       currency: 'BOB',
       description: 'x',
-      idempotencyKey: 'oat-q-0123456789',
+      idempotencyKey: 'oat-q-0123456789', // gitleaks:allow (idempotency key fixture)
     };
     const e502 = (await make(502, '<html>bad gateway</html>')
       .createCharge(req)

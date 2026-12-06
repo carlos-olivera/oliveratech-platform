@@ -287,7 +287,12 @@ describe('outbound: 24 h window, templates, send policy', () => {
       type: 'template',
       template: { name: 'quote_reminder', language: 'es', category: 'utility' },
     });
-    if (sent?.type === 'template') expect(sent.template.bodyParams).toHaveLength(2);
+    if (sent?.type !== 'template') throw new Error('expected a template');
+    // {{2}} is the quote expiry in Bolivia time (quotes are valid 24 h from 2026-03-10T12:00Z), not ISO.
+    expect(sent.template.bodyParams).toEqual([
+      expect.stringMatching(/^quo_/),
+      '11 mar 2026, 08:00 (hora de Bolivia)',
+    ]);
     const usage = await h.services.whatsapp!.outbound.usage(h.clock.now().toISOString().slice(0, 7));
     expect(usage).toMatchObject({ serviceSent: 0, templateSent: 1 });
   });

@@ -45,7 +45,7 @@ describe('boot configuration (fail fast, no default secrets)', () => {
       loadConfig({
         PAYMENT_PROVIDER: 'kaia-pay',
         KAIA_PAY_BASE_URL: 'http://insecure.test',
-        KAIA_PAY_API_KEY: 'sk_live_SECRETVALUE123',
+        KAIA_PAY_API_KEY: 'sk_live_SECRETVALUE123', // gitleaks:allow (fake fixture)
         KAIA_PAY_WEBHOOK_SECRET: 'whsec_REPLACE_ME_FIXTURE',
       });
     } catch (e) {
