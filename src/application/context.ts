@@ -7,6 +7,7 @@ import type { ChannelGateway } from '../ports/misc.js';
 import type { PaymentProvider } from '../ports/payments.js';
 import type { Repos, TransactionRunner } from '../ports/repositories.js';
 import type { KbService } from './kb-service.js';
+import type { WhatsAppChannel } from './whatsapp-outbound.js';
 
 export interface BusinessRules {
   quoteValidityHours: number;
@@ -30,6 +31,8 @@ export interface AppContext {
   channels: ChannelGateway;
   kb: KbService;
   rules: BusinessRules;
+  /** WhatsApp Cloud API channel; null/absent when WHATSAPP_ENABLED=false. */
+  whatsapp?: WhatsAppChannel | null;
 }
 
 export async function createBoardTask(

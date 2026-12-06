@@ -24,19 +24,21 @@ src/
     money.ts                 integer minor units, FX micros, basis-point buffers
     pricing/price-table.ts   price-table schema + computePrice()
     send-policy.ts           outbound bands: auto / draft_for_approval / never
+    whatsapp.ts              24 h service window, inbound classification, status ordering
     ledger.ts                hash-chain function
     kb/                      document format, chunking, content hash, price linter
     products/                ProductTypePlugin contract + registry
-  ports/           Interfaces: repositories, PaymentProvider, PaymentEventVerifier, embeddings, channels, DNS
+  ports/           Interfaces: repositories, PaymentProvider, PaymentEventVerifier, embeddings, channels, DNS,
+                   WhatsAppClient + WhatsAppWebhookVerifier
   application/     Use cases: quote, charge, payment events, fulfillment, messaging, CRM, KB, KB sync,
-                   privacy, finance, board
+                   privacy, finance, board, channel gateway (WhatsApp inbound) + WhatsApp outbound
   adapters/        postgres/ (pg + pgvector), memory/, payments/fake-provider.ts,
                    payments/kaia-pay/{rest-provider,webhook-verifier}.ts, embeddings/, file price table,
-                   recording channel gateway
+                   recording channel gateway, whatsapp/{graph-client,webhook,fake-client}.ts
   products/        workspace plugin + stub plugins (virtual-card, mobile-topup, software-subscription)
   mcp/             tools.ts (catalogue), roles.ts (allow-lists), capabilities.ts (forbidden list),
                    executor.ts (authz → rate limit → validation → handler → audit), auth.ts, rate-limit.ts
-  http/            node:http server: POST /mcp, POST <WEBHOOK_PATH>, GET /healthz
+  http/            node:http server: POST /mcp, POST <WEBHOOK_PATH>, GET+POST <WHATSAPP_WEBHOOK_PATH>, GET /healthz
   cli/             board, migrate, kb-sync, kb-lint, privacy-purge, stdio (dev MCP)
   config/env.ts    zod-validated environment, boot rules
   observability/   JSON logger with mandatory redaction
@@ -216,7 +218,7 @@ explicitly `auto` falls to `draft_for_approval`.
 
 | Band                                               | When                                                                                                                                                                                                                                                                                                                                            |
 | -------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `never` (blocked)                                  | paid ads; text claiming _paid_ when the order is not paid-or-later; text claiming _active_ when the order is not `active`; `payment_confirmed` template on an unpaid order; marketing without marketing consent                                                                                                                                 |
+| `never` (blocked)                                  | paid ads; text claiming _paid_ when the order is not paid-or-later; text claiming _active_ when the order is not `active`; `payment_confirmed` template on an unpaid order; marketing without marketing consent; on WhatsApp: free text outside the 24 h service window, any marketing                                                          |
 | `draft_for_approval` (board task `draft_approval`) | any marketing; first contact or a business-initiated thread without transactional opt-in; `transactional` without a template; free text containing amounts; `declares_new_condition=true`; open money/legal case or money/legal wording; reply outside a customer-initiated thread or after `REPLY_WINDOW_HOURS` since the last inbound message |
 | `auto` (sent)                                      | a reply in a customer-initiated thread inside the reply window; an approved transactional template (`quote_summary`, `charge_qr_link`, `quote_reminder`, `payment_confirmed`, `purchase_details`) whose body is rendered by code                                                                                                                |
 
@@ -287,6 +289,17 @@ amountMinor, currency, refs, reversesEntryId, memo, createdBy))`; appends are se
 An in-process worker drains pending events sequentially (kicked on each new event and every 30 s); a
 processing error marks the event `rejected` and opens a `payment_review` task. The `payment_events` table
 is the durable queue.
+
+### WhatsApp channel
+
+`GET|POST <WHATSAPP_WEBHOOK_PATH>` (only when `WHATSAPP_ENABLED=true`) follows the same pattern: verify
+`X-Hub-Signature-256` over the raw body, store the minimized verified delivery in `whatsapp_events`
+(dedupe by body hash), answer `200`, drain asynchronously. `ChannelGatewayService` (deterministic, no AI)
+creates/associates the lead by WhatsApp id, records verified inbound interactions, moves the thread's
+24 h window from the message timestamp, dedupes by `wamid` and enqueues `channel_work_items` for the
+attention agent (MCP). Outbound WhatsApp messages pass the send policy with channel rules (free text only
+inside the window, no marketing) and are delivered by `WhatsAppOutbound` over the Graph API, which records
+delivery statuses and counts service messages per month. Details: [docs/whatsapp.md](docs/whatsapp.md).
 
 ## 12. Alternatives considered
 

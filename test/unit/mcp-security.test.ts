@@ -87,6 +87,17 @@ describe('MCP tool surface per role', () => {
     expect(holders('create_quote')).toEqual(['sales']);
   });
 
+  it('conversation work-queue tools (WhatsApp) are attention only; the channel_gateway role gains nothing', () => {
+    const holders = (tool: string) => AGENT_ROLES.filter((r) => ROLE_TOOLS[r].includes(tool));
+    for (const t of ['list_pending_conversations', 'read_conversation', 'mark_conversation_handled'])
+      expect(holders(t)).toEqual(['attention']);
+    expect([...ROLE_TOOLS.channel_gateway].sort()).toEqual([
+      'log_interaction',
+      'record_consent',
+      'upsert_lead',
+    ]);
+  });
+
   it('no tool input accepts amounts, prices, FX, currency, payment status or order state', () => {
     const forbidden =
       /amount|price|total|fx|rate|buffer|paid|ledger|balance|currency|discount|order_state|^state$|^status$/i;

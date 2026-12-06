@@ -144,6 +144,21 @@ _Customer text tries to make an agent grant discounts, declare payment, skip ter
 - Webhook processing is asynchronous so the endpoint answers quickly.
 - Front the service with a reverse proxy / WAF for IP-level rate limiting.
 
+### 15. Forged or replayed WhatsApp webhooks; channel misuse (S, T, I)
+
+- `X-Hub-Signature-256` (HMAC-SHA256 of the raw body with the app secret) is verified in constant time
+  before JSON is parsed; missing/invalid → 401. No development bypass. The GET handshake compares the
+  verify token in constant time.
+- Replays: deliveries are deduplicated by body hash and messages by `wamid`; statuses are monotonic.
+- Only the deterministic bridge (not an LLM) writes verified inbound messages, so only real customer
+  messages open the 24 h window; agents cannot forge it.
+- No WhatsApp content (image, screenshot, text) can mark anything paid; a static test guards the
+  WhatsApp code paths.
+- Free text outside the window, and any marketing, is blocked by policy and by the adapter (utility
+  templates only); a message billed as marketing raises a board alert.
+- The access token and recipients' numbers are never logged; `wamid`s (which encode the number) are not
+  logged either.
+
 ## Residual risks and open items
 
 | Item                                                                                                                                                                                       | Status                                                                                                                                                                                                                                                                                                                                                                     |

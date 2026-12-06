@@ -10,6 +10,8 @@ import { KaiaPayWebhookVerifier } from './adapters/payments/kaia-pay/webhook-ver
 import { createPool } from './adapters/postgres/db.js';
 import { PgPriceTable } from './adapters/postgres/price-table.js';
 import { createPgRepos, pgTx } from './adapters/postgres/repos.js';
+import { GraphWhatsAppClient } from './adapters/whatsapp/graph-client.js';
+import { MetaWhatsAppWebhookVerifier } from './adapters/whatsapp/webhook.js';
 import type { AppContext } from './application/context.js';
 import { KbService } from './application/kb-service.js';
 import { createServices, type Services } from './application/services.js';
@@ -113,6 +115,29 @@ export async function buildApp(config: Config, opts: { logger?: Logger } = {}): 
     globalRequiredPolicyKeys: config.KB_REQUIRED_POLICY_KEYS,
   });
 
+  // WhatsApp Cloud API: wired only when enabled (config validation guarantees every secret is set).
+  const whatsapp = config.WHATSAPP_ENABLED
+    ? {
+        client: new GraphWhatsAppClient({
+          accessToken: config.WHATSAPP_ACCESS_TOKEN as string,
+          phoneNumberId: config.WHATSAPP_PHONE_NUMBER_ID as string,
+          graphVersion: config.WHATSAPP_GRAPH_VERSION,
+          timeoutMs: config.WHATSAPP_GRAPH_TIMEOUT_MS,
+          logger,
+        }),
+        verifier: new MetaWhatsAppWebhookVerifier({
+          appSecret: config.WHATSAPP_APP_SECRET as string,
+          verifyToken: config.WHATSAPP_VERIFY_TOKEN as string,
+        }),
+        settings: {
+          phoneNumberId: config.WHATSAPP_PHONE_NUMBER_ID as string,
+          templateLanguage: config.WHATSAPP_TEMPLATE_LANGUAGE,
+          freeServiceMonthly: config.WHATSAPP_FREE_SERVICE_MONTHLY,
+          freeServiceWarnAt: config.WHATSAPP_FREE_SERVICE_WARN_AT,
+        },
+      }
+    : null;
+
   const ctx: AppContext = {
     repos,
     tx,
@@ -132,6 +157,7 @@ export async function buildApp(config: Config, opts: { logger?: Logger } = {}): 
       retentionDays: config.RETENTION_DAYS,
       defaultLocale: config.DEFAULT_LOCALE,
     },
+    whatsapp,
   };
   const services = createServices(ctx, verifier);
   const executor = new ToolExecutor(services, new RateLimiter(config.RATE_LIMIT_PER_MINUTE, clock));

@@ -9,7 +9,8 @@ import type { OrderState } from './order/state-machine.js';
  *  - draft_for_approval: first contact without opt-in, any marketing, possible new conditions,
  *    complaints involving money or legal matters. Stored for board approval.
  *  - never: claiming paid/active when code-written state says otherwise; paid ads; marketing
- *    without consent.
+ *    without consent; anything the delivery channel cannot carry (WhatsApp: free text outside the
+ *    24 h service window, marketing).
  * Anything not explicitly auto falls to draft_for_approval (deny-to-draft default).
  */
 export type SendBand = 'auto' | 'draft_for_approval' | 'never';
@@ -40,6 +41,11 @@ export interface SendPolicyInput {
   declaresNewCondition: boolean;
   now: Date;
   replyWindowHours: number;
+  /**
+   * Constraints of the delivery channel, when it has any (WhatsApp Cloud API: free-form text only
+   * inside the 24 h customer service window, no marketing at all). Null/absent: no channel rules.
+   */
+  channelRules?: { freeTextWindowOpen: boolean; marketingAllowed: boolean } | null;
 }
 
 export interface SendDecision {
@@ -69,6 +75,13 @@ export function decideSend(input: SendPolicyInput): SendDecision {
   if (input.templateId === 'payment_confirmed' && !paid)
     never.push('payment_confirmed_template_requires_paid_order');
   if (input.kind === 'marketing' && !input.hasMarketingConsent) never.push('marketing_requires_consent');
+  if (input.channelRules) {
+    // Undeliverable on the channel: approving a draft could not change that, so these are `never`.
+    if (input.kind === 'marketing' && !input.channelRules.marketingAllowed)
+      never.push('channel_marketing_not_allowed');
+    if (!isTemplate && !input.channelRules.freeTextWindowOpen)
+      never.push('channel_free_text_outside_service_window');
+  }
   if (never.length > 0) return { band: 'never', reasons: never };
 
   // ---- draft_for_approval

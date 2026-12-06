@@ -1,0 +1,34 @@
+import { isAllowedTemplateCategory } from '../../domain/whatsapp.js';
+import type { WhatsAppClient, WhatsAppSendResult, WhatsAppTemplateMessage } from '../../ports/whatsapp.js';
+
+/** Test double for the Graph API: records sends and returns fake wamids (or scripted failures). */
+export class FakeWhatsAppClient implements WhatsAppClient {
+  readonly sent: Array<
+    | { to: string; type: 'text'; body: string }
+    | { to: string; type: 'template'; template: WhatsAppTemplateMessage }
+  > = [];
+  /** Next results to return instead of success (FIFO). */
+  readonly failures: Array<Extract<WhatsAppSendResult, { ok: false }>> = [];
+  private n = 0;
+
+  private next(): WhatsAppSendResult {
+    const f = this.failures.shift();
+    if (f) return f;
+    this.n += 1;
+    return { ok: true, wamid: `wamid.FAKE${String(this.n).padStart(6, '0')}` };
+  }
+
+  async sendText(to: string, body: string): Promise<WhatsAppSendResult> {
+    const r = this.next();
+    if (r.ok) this.sent.push({ to, type: 'text', body });
+    return r;
+  }
+
+  async sendTemplate(to: string, template: WhatsAppTemplateMessage): Promise<WhatsAppSendResult> {
+    if (!isAllowedTemplateCategory(template.category))
+      return { ok: false, errorCode: null, reason: 'template_not_allowed', retriable: false };
+    const r = this.next();
+    if (r.ok) this.sent.push({ to, type: 'template', template });
+    return r;
+  }
+}

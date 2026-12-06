@@ -25,6 +25,8 @@ export class PrivacyService {
       followUps: await repos.followUps.listForLead(leadId),
       cases: await repos.cases.listForLead(leadId),
       orders: await repos.orders.listForLead(leadId),
+      whatsappMessages: await repos.whatsappMessages.listForLead(leadId),
+      workItems: await repos.workItems.listForLead(leadId),
     };
   }
 
@@ -34,7 +36,14 @@ export class PrivacyService {
     const lead = await repos.leads.get(leadId);
     if (!lead) throw notFound('Lead', leadId);
     const orders = await repos.orders.listForLead(leadId);
+    // WhatsApp id (digits of the stored handle) to drop any not-yet-processed webhook data about them.
+    const waId =
+      lead.contactChannel === 'whatsapp' && lead.contactHandle ? lead.contactHandle.replace(/\D/g, '') : null;
     await this.ctx.tx.run(async (tx) => {
+      // Channel records reference threads/outbox, so they go first.
+      await tx.whatsappMessages.deleteForLead(leadId);
+      await tx.workItems.deleteForLead(leadId);
+      if (waId && waId.length >= 6) await tx.whatsappEvents.deletePendingMentioning(waId);
       await tx.interactions.deleteForLead(leadId);
       await tx.threads.deleteForLead(leadId);
       await tx.followUps.deleteForLead(leadId);

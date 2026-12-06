@@ -1,4 +1,5 @@
 import { BoardService } from './board-service.js';
+import { ChannelGatewayService } from './channel-gateway-service.js';
 import { ChargeService, type ChargeServiceOptions } from './charge-service.js';
 import type { AppContext } from './context.js';
 import { CrmService } from './crm-service.js';
@@ -10,6 +11,7 @@ import { PaymentEventService } from './payment-event-service.js';
 import { PrivacyService } from './privacy-service.js';
 import { QuoteService } from './quote-service.js';
 import type { PaymentEventVerifier } from '../ports/payments.js';
+import { WhatsAppOutbound } from './whatsapp-outbound.js';
 
 export interface Services {
   ctx: AppContext;
@@ -23,6 +25,8 @@ export interface Services {
   board: BoardService;
   privacy: PrivacyService;
   kb: KbService;
+  /** WhatsApp channel (inbound gateway + outbound); null when the channel is disabled. */
+  whatsapp: { gateway: ChannelGatewayService; outbound: WhatsAppOutbound } | null;
 }
 
 export function createServices(
@@ -32,7 +36,8 @@ export function createServices(
 ): Services {
   const crm = new CrmService(ctx);
   const fulfillment = new FulfillmentService(ctx);
-  const messaging = new MessagingService(ctx, crm);
+  const waOutbound = ctx.whatsapp ? new WhatsAppOutbound(ctx, ctx.whatsapp) : null;
+  const messaging = new MessagingService(ctx, crm, waOutbound);
   return {
     ctx,
     crm,
@@ -45,5 +50,9 @@ export function createServices(
     board: new BoardService(ctx),
     privacy: new PrivacyService(ctx, crm),
     kb: ctx.kb,
+    whatsapp:
+      ctx.whatsapp && waOutbound
+        ? { gateway: new ChannelGatewayService(ctx, ctx.whatsapp, messaging), outbound: waOutbound }
+        : null,
   };
 }

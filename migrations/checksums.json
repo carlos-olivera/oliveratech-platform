@@ -1,4 +1,5 @@
 {
   "_notice": "Frozen sha256 of every migration (LF-normalized). Applied migrations are immutable: from the first public release, NEVER change an existing entry — add a new NNN_*.sql file and append its checksum. Enforced by test/unit/migrations.test.ts and at runtime by migrate().",
-  "001_init.sql": "b5b37409bee1a6382bc6dae64a801c5ce0a01aa0a5d751704c7e0d9b5e86f865"
+  "001_init.sql": "b5b37409bee1a6382bc6dae64a801c5ce0a01aa0a5d751704c7e0d9b5e86f865",
+  "002_whatsapp.sql": "1c5e9c28118500401aba7956773196d390fa7a46b8e6c59975603f08dcc7b6e6"
 }
