@@ -29,48 +29,54 @@ The runtime image must contain `dist/`, `migrations/` and (for development only)
 `.env.example` documents every variable. Validation happens at boot (`src/config/env.ts`); on error the
 process exits naming the variables (never their values).
 
-| Variable                                             | Default                       | Notes                                                                                      |
-| ---------------------------------------------------- | ----------------------------- | ------------------------------------------------------------------------------------------ |
-| `NODE_ENV`                                           | `development`                 | `production` enables the production guards below                                           |
-| `HOST` / `PORT`                                      | `0.0.0.0` / `8080`            |                                                                                            |
-| `LOG_LEVEL`                                          | `info`                        | `debug`, `info`, `warn`, `error`                                                           |
-| `STORAGE`                                            | `memory`                      | `postgres` required in production                                                          |
-| `DATABASE_URL`                                       | —                             | required with `postgres`                                                                   |
-| `DATABASE_SSL`                                       | `false`                       | `true` verifies the server certificate                                                     |
-| `AUTH_MODE`                                          | `token`                       | `token` (hashed per-agent tokens) or `jwt`                                                 |
-| `JWT_ISSUER`, `JWT_AUDIENCE`, `JWT_JWKS_URL`         | —                             | required with `jwt`; JWKS must be https; `sub` = agent id                                  |
-| `JWT_ROLE_CLAIM`                                     | `role`                        | claim holding the agent role                                                               |
-| `DEV_BOOTSTRAP_AGENTS`                               | `false`                       | dev only: one token per role printed to stderr; rejected in production                     |
-| `PAYMENT_PROVIDER`                                   | `fake`                        | `kaia-pay` in production (`fake` rejected)                                                 |
-| `KAIA_PAY_BASE_URL`                                  | —                             | `https://sandbox.pay.kaialatam.com` or `https://api.pay.kaialatam.com`                     |
-| `KAIA_PAY_API_KEY`                                   | —                             | secret, `pbk_live_…` / `pbk_test_…`                                                        |
-| `KAIA_PAY_WEBHOOK_SECRET`                            | —                             | secret, `whsec_…`; without it every webhook is rejected                                    |
-| `KAIA_PAY_WEBHOOK_SECRET_PREVIOUS`                   | —                             | secret, accepted during rotation                                                           |
-| `KAIA_PAY_WEBHOOK_TOLERANCE_SECONDS`                 | `300`                         | 30–900                                                                                     |
-| `KAIA_PAY_QR_DURATION_MINUTES`                       | provider default              | 1–999                                                                                      |
-| `KAIA_PAY_MERCHANT_DISPLAY_NAME`                     | —                             | ≤ 20 chars                                                                                 |
-| `KAIA_PAY_MCP_URL`                                   | —                             | documentation only; backend uses REST                                                      |
-| `WEBHOOK_PATH`                                       | `/webhooks/payments/kaia-pay` |                                                                                            |
-| `PRICE_SOURCE`                                       | `file`                        | `db` requires Postgres; production requires `db` or an explicit `PRICE_TABLE_FILE`         |
-| `PRICE_TABLE_FILE`                                   | example table                 | never commit real tables                                                                   |
-| `QUOTE_VALIDITY_HOURS`                               | `24`                          | 1–720                                                                                      |
-| `CAP_MAX_QUANTITY`                                   | `50`                          | over ⇒ `awaiting_human`                                                                    |
-| `CAP_MAX_AMOUNT_MINOR`                               | `100000`                      | minor units of the charge currency; over ⇒ `awaiting_human`                                |
-| `REPLY_WINDOW_HOURS`                                 | `24`                          | auto-reply window after the last inbound message                                           |
-| `PROVIDER_LIMITS_CACHE_SECONDS`                      | `30`                          | 0–600                                                                                      |
-| `RETENTION_DAYS`                                     | `365`                         | 30–3650                                                                                    |
-| `DEFAULT_LOCALE`                                     | `es`                          |                                                                                            |
-| `RATE_LIMIT_PER_MINUTE`                              | `60`                          | per agent, per process                                                                     |
-| `MCP_MAX_BODY_BYTES`                                 | `262144`                      |                                                                                            |
-| `WEBHOOK_MAX_BODY_BYTES`                             | `65536`                       |                                                                                            |
-| `KB_MIN_CONFIDENCE`                                  | `0.30`                        | tuned for the hashing embedder; re-tune for a real model                                   |
-| `KB_REQUIRED_POLICY_KEYS`                            | `refunds,quote-validity`      |                                                                                            |
-| `KB_SEED_EXAMPLES`                                   | `false`                       | rejected in production                                                                     |
-| `EMBEDDINGS_PROVIDER`                                | `hashing`                     | or `openai-compatible` (+ `EMBEDDINGS_BASE_URL`, `EMBEDDINGS_API_KEY`, `EMBEDDINGS_MODEL`) |
-| `EMBEDDINGS_DIM`                                     | `256`                         | must be 256 with Postgres                                                                  |
-| `DNS_RESOLVER`                                       | `node`                        | `offline` for tests                                                                        |
-| `WORKSPACE_EXISTING_TENANT_MX_SUFFIXES`              | empty                         | comma-separated                                                                            |
-| `BOARD_TOKEN` / `BOARD_TOKEN_SHA256` / `BOARD_ACTOR` | —                             | board CLI only (see §6)                                                                    |
+| Variable                                                                | Default                       | Notes                                                                                      |
+| ----------------------------------------------------------------------- | ----------------------------- | ------------------------------------------------------------------------------------------ |
+| `NODE_ENV`                                                              | `development`                 | `production` enables the production guards below                                           |
+| `HOST` / `PORT`                                                         | `0.0.0.0` / `8080`            |                                                                                            |
+| `LOG_LEVEL`                                                             | `info`                        | `debug`, `info`, `warn`, `error`                                                           |
+| `STORAGE`                                                               | `memory`                      | `postgres` required in production                                                          |
+| `DATABASE_URL`                                                          | —                             | required with `postgres`                                                                   |
+| `DATABASE_SSL`                                                          | `false`                       | `true` verifies the server certificate                                                     |
+| `AUTH_MODE`                                                             | `token`                       | `token` (hashed per-agent tokens) or `jwt`                                                 |
+| `JWT_ISSUER`, `JWT_AUDIENCE`, `JWT_JWKS_URL`                            | —                             | required with `jwt`; JWKS must be https; `sub` = agent id                                  |
+| `JWT_ROLE_CLAIM`                                                        | `role`                        | claim holding the agent role                                                               |
+| `DEV_BOOTSTRAP_AGENTS`                                                  | `false`                       | dev only: one token per role printed to stderr; rejected in production                     |
+| `PAYMENT_PROVIDER`                                                      | `fake`                        | `kaia-pay` in production (`fake` rejected)                                                 |
+| `KAIA_PAY_BASE_URL`                                                     | —                             | `https://sandbox.pay.kaialatam.com` or `https://api.pay.kaialatam.com`                     |
+| `KAIA_PAY_API_KEY`                                                      | —                             | secret, `pbk_live_…` / `pbk_test_…`                                                        |
+| `KAIA_PAY_WEBHOOK_SECRET`                                               | —                             | secret, `whsec_…`; without it every webhook is rejected                                    |
+| `KAIA_PAY_WEBHOOK_SECRET_PREVIOUS`                                      | —                             | secret, accepted during rotation                                                           |
+| `KAIA_PAY_WEBHOOK_TOLERANCE_SECONDS`                                    | `300`                         | 30–900                                                                                     |
+| `KAIA_PAY_QR_DURATION_MINUTES`                                          | provider default              | 1–999                                                                                      |
+| `KAIA_PAY_MERCHANT_DISPLAY_NAME`                                        | —                             | ≤ 20 chars                                                                                 |
+| `KAIA_PAY_MCP_URL`                                                      | —                             | documentation only; backend uses REST                                                      |
+| `WEBHOOK_PATH`                                                          | `/webhooks/payments/kaia-pay` |                                                                                            |
+| `PRICE_SOURCE`                                                          | `file`                        | `db` requires Postgres; production requires `db` or an explicit `PRICE_TABLE_FILE`         |
+| `PRICE_TABLE_FILE`                                                      | example table                 | never commit real tables                                                                   |
+| `QUOTE_VALIDITY_HOURS`                                                  | `24`                          | 1–720                                                                                      |
+| `CAP_MAX_QUANTITY`                                                      | `50`                          | over ⇒ `awaiting_human`                                                                    |
+| `CAP_MAX_AMOUNT_MINOR`                                                  | `100000`                      | minor units of the charge currency; over ⇒ `awaiting_human`                                |
+| `REPLY_WINDOW_HOURS`                                                    | `24`                          | auto-reply window after the last inbound message                                           |
+| `PROVIDER_LIMITS_CACHE_SECONDS`                                         | `30`                          | 0–600                                                                                      |
+| `RETENTION_DAYS`                                                        | `365`                         | 30–3650                                                                                    |
+| `DEFAULT_LOCALE`                                                        | `es`                          |                                                                                            |
+| `RATE_LIMIT_PER_MINUTE`                                                 | `60`                          | per agent, per process                                                                     |
+| `MCP_MAX_BODY_BYTES`                                                    | `262144`                      |                                                                                            |
+| `WEBHOOK_MAX_BODY_BYTES`                                                | `65536`                       |                                                                                            |
+| `KB_MIN_CONFIDENCE`                                                     | `0.30`                        | tuned for the hashing embedder; re-tune for a real model                                   |
+| `KB_REQUIRED_POLICY_KEYS`                                               | `refunds,quote-validity`      |                                                                                            |
+| `KB_SEED_EXAMPLES`                                                      | `false`                       | rejected in production                                                                     |
+| `EMBEDDINGS_PROVIDER`                                                   | `hashing`                     | or `openai-compatible` (+ `EMBEDDINGS_BASE_URL`, `EMBEDDINGS_API_KEY`, `EMBEDDINGS_MODEL`) |
+| `EMBEDDINGS_DIM`                                                        | `256`                         | must be 256 with Postgres                                                                  |
+| `DNS_RESOLVER`                                                          | `node`                        | `offline` for tests                                                                        |
+| `WORKSPACE_EXISTING_TENANT_MX_SUFFIXES`                                 | empty                         | comma-separated                                                                            |
+| `WHATSAPP_ENABLED`                                                      | `false`                       | WhatsApp Cloud API channel; see [whatsapp.md](whatsapp.md) for every `WHATSAPP_*` variable |
+| `WHATSAPP_WEBHOOK_PATH`                                                 | `/webhooks/whatsapp`          | route exists only when enabled                                                             |
+| `WHATSAPP_VERIFY_TOKEN`, `WHATSAPP_APP_SECRET`, `WHATSAPP_ACCESS_TOKEN` | —                             | secrets, required when enabled                                                             |
+| `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_WABA_ID`                          | —                             | numeric ids, required when enabled                                                         |
+| `WHATSAPP_GRAPH_VERSION`                                                | `v27.0`                       | Graph API version                                                                          |
+| `WHATSAPP_FREE_SERVICE_MONTHLY` / `_WARN_AT`                            | `1000` / `800`                | monthly free service messages (UTC month) and warning threshold                            |
+| `BOARD_TOKEN` / `BOARD_TOKEN_SHA256` / `BOARD_ACTOR`                    | —                             | board CLI only (see §6)                                                                    |
 
 Production guards (`NODE_ENV=production`): `STORAGE=postgres`, `PAYMENT_PROVIDER≠fake`,
 `DEV_BOOTSTRAP_AGENTS=false`, `KB_SEED_EXAMPLES=false`, `DNS_RESOLVER=node`, and `PRICE_SOURCE=db` or `PRICE_TABLE_FILE` set.

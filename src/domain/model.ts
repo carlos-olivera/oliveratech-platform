@@ -105,6 +105,7 @@ export const BOARD_TASK_KINDS = [
   'provisioning_failure',
   'settlement_alert',
   'merchant_status',
+  'channel_alert',
 ] as const;
 export type BoardTaskKind = (typeof BOARD_TASK_KINDS)[number];
 
@@ -272,7 +273,8 @@ export interface LedgerEntry extends LedgerEntryInput {
 }
 
 export type OutboundKind = 'reply' | 'transactional' | 'marketing' | 'first_contact' | 'paid_ad';
-export type OutboxStatus = 'sent' | 'pending_approval' | 'approved' | 'rejected' | 'blocked';
+/** `failed`: approved, but the channel refused or could not deliver it (see the channel record). */
+export type OutboxStatus = 'sent' | 'pending_approval' | 'approved' | 'rejected' | 'blocked' | 'failed';
 
 export interface OutboxMessage {
   id: string;
@@ -290,6 +292,78 @@ export interface OutboxMessage {
   createdAt: Date;
   decidedBy: string | null;
   decidedAt: Date | null;
+}
+
+// ---------------------------------------------------------------- WhatsApp channel
+
+/**
+ * Verified WhatsApp webhook delivery, stored before processing so that a crash cannot lose it.
+ * `data` is the minimized, normalized batch; it is cleared once processed (or finally failed).
+ */
+export interface WhatsAppEventRecord {
+  id: string;
+  /** sha256 of the raw body: Meta retries resend the same bytes. */
+  eventKey: string;
+  data: Record<string, unknown> | null;
+  receivedAt: Date;
+  status: 'pending' | 'processed' | 'failed';
+  attempts: number;
+  outcome: string | null;
+  processedAt: Date | null;
+}
+
+/**
+ * One WhatsApp message (inbound or outbound). Content lives in interactions (inbound) and the outbox
+ * (outbound); this record holds the channel facts: wamid, type, delivery status, error code.
+ */
+export interface WhatsAppMessageRecord {
+  id: string;
+  /** Meta message id. Unique: inbound idempotency key and status-webhook join key. Never logged. */
+  wamid: string | null;
+  direction: 'inbound' | 'outbound';
+  leadId: string;
+  threadId: string | null;
+  outboxId: string | null;
+  /** Inbound: Meta message type (text, audio, image …). Outbound: text | template. */
+  msgType: string;
+  templateName: string | null;
+  /** Set on automatic notices (e.g. `unsupported_type_notice`), used for throttling. */
+  purpose: string | null;
+  status: 'received' | 'accepted' | 'sent' | 'delivered' | 'read' | 'failed';
+  statusAt: Date;
+  errorCode: number | null;
+  errorTitle: string | null;
+  /** From status webhooks: Meta pricing category (service, utility …) and billable flag. */
+  pricingCategory: string | null;
+  billable: boolean | null;
+  /** Inbound: the customer's send time (Meta timestamp). Outbound: when we called the API. */
+  at: Date;
+  createdAt: Date;
+}
+
+/** Queue item for the attention agent: one open item per thread, refreshed by new inbound messages. */
+export interface ChannelWorkItem {
+  id: string;
+  channel: Channel;
+  leadId: string;
+  threadId: string;
+  status: 'open' | 'handled';
+  pendingCount: number;
+  lastMessageType: string;
+  lastInboundAt: Date;
+  createdAt: Date;
+  updatedAt: Date;
+  handledAt: Date | null;
+  handledBy: string | null;
+  note: string | null;
+}
+
+export interface WhatsAppUsageMonth {
+  month: string;
+  serviceSent: number;
+  templateSent: number;
+  warnedAt: Date | null;
+  exceededAt: Date | null;
 }
 
 /**

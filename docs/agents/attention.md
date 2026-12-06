@@ -7,7 +7,9 @@ The prompt is Spanish-first; English notes for operators are in _italics_. Repla
 
 `get_lead`, `upsert_lead`, `record_consent`, `log_interaction`, `schedule_follow_up`,
 `search_knowledge`, `get_policy`, `get_prices`, `check_eligibility`, `get_order_status`, `open_case`,
-`escalate_to_human`, `send_message`.
+`escalate_to_human`, `send_message`, and the WhatsApp work queue: `list_pending_conversations`,
+`read_conversation`, `mark_conversation_handled` (see [../whatsapp.md](../whatsapp.md); free text only
+while `window_open` is true, otherwise only transactional templates).
 
 _Not available: quoting and charging (`create_quote`, `get_quote`, `accept_quote_terms`, `issue_charge`)
 belong to the sales agent._

@@ -34,20 +34,30 @@ async function main() {
       mcpMaxBodyBytes: config.MCP_MAX_BODY_BYTES,
       webhookMaxBodyBytes: config.WEBHOOK_MAX_BODY_BYTES,
       webhookPath: config.WEBHOOK_PATH,
+      // Route exists only when the channel is enabled (otherwise 404).
+      whatsapp: services.whatsapp
+        ? { path: config.WHATSAPP_WEBHOOK_PATH, maxBodyBytes: config.WHATSAPP_MAX_BODY_BYTES }
+        : null,
     },
   });
   server.requestTimeout = 30_000;
   server.headersTimeout = 10_000;
 
   // Safety net for the async payment-event worker: drain anything left pending (e.g. after a crash).
-  const drainTimer = setInterval(() => services.paymentEvents.kick(), 30_000);
+  // Same for verified WhatsApp events persisted before a crash.
+  const drainTimer = setInterval(() => {
+    services.paymentEvents.kick();
+    services.whatsapp?.gateway.kick();
+  }, 30_000);
   services.paymentEvents.kick();
+  services.whatsapp?.gateway.kick();
 
   server.listen(config.PORT, config.HOST, () => {
     logger.info('listening', {
       port: config.PORT,
       storage: config.STORAGE,
       paymentProvider: config.PAYMENT_PROVIDER,
+      whatsapp: config.WHATSAPP_ENABLED,
     });
   });
 

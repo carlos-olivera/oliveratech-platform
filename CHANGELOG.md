@@ -7,6 +7,25 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+### Added (WhatsApp Cloud API channel)
+
+- Direct WhatsApp Cloud API integration (no BSP), off by default (`WHATSAPP_ENABLED`). Webhook at
+  `WHATSAPP_WEBHOOK_PATH` (default `/webhooks/whatsapp`): GET verify-token handshake; POST with mandatory
+  `X-Hub-Signature-256` verification (constant time), body limit, persisted inbox + async worker,
+  idempotency by body hash and `wamid`. See [docs/whatsapp.md](docs/whatsapp.md).
+- Deterministic `channel_gateway` service: lead by WhatsApp id, verified inbound interactions, 24 h window
+  from the message timestamp, attention work items; status webhooks stored on outbound records.
+- Outbound Graph API adapter (default `v27.0`, timeouts, no token/number logging): free text only inside
+  the window, utility templates outside; marketing refused by policy and adapter. Send policy gains
+  channel rules (`never` for undeliverable free text and WhatsApp marketing); outbox status `failed`.
+- Non-text inbound (voice notes, images, …) stored as type only, with a fixed text reply. Nothing from
+  WhatsApp can confirm a payment (tests included).
+- MCP (attention only): `list_pending_conversations`, `read_conversation`, `mark_conversation_handled`.
+- Monthly service-message counter (UTC) with board alerts at `WHATSAPP_FREE_SERVICE_WARN_AT` and
+  `WHATSAPP_FREE_SERVICE_MONTHLY`; `pnpm board whatsapp-usage`.
+- Privacy export/erasure cover WhatsApp records and unprocessed webhook data.
+- Migration `002_whatsapp.sql` (additive; widens the outbox status check).
+
 ### Fixed (independent review 2026-12-01 — see docs/reviews/2026-12-01-antigravity.md)
 
 - Money path: `charge.paid` requires status `paid`/`paid_late`; any payment at/after quote expiry is held

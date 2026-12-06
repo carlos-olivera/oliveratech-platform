@@ -5,6 +5,7 @@ import type {
   AgentRecord,
   AuditRecord,
   BoardTask,
+  ChannelWorkItem,
   Charge,
   Consent,
   FollowUp,
@@ -18,6 +19,9 @@ import type {
   Quote,
   SupportCase,
   Thread,
+  WhatsAppEventRecord,
+  WhatsAppMessageRecord,
+  WhatsAppUsageMonth,
 } from '../../domain/model.js';
 import type { OrderState } from '../../domain/order/state-machine.js';
 import type { Repos, TransactionRunner } from '../../ports/repositories.js';
@@ -266,6 +270,10 @@ export function createMemoryRepos(): MemoryRepos {
   const events = new Table<PaymentEventRecord>();
   const outbox = new Table<OutboxMessage>();
   const agents = new Table<AgentRecord>();
+  const waEvents = new Table<WhatsAppEventRecord>();
+  const waMessages = new Table<WhatsAppMessageRecord>();
+  const workItems = new Table<ChannelWorkItem>();
+  const waUsage = new Table<WhatsAppUsageMonth>();
   const auditRecords: AuditRecord[] = [];
   const ledger = new MemoryLedger();
 
@@ -290,7 +298,10 @@ export function createMemoryRepos(): MemoryRepos {
     threads: {
       insert: async (t) => threads.put(t.id, t),
       get: async (id) => threads.get(id),
-      touchInbound: async (id, at) => threads.patch(id, { lastInboundAt: at }),
+      touchInbound: async (id, at) => {
+        const prev = threads.get(id)?.lastInboundAt ?? null;
+        threads.patch(id, { lastInboundAt: prev ? maxDate(prev, at) : at });
+      },
       listForLead: async (id) => threads.all().filter((t) => t.leadId === id),
       deleteForLead: async (id) => threads.deleteWhere((t) => t.leadId === id),
     },
@@ -417,6 +428,113 @@ export function createMemoryRepos(): MemoryRepos {
       decide: async (id, status, by, at) => outbox.patch(id, { status, decidedBy: by, decidedAt: at }),
       listPendingApproval: async () => outbox.all().filter((m) => m.status === 'pending_approval'),
       deleteForLead: async (id) => outbox.deleteWhere((m) => m.leadId === id),
+    },
+    whatsappEvents: {
+      insertIfNew: async (e) => {
+        if (waEvents.all().some((x) => x.eventKey === e.eventKey)) return false;
+        waEvents.put(e.id, e);
+        return true;
+      },
+      listPending: async (limit) =>
+        waEvents
+          .all()
+          .filter((e) => e.status === 'pending')
+          .sort((a, b) => a.receivedAt.getTime() - b.receivedAt.getTime())
+          .slice(0, limit),
+      claim: async (id) => waEvents.get(id)?.status === 'pending',
+      markDone: async (id, status, outcome, at) =>
+        waEvents.patch(id, { status, outcome, processedAt: at, data: null }),
+      recordAttempt: async (id, outcome) => {
+        const e = waEvents.get(id);
+        if (e) waEvents.patch(id, { attempts: e.attempts + 1, outcome });
+      },
+      deletePendingMentioning: async (waId) => {
+        const hits = waEvents
+          .all()
+          .filter((e) => e.status === 'pending' && JSON.stringify(e.data ?? {}).includes(waId));
+        waEvents.deleteWhere((e) => hits.some((h) => h.id === e.id));
+        return hits.length;
+      },
+    },
+    whatsappMessages: {
+      insert: async (m) => {
+        if (m.wamid && waMessages.all().some((x) => x.wamid === m.wamid))
+          throw new DomainError('conflict', 'WhatsApp message already recorded');
+        waMessages.put(m.id, m);
+      },
+      getByWamid: async (w) => waMessages.all().find((m) => m.wamid === w) ?? null,
+      getByOutbox: async (o) => waMessages.all().find((m) => m.outboxId === o) ?? null,
+      update: async (id, p) => waMessages.patch(id, p),
+      listForThread: async (t, limit) =>
+        waMessages
+          .all()
+          .filter((m) => m.threadId === t)
+          .sort((a, b) => b.at.getTime() - a.at.getTime())
+          .slice(0, limit),
+      lastWithPurpose: async (t, purpose) =>
+        waMessages
+          .all()
+          .filter((m) => m.threadId === t && m.purpose === purpose)
+          .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())[0] ?? null,
+      listForLead: async (id) => waMessages.all().filter((m) => m.leadId === id),
+      deleteForLead: async (id) => waMessages.deleteWhere((m) => m.leadId === id),
+    },
+    workItems: {
+      getOpenForThread: async (t) =>
+        workItems.all().find((w) => w.threadId === t && w.status === 'open') ?? null,
+      get: async (id) => workItems.get(id),
+      insert: async (w) => {
+        if (workItems.all().some((x) => x.threadId === w.threadId && x.status === 'open'))
+          throw new DomainError('conflict', 'Open work item already exists for thread');
+        workItems.put(w.id, w);
+      },
+      bump: async (id, type, lastInboundAt, at) => {
+        const w = workItems.get(id);
+        if (!w) return;
+        workItems.patch(id, {
+          pendingCount: w.pendingCount + 1,
+          lastMessageType: type,
+          lastInboundAt: maxDate(w.lastInboundAt, lastInboundAt),
+          updatedAt: at,
+        });
+      },
+      markHandled: async (id, by, note, at) => {
+        if (workItems.get(id)?.status !== 'open') return false;
+        workItems.patch(id, { status: 'handled', handledBy: by, handledAt: at, note, updatedAt: at });
+        return true;
+      },
+      listOpen: async (channel, limit) =>
+        workItems
+          .all()
+          .filter((w) => w.status === 'open' && (!channel || w.channel === channel))
+          .sort((a, b) => a.lastInboundAt.getTime() - b.lastInboundAt.getTime())
+          .slice(0, limit),
+      listForLead: async (id) => workItems.all().filter((w) => w.leadId === id),
+      deleteForLead: async (id) => workItems.deleteWhere((w) => w.leadId === id),
+    },
+    whatsappUsage: {
+      increment: async (month, kind) => {
+        const u = waUsage.get(month) ?? {
+          month,
+          serviceSent: 0,
+          templateSent: 0,
+          warnedAt: null,
+          exceededAt: null,
+        };
+        if (kind === 'service') u.serviceSent += 1;
+        else u.templateSent += 1;
+        waUsage.put(month, u);
+        return u;
+      },
+      get: async (month) => waUsage.get(month),
+      flag: async (month, flag, at) => {
+        const u = waUsage.get(month);
+        if (!u) return false;
+        const key = flag === 'warned' ? 'warnedAt' : 'exceededAt';
+        if (u[key]) return false;
+        waUsage.patch(month, { [key]: at });
+        return true;
+      },
     },
     agents: {
       insert: async (a) => agents.put(a.agentId, a),

@@ -4,6 +4,7 @@ import type { KbCandidate, KbChunk, KbDocument, KbSearchFilter } from '../../dom
 import { GENESIS_HASH, ledgerEntryHash } from '../../domain/ledger.js';
 import type {
   BoardTask,
+  ChannelWorkItem,
   Charge,
   Lead,
   LedgerEntry,
@@ -13,6 +14,9 @@ import type {
   PaymentEventRecord,
   Quote,
   SupportCase,
+  WhatsAppEventRecord,
+  WhatsAppMessageRecord,
+  WhatsAppUsageMonth,
 } from '../../domain/model.js';
 import type { Repos, TransactionRunner } from '../../ports/repositories.js';
 import type { Queryable } from './db.js';
@@ -135,6 +139,61 @@ const toTask = (r: Row): BoardTask => ({
   createdAt: d(r.created_at),
   resolvedAt: dn(r.resolved_at),
   resolvedBy: r.resolved_by,
+});
+
+const toWaEvent = (r: Row): WhatsAppEventRecord => ({
+  id: r.id,
+  eventKey: r.event_key,
+  data: r.data,
+  receivedAt: d(r.received_at),
+  status: r.status,
+  attempts: r.attempts,
+  outcome: r.outcome,
+  processedAt: dn(r.processed_at),
+});
+
+const toWaMessage = (r: Row): WhatsAppMessageRecord => ({
+  id: r.id,
+  wamid: r.wamid,
+  direction: r.direction,
+  leadId: r.lead_id,
+  threadId: r.thread_id,
+  outboxId: r.outbox_id,
+  msgType: r.msg_type,
+  templateName: r.template_name,
+  purpose: r.purpose,
+  status: r.status,
+  statusAt: d(r.status_at),
+  errorCode: r.error_code,
+  errorTitle: r.error_title,
+  pricingCategory: r.pricing_category,
+  billable: r.billable,
+  at: d(r.at),
+  createdAt: d(r.created_at),
+});
+
+const toWorkItem = (r: Row): ChannelWorkItem => ({
+  id: r.id,
+  channel: r.channel,
+  leadId: r.lead_id,
+  threadId: r.thread_id,
+  status: r.status,
+  pendingCount: r.pending_count,
+  lastMessageType: r.last_message_type,
+  lastInboundAt: d(r.last_inbound_at),
+  createdAt: d(r.created_at),
+  updatedAt: d(r.updated_at),
+  handledAt: dn(r.handled_at),
+  handledBy: r.handled_by,
+  note: r.note,
+});
+
+const toUsage = (r: Row): WhatsAppUsageMonth => ({
+  month: r.month,
+  serviceSent: r.service_sent,
+  templateSent: r.template_sent,
+  warnedAt: dn(r.warned_at),
+  exceededAt: dn(r.exceeded_at),
 });
 
 const toCase = (r: Row): SupportCase => ({
@@ -560,7 +619,10 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
           createdAt: d(r.created_at),
         })),
       async touchInbound(id, at) {
-        await q('UPDATE threads SET last_inbound_at = $2 WHERE id = $1', [id, at]);
+        await q(
+          'UPDATE threads SET last_inbound_at = GREATEST(COALESCE(last_inbound_at, $2), $2) WHERE id = $1',
+          [id, at],
+        );
       },
       listForLead: (id) =>
         many('SELECT * FROM threads WHERE lead_id = $1 ORDER BY created_at DESC', [id], (r) => ({
@@ -921,6 +983,202 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
         many(`SELECT * FROM outbox WHERE status = 'pending_approval' ORDER BY created_at`, [], toOutbox),
       async deleteForLead(id) {
         await q('DELETE FROM outbox WHERE lead_id = $1', [id]);
+      },
+    },
+    whatsappEvents: {
+      async insertIfNew(e) {
+        const r = await q(
+          `INSERT INTO whatsapp_events (id, event_key, data, received_at, status, attempts, outcome, processed_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (event_key) DO NOTHING`,
+          [
+            e.id,
+            e.eventKey,
+            e.data === null ? null : j(e.data),
+            e.receivedAt,
+            e.status,
+            e.attempts,
+            e.outcome,
+            e.processedAt,
+          ],
+        );
+        return r.rowCount === 1;
+      },
+      listPending: (limit) =>
+        many(
+          `SELECT * FROM whatsapp_events WHERE status = 'pending' ORDER BY received_at LIMIT $1`,
+          [limit],
+          toWaEvent,
+        ),
+      async claim(id) {
+        const r = await q(
+          `SELECT id FROM whatsapp_events WHERE id = $1 AND status = 'pending' FOR UPDATE SKIP LOCKED`,
+          [id],
+        );
+        return r.rows.length === 1;
+      },
+      async markDone(id, status, outcome, at) {
+        await q(
+          'UPDATE whatsapp_events SET status = $2, outcome = $3, processed_at = $4, data = NULL WHERE id = $1',
+          [id, status, outcome, at],
+        );
+      },
+      async recordAttempt(id, outcome) {
+        await q('UPDATE whatsapp_events SET attempts = attempts + 1, outcome = $2 WHERE id = $1', [
+          id,
+          outcome,
+        ]);
+      },
+      async deletePendingMentioning(waId) {
+        const r = await q(
+          `DELETE FROM whatsapp_events WHERE status = 'pending' AND strpos(data::text, $1) > 0`,
+          [waId],
+        );
+        return r.rowCount ?? 0;
+      },
+    },
+    whatsappMessages: {
+      async insert(m) {
+        await q(
+          `INSERT INTO whatsapp_messages (id, wamid, direction, lead_id, thread_id, outbox_id, msg_type, template_name, purpose,
+             status, status_at, error_code, error_title, pricing_category, billable, at, created_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
+          [
+            m.id,
+            m.wamid,
+            m.direction,
+            m.leadId,
+            m.threadId,
+            m.outboxId,
+            m.msgType,
+            m.templateName,
+            m.purpose,
+            m.status,
+            m.statusAt,
+            m.errorCode,
+            m.errorTitle,
+            m.pricingCategory,
+            m.billable,
+            m.at,
+            m.createdAt,
+          ],
+        );
+      },
+      getByWamid: (w) => one('SELECT * FROM whatsapp_messages WHERE wamid = $1', [w], toWaMessage),
+      getByOutbox: (o) => one('SELECT * FROM whatsapp_messages WHERE outbox_id = $1', [o], toWaMessage),
+      async update(id, p) {
+        await q(
+          `UPDATE whatsapp_messages SET
+             wamid = COALESCE($2, wamid), status = COALESCE($3, status), status_at = COALESCE($4, status_at),
+             error_code = CASE WHEN $5 THEN $6 ELSE error_code END,
+             error_title = CASE WHEN $7 THEN $8 ELSE error_title END,
+             pricing_category = COALESCE($9, pricing_category), billable = COALESCE($10, billable)
+           WHERE id = $1`,
+          [
+            id,
+            p.wamid ?? null,
+            p.status ?? null,
+            p.statusAt ?? null,
+            'errorCode' in p,
+            p.errorCode ?? null,
+            'errorTitle' in p,
+            p.errorTitle ?? null,
+            p.pricingCategory ?? null,
+            p.billable ?? null,
+          ],
+        );
+      },
+      listForThread: (t, limit) =>
+        many(
+          'SELECT * FROM whatsapp_messages WHERE thread_id = $1 ORDER BY at DESC LIMIT $2',
+          [t, limit],
+          toWaMessage,
+        ),
+      lastWithPurpose: (t, purpose) =>
+        one(
+          'SELECT * FROM whatsapp_messages WHERE thread_id = $1 AND purpose = $2 ORDER BY created_at DESC LIMIT 1',
+          [t, purpose],
+          toWaMessage,
+        ),
+      listForLead: (id) =>
+        many('SELECT * FROM whatsapp_messages WHERE lead_id = $1 ORDER BY at', [id], toWaMessage),
+      async deleteForLead(id) {
+        await q('DELETE FROM whatsapp_messages WHERE lead_id = $1', [id]);
+      },
+    },
+    workItems: {
+      getOpenForThread: (t) =>
+        one(`SELECT * FROM channel_work_items WHERE thread_id = $1 AND status = 'open'`, [t], toWorkItem),
+      get: (id) => one('SELECT * FROM channel_work_items WHERE id = $1', [id], toWorkItem),
+      async insert(w) {
+        await q(
+          `INSERT INTO channel_work_items (id, channel, lead_id, thread_id, status, pending_count, last_message_type,
+             last_inbound_at, created_at, updated_at, handled_at, handled_by, note)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+          [
+            w.id,
+            w.channel,
+            w.leadId,
+            w.threadId,
+            w.status,
+            w.pendingCount,
+            w.lastMessageType,
+            w.lastInboundAt,
+            w.createdAt,
+            w.updatedAt,
+            w.handledAt,
+            w.handledBy,
+            w.note,
+          ],
+        );
+      },
+      async bump(id, type, lastInboundAt, at) {
+        await q(
+          `UPDATE channel_work_items SET pending_count = pending_count + 1, last_message_type = $2,
+             last_inbound_at = GREATEST(last_inbound_at, $3), updated_at = $4
+           WHERE id = $1 AND status = 'open'`,
+          [id, type, lastInboundAt, at],
+        );
+      },
+      async markHandled(id, by, note, at) {
+        const r = await q(
+          `UPDATE channel_work_items SET status = 'handled', handled_by = $2, note = $3, handled_at = $4, updated_at = $4
+           WHERE id = $1 AND status = 'open'`,
+          [id, by, note, at],
+        );
+        return r.rowCount === 1;
+      },
+      listOpen: (channel, limit) =>
+        many(
+          `SELECT * FROM channel_work_items WHERE status = 'open' AND ($1::text IS NULL OR channel = $1)
+           ORDER BY last_inbound_at LIMIT $2`,
+          [channel, limit],
+          toWorkItem,
+        ),
+      listForLead: (id) =>
+        many('SELECT * FROM channel_work_items WHERE lead_id = $1 ORDER BY created_at', [id], toWorkItem),
+      async deleteForLead(id) {
+        await q('DELETE FROM channel_work_items WHERE lead_id = $1', [id]);
+      },
+    },
+    whatsappUsage: {
+      async increment(month, kind) {
+        const col = kind === 'service' ? 'service_sent' : 'template_sent';
+        const r = await q(
+          `INSERT INTO whatsapp_usage_monthly (month, ${col}) VALUES ($1, 1)
+           ON CONFLICT (month) DO UPDATE SET ${col} = whatsapp_usage_monthly.${col} + 1
+           RETURNING *`,
+          [month],
+        );
+        return toUsage(r.rows[0] as Row);
+      },
+      get: (month) => one('SELECT * FROM whatsapp_usage_monthly WHERE month = $1', [month], toUsage),
+      async flag(month, flag, at) {
+        const col = flag === 'warned' ? 'warned_at' : 'exceeded_at';
+        const r = await q(
+          `UPDATE whatsapp_usage_monthly SET ${col} = $2 WHERE month = $1 AND ${col} IS NULL`,
+          [month, at],
+        );
+        return r.rowCount === 1;
       },
     },
     agents: {

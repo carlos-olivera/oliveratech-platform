@@ -86,6 +86,36 @@ const schema = z
     EMBEDDINGS_DIM: int(256, 8, 4096),
 
     DNS_RESOLVER: z.enum(['node', 'offline']).default('node'),
+
+    // WhatsApp Cloud API (Meta, direct). Disabled by default; when enabled every secret is required.
+    WHATSAPP_ENABLED: bool.default(false),
+    WHATSAPP_WEBHOOK_PATH: z
+      .string()
+      .regex(/^\/[a-z0-9/_-]+$/)
+      .default('/webhooks/whatsapp'),
+    WHATSAPP_VERIFY_TOKEN: z.string().min(16).max(256).optional(),
+    WHATSAPP_APP_SECRET: z.string().min(16).max(256).optional(),
+    WHATSAPP_ACCESS_TOKEN: z.string().min(32).max(1024).optional(),
+    WHATSAPP_PHONE_NUMBER_ID: z
+      .string()
+      .regex(/^\d{5,30}$/, 'must be the numeric phone number id from WhatsApp Manager')
+      .optional(),
+    WHATSAPP_WABA_ID: z
+      .string()
+      .regex(/^\d{5,30}$/, 'must be the numeric WhatsApp Business Account id')
+      .optional(),
+    WHATSAPP_GRAPH_VERSION: z
+      .string()
+      .regex(/^v\d{1,3}\.0$/, 'must look like v27.0')
+      .default('v27.0'),
+    WHATSAPP_GRAPH_TIMEOUT_MS: int(10_000, 1000, 30_000),
+    WHATSAPP_TEMPLATE_LANGUAGE: z
+      .string()
+      .regex(/^[a-z]{2,3}(_[A-Z]{2})?$/)
+      .default('es'),
+    WHATSAPP_MAX_BODY_BYTES: int(256 * 1024, 1024, 3 * 1024 * 1024),
+    WHATSAPP_FREE_SERVICE_MONTHLY: int(1000, 0, 10_000_000),
+    WHATSAPP_FREE_SERVICE_WARN_AT: int(800, 0, 10_000_000),
     WORKSPACE_EXISTING_TENANT_MX_SUFFIXES: csv.default([]),
   })
   .superRefine((c, ctx) => {
@@ -127,6 +157,26 @@ const schema = z
       req(!!c.EMBEDDINGS_API_KEY, 'EMBEDDINGS_API_KEY', 'required for openai-compatible embeddings');
       req(!!c.EMBEDDINGS_MODEL, 'EMBEDDINGS_MODEL', 'required for openai-compatible embeddings');
     }
+    if (c.WHATSAPP_ENABLED) {
+      for (const k of [
+        'WHATSAPP_VERIFY_TOKEN',
+        'WHATSAPP_APP_SECRET',
+        'WHATSAPP_ACCESS_TOKEN',
+        'WHATSAPP_PHONE_NUMBER_ID',
+        'WHATSAPP_WABA_ID',
+      ] as const)
+        req(!!c[k], k, 'required when WHATSAPP_ENABLED=true');
+      req(
+        c.WHATSAPP_FREE_SERVICE_WARN_AT <= c.WHATSAPP_FREE_SERVICE_MONTHLY,
+        'WHATSAPP_FREE_SERVICE_WARN_AT',
+        'must not exceed WHATSAPP_FREE_SERVICE_MONTHLY',
+      );
+    }
+    req(
+      !['/mcp', '/healthz', c.WEBHOOK_PATH].includes(c.WHATSAPP_WEBHOOK_PATH),
+      'WHATSAPP_WEBHOOK_PATH',
+      'must differ from /mcp, /healthz and WEBHOOK_PATH',
+    );
     if (c.STORAGE === 'postgres')
       req(
         c.EMBEDDINGS_DIM === 256,
