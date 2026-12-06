@@ -20,6 +20,13 @@ import type {
   WhatsAppMessageRecord,
   WhatsAppUsageMonth,
 } from '../domain/model.js';
+import type {
+  AbandonmentStage,
+  ConversationInsight,
+  QuoteFactRow,
+  UnansweredQuestion,
+  UnansweredStatus,
+} from '../domain/analytics.js';
 import type { OrderState } from '../domain/order/state-machine.js';
 import type { KbCandidate, KbChunk, KbDocument, KbSearchFilter } from '../domain/kb/model.js';
 
@@ -285,6 +292,82 @@ export interface KbStore {
   ): Promise<KbCandidate[]>;
 }
 
+/** Conversation outcomes recorded by agents (no free text). Erased with the lead. */
+export interface ConversationInsightRepo {
+  /**
+   * Inserts unless a row with the same (lead, thread, intent, outcome, recorded day) exists; returns
+   * the stored row and whether it was a duplicate.
+   */
+  insertOnce(i: ConversationInsight): Promise<{ insight: ConversationInsight; duplicate: boolean }>;
+  listForLead(leadId: string): Promise<ConversationInsight[]>;
+  /** Rows recorded in [from, to), oldest first, at most `limit`. */
+  list(q: {
+    from: Date;
+    to: Date;
+    channel?: string | null;
+    intent?: string | null;
+    limit: number;
+  }): Promise<ConversationInsight[]>;
+  deleteForLead(leadId: string): Promise<void>;
+  /** Retention: deletes rows recorded before `before`; returns the count. */
+  deleteRecordedBefore(before: Date): Promise<number>;
+}
+
+/** KB-gap list. Not linkable to a person. */
+export interface UnansweredQuestionRepo {
+  /**
+   * Upsert by (questionHash, locale): a repeat increments `occurrences`, moves `lastSeenAt`, keeps the
+   * best score and fills a missing intent/channel; a repeat of an `added_to_kb` question reopens it.
+   */
+  upsert(q: UnansweredQuestion): Promise<UnansweredQuestion>;
+  get(id: string): Promise<UnansweredQuestion | null>;
+  /** Newest-active first: occurrences desc, then lastSeenAt desc. */
+  list(q: {
+    status: UnansweredStatus | null;
+    seenSince: Date | null;
+    minOccurrences: number;
+    limit: number;
+  }): Promise<UnansweredQuestion[]>;
+  setStatus(id: string, status: UnansweredStatus, by: string, at: Date): Promise<void>;
+  /** Retention: deletes rows whose last occurrence is older than `before`; returns the count. */
+  deleteNotSeenSince(before: Date): Promise<number>;
+}
+
+/** Read models for funnel/abandonment and the emission dedupe table (`analytics_emitted`). */
+export interface AnalyticsRepo {
+  /** Quotes created in [from, to) joined with order, lead and charge, oldest first. */
+  quoteCohort(q: {
+    from: Date;
+    to: Date;
+    productType?: string | null;
+    channel?: string | null;
+    limit: number;
+  }): Promise<QuoteFactRow[]>;
+  countLeadsCreated(q: { from: Date; to: Date; channel?: string | null }): Promise<number>;
+  /**
+   * Quotes abandoned per `isAbandonedQuote` whose validity ended in [expiredFrom, expiredTo)
+   * (expiredTo must be ≤ now), oldest expiry first. `notEmitted` excludes quotes already in
+   * `analytics_emitted` with kind `quote_abandoned`.
+   */
+  listAbandonedQuotes(q: {
+    expiredFrom: Date;
+    expiredTo: Date;
+    stage?: AbandonmentStage | null;
+    notEmitted?: boolean;
+    limit: number;
+  }): Promise<QuoteFactRow[]>;
+  /** Charges abandoned per `isAbandonedCharge` whose QR expired in [expiredFrom, expiredTo). */
+  listAbandonedCharges(q: {
+    expiredFrom: Date;
+    expiredTo: Date;
+    notEmitted?: boolean;
+    limit: number;
+  }): Promise<QuoteFactRow[]>;
+  /** Records an emission; false if (kind, refId) was already recorded (exactly-once dedupe). */
+  markEmitted(kind: string, refId: string, at: Date): Promise<boolean>;
+  purgeEmittedBefore(before: Date): Promise<number>;
+}
+
 export interface Repos {
   leads: LeadRepo;
   consents: ConsentRepo;
@@ -307,6 +390,9 @@ export interface Repos {
   agents: AgentRepo;
   audit: AuditRepo;
   kb: KbStore;
+  insights: ConversationInsightRepo;
+  unansweredQuestions: UnansweredQuestionRepo;
+  analytics: AnalyticsRepo;
 }
 
 /** Runs `fn` atomically. The Postgres adapter binds all repos to one transaction. */

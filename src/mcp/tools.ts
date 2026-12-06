@@ -11,9 +11,21 @@ import {
   CONSENT_PURPOSES,
   LEAD_STAGES,
   type AgentIdentity,
+  type AgentRole,
 } from '../domain/model.js';
 import { TRANSACTIONAL_TEMPLATES } from '../domain/send-policy.js';
+import {
+  ABANDONMENT_STAGES,
+  INSIGHT_INTENTS,
+  INSIGHT_OUTCOMES,
+  UNANSWERED_STATUSES,
+} from '../domain/analytics.js';
+import { presentQuestion } from '../application/analytics-service.js';
 import type { Capability } from './capabilities.js';
+import { isToolAllowed } from './roles.js';
+
+/** Roles that see aggregated revenue per currency in get_funnel_stats. */
+const REVENUE_ROLES: readonly AgentRole[] = ['finance_supervisor', 'ceo'];
 
 /**
  * MCP tool catalogue. Design rules:
@@ -218,13 +230,20 @@ export const TOOLS: readonly ToolDefinition[] = [
       as_of: isoDate.optional(),
       locale: locale.optional(),
     }),
-    handler: async (i, _c, s) =>
-      s.kb.search({
+    handler: async (i, _c, s) => {
+      const r = await s.kb.search({
         query: i.query,
         productType: i.product_type ?? null,
         asOf: i.as_of ? new Date(i.as_of) : null,
         locale: i.locale ?? null,
-      }),
+      });
+      // No confident answer → KB gap (best-effort, redacted). Price/status questions are not gaps: the
+      // KB deliberately never answers them.
+      if (!r.confirmed && r.use_tools_for.length === 0) {
+        await s.analytics.captureKbGap({ query: i.query, locale: i.locale ?? null, bestScore: r.confidence });
+      }
+      return r;
+    },
   }),
   define({
     name: 'get_policy',
@@ -647,6 +666,144 @@ export const TOOLS: readonly ToolDefinition[] = [
         order_id: t.orderId,
         created_at: t.createdAt.toISOString(),
       })),
+  }),
+
+  // ------------------------------------------------------------------ Analytics (metrics, KB gaps)
+  define({
+    name: 'get_funnel_stats',
+    description:
+      'Read-only funnel from the platform database: leads → quotes → terms accepted → QR issued → paid → active, ' +
+      'conversion rates, abandoned quotes/QRs and quote→payment minutes. Web visits live in PostHog.',
+    capabilities: ['analytics:read'],
+    readOnly: true,
+    input: z.strictObject({
+      days: z.number().int().min(1).max(90).default(7),
+      product_type: productType.optional(),
+      channel: z.enum(CHANNELS).optional(),
+    }),
+    handler: async (i, c, s) =>
+      s.analytics.funnelStats({
+        days: i.days,
+        productType: i.product_type ?? null,
+        channel: i.channel ?? null,
+        includeRevenue: REVENUE_ROLES.includes(c.identity.role),
+      }),
+  }),
+  define({
+    name: 'list_abandoned_quotes',
+    description:
+      'Read-only: quotes that expired unpaid (stage quoted_only or qr_issued) in the last days, with lead stage and ' +
+      'marketing consent. No contact data. Orders that were later paid are excluded.',
+    capabilities: ['analytics:read'],
+    readOnly: true,
+    input: z.strictObject({
+      days: z.number().int().min(1).max(30).default(7),
+      stage: z.enum(ABANDONMENT_STAGES).optional(),
+      limit: z.number().int().min(1).max(50).default(20),
+    }),
+    handler: async (i, c, s) =>
+      s.analytics.listAbandonedQuotes({
+        days: i.days,
+        stage: i.stage ?? null,
+        limit: i.limit,
+        // Same figures get_quote already shows to the role; omitted for roles without it.
+        includeAmount: isToolAllowed(c.identity.role, 'get_quote'),
+      }),
+  }),
+  define({
+    name: 'list_unanswered_questions',
+    description:
+      'Read-only KB-gap list: redacted questions the knowledge base could not answer, with occurrences. ' +
+      'Marking them added/dismissed is a human board action.',
+    capabilities: ['analytics:read'],
+    readOnly: true,
+    input: z.strictObject({
+      question_status: z.enum(UNANSWERED_STATUSES).default('open'),
+      days: z.number().int().min(1).max(365).optional(),
+      min_occurrences: z.number().int().min(1).max(10_000).default(1),
+      limit: z.number().int().min(1).max(50).default(20),
+    }),
+    handler: async (i, _c, s) => {
+      const items = await s.analytics.listUnansweredQuestions({
+        status: i.question_status,
+        days: i.days ?? null,
+        minOccurrences: i.min_occurrences,
+        limit: i.limit,
+      });
+      return { count: items.length, items: items.map(presentQuestion) };
+    },
+  }),
+  define({
+    name: 'get_conversation_stats',
+    description:
+      'Read-only conversation outcomes: totals, resolution and escalation rates, breakdown by intent and outcome, ' +
+      'KB-gap count and the intents most often left unresolved.',
+    capabilities: ['analytics:read'],
+    readOnly: true,
+    input: z.strictObject({
+      days: z.number().int().min(1).max(90).default(7),
+      channel: z.enum(CHANNELS).optional(),
+      intent: z.enum(INSIGHT_INTENTS).optional(),
+    }),
+    handler: async (i, _c, s) =>
+      s.analytics.conversationStats({ days: i.days, channel: i.channel ?? null, intent: i.intent ?? null }),
+  }),
+  define({
+    name: 'record_conversation_outcome',
+    description:
+      'Record how a conversation ended: intent, outcome (resolved, unresolved, escalated, abandoned) and whether the ' +
+      'knowledge base lacked the answer. No free text. Idempotent per thread, intent, outcome and day.',
+    capabilities: ['analytics:write'],
+    readOnly: false,
+    input: z.strictObject({
+      lead_id: id('lead'),
+      thread_id: id('thr').optional(),
+      intent: z.enum(INSIGHT_INTENTS),
+      outcome: z.enum(INSIGHT_OUTCOMES),
+      kb_gap: z.boolean().optional(),
+    }),
+    handler: async (i, c, s) => {
+      const r = await s.analytics.recordConversationOutcome({
+        leadId: i.lead_id,
+        threadId: i.thread_id ?? null,
+        intent: i.intent,
+        outcome: i.outcome,
+        kbGap: i.kb_gap ?? false,
+        agentId: c.identity.agentId,
+      });
+      return { insight_id: r.insight.id, duplicate: r.duplicate };
+    },
+  }),
+  define({
+    name: 'report_unanswered_question',
+    description:
+      'Report a customer question you could not answer even after search_knowledge (e.g. fragments did not cover ' +
+      'it). Stored redacted and without any link to the customer. Do not include names or contact data.',
+    capabilities: ['analytics:write'],
+    readOnly: false,
+    input: z.strictObject({
+      question: text(300),
+      intent: z.enum(INSIGHT_INTENTS).optional(),
+      locale: locale.optional(),
+      channel: z.enum(CHANNELS).optional(),
+    }),
+    handler: async (i, _c, s) => {
+      const r = await s.analytics.recordUnansweredQuestion({
+        question: i.question,
+        locale: i.locale ?? null,
+        channel: i.channel ?? null,
+        intent: i.intent ?? null,
+        bestScore: null,
+        source: 'agent',
+      });
+      if (!r) throw new DomainError('conflict', 'Question could not be recorded');
+      return {
+        question_id: r.question.id,
+        occurrences: r.question.occurrences,
+        stored_text: r.question.question,
+        redacted: r.redacted,
+      };
+    },
   }),
 ];
 

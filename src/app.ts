@@ -12,10 +12,12 @@ import { PgPriceTable } from './adapters/postgres/price-table.js';
 import { createPgRepos, pgTx } from './adapters/postgres/repos.js';
 import { GraphWhatsAppClient } from './adapters/whatsapp/graph-client.js';
 import { MetaWhatsAppWebhookVerifier } from './adapters/whatsapp/webhook.js';
+import { NoopAnalyticsSink, PostHogAnalyticsSink } from './adapters/analytics/index.js';
+import { AnalyticsEmitter } from './application/analytics.js';
 import type { AppContext } from './application/context.js';
 import { KbService } from './application/kb-service.js';
 import { createServices, type Services } from './application/services.js';
-import type { Config } from './config/env.js';
+import { analyticsMode, type Config } from './config/env.js';
 import { systemClock, uuidIds } from './domain/clock.js';
 import { ProductRegistry } from './domain/products/registry.js';
 import {
@@ -40,6 +42,7 @@ export interface App {
   authenticator: Authenticator;
   logger: Logger;
   pool: pg.Pool | null;
+  analytics: AnalyticsEmitter;
   close(): Promise<void>;
 }
 
@@ -137,6 +140,25 @@ export async function buildApp(config: Config, opts: { logger?: Logger } = {}): 
         },
       }
     : null;
+  // Analytics: PostHog only with key + host + pseudonym key (fail closed on privacy, never crash).
+  const mode = analyticsMode(config);
+  if (mode === 'disabled_missing_pseudonym_key') {
+    logger.warn('PostHog configured but ANALYTICS_PSEUDONYM_KEY is missing: analytics disabled');
+  }
+  const sink =
+    mode === 'posthog'
+      ? new PostHogAnalyticsSink({
+          apiKey: config.POSTHOG_API_KEY as string,
+          host: config.POSTHOG_HOST as string,
+          logger,
+        })
+      : new NoopAnalyticsSink();
+  const analytics = new AnalyticsEmitter(
+    sink,
+    mode === 'posthog' ? (config.ANALYTICS_PSEUDONYM_KEY ?? null) : null,
+    clock,
+    logger,
+  );
 
   const ctx: AppContext = {
     repos,
@@ -158,6 +180,7 @@ export async function buildApp(config: Config, opts: { logger?: Logger } = {}): 
       defaultLocale: config.DEFAULT_LOCALE,
     },
     whatsapp,
+    analytics,
   };
   const services = createServices(ctx, verifier);
   const executor = new ToolExecutor(services, new RateLimiter(config.RATE_LIMIT_PER_MINUTE, clock));
@@ -178,7 +201,10 @@ export async function buildApp(config: Config, opts: { logger?: Logger } = {}): 
     authenticator,
     logger,
     pool,
+    analytics,
     async close() {
+      // Final bounded flush of queued analytics events before the pool goes away.
+      await analytics.shutdown();
       await pool?.end();
     },
   };

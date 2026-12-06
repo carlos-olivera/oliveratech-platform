@@ -10,7 +10,7 @@ import type {
   SupportCase,
   Thread,
 } from '../domain/model.js';
-import { type AppContext, createBoardTask } from './context.js';
+import { analyticsOf, type AppContext, createBoardTask } from './context.js';
 
 const MONEY_OR_LEGAL: readonly CaseCategory[] = ['billing', 'refund_request', 'legal'];
 
@@ -53,6 +53,7 @@ export class CrmService {
       lastActivityAt: now,
     };
     await repos.leads.insert(lead);
+    analyticsOf(this.ctx).emit('lead_created', lead.id, { channel: lead.contactChannel });
     return { lead, created: true };
   }
 

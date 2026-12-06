@@ -1,3 +1,4 @@
+import { AbandonmentSweep, AnalyticsService } from './analytics-service.js';
 import { BoardService } from './board-service.js';
 import { ChannelGatewayService } from './channel-gateway-service.js';
 import { ChargeService, type ChargeServiceOptions } from './charge-service.js';
@@ -27,6 +28,8 @@ export interface Services {
   kb: KbService;
   /** WhatsApp channel (inbound gateway + outbound); null when the channel is disabled. */
   whatsapp: { gateway: ChannelGatewayService; outbound: WhatsAppOutbound } | null;
+  analytics: AnalyticsService;
+  abandonmentSweep: AbandonmentSweep;
 }
 
 export function createServices(
@@ -54,5 +57,7 @@ export function createServices(
       ctx.whatsapp && waOutbound
         ? { gateway: new ChannelGatewayService(ctx, ctx.whatsapp, messaging), outbound: waOutbound }
         : null,
+    analytics: new AnalyticsService(ctx, crm),
+    abandonmentSweep: new AbandonmentSweep(ctx),
   };
 }

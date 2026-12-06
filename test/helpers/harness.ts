@@ -35,6 +35,8 @@ import {
   StaticDnsResolver,
 } from '../../src/products/workspace/index.js';
 import type { WebhookRequest } from '../../src/ports/payments.js';
+import type { AnalyticsEvent, AnalyticsSink } from '../../src/ports/analytics.js';
+import { AnalyticsEmitter } from '../../src/application/analytics.js';
 import type { Repos, TransactionRunner } from '../../src/ports/repositories.js';
 
 /** Fixture secret for HMAC tests only — not a real secret of any system. */
@@ -44,6 +46,23 @@ export const TEST_WA_APP_SECRET = 'wa_app_secret_test_fixture_only';
 export const TEST_WA_VERIFY_TOKEN = 'wa_verify_token_test_fixture';
 export const TEST_WA_PHONE_NUMBER_ID = '100000000000001';
 export const TEST_WA_CUSTOMER = '15550001111';
+
+/** Fixture HMAC key for analytics pseudonyms — not a real secret. */
+export const TEST_PSEUDONYM_KEY = 'fixture-pseudonym-key-not-a-real-secret-000';
+
+/** Analytics sink that records captured events in memory. */
+export class RecordingAnalyticsSink implements AnalyticsSink {
+  readonly enabled = true;
+  readonly events: AnalyticsEvent[] = [];
+  capture(e: AnalyticsEvent): void {
+    this.events.push(e);
+  }
+  async flush(): Promise<void> {}
+  async shutdown(): Promise<void> {}
+  names(): string[] {
+    return this.events.map((e) => e.event);
+  }
+}
 
 export const DEFAULT_RULES: BusinessRules = {
   quoteValidityHours: 24,
@@ -85,6 +104,9 @@ export async function createHarness(
     ids?: IdGenerator;
     /** Enables the WhatsApp channel with a fake Graph client (optionally overriding settings). */
     whatsapp?: boolean | Partial<WhatsAppSettings>;
+    /** Enables analytics with this sink (and a fixture pseudonym key unless given). */
+    analyticsSink?: AnalyticsSink;
+    pseudonymKey?: string | null;
   } = {},
 ): Promise<Harness> {
   const clock = opts.clock ?? new ManualClock('2026-03-10T12:00:00.000Z');
@@ -141,6 +163,16 @@ export async function createHarness(
           },
         }
       : null,
+    ...(opts.analyticsSink
+      ? {
+          analytics: new AnalyticsEmitter(
+            opts.analyticsSink,
+            opts.pseudonymKey === undefined ? TEST_PSEUDONYM_KEY : opts.pseudonymKey,
+            clock,
+            logger,
+          ),
+        }
+      : {}),
   };
   const verifier = new KaiaPayWebhookVerifier({
     secret: opts.webhookSecret === undefined ? TEST_WEBHOOK_SECRET : opts.webhookSecret,

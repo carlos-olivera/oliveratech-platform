@@ -21,6 +21,14 @@ const httpsUrl = z
   .string()
   .url()
   .refine((u) => u.startsWith('https://'), 'must be an https URL');
+/** Treats an empty variable (e.g. cleared in a hosting dashboard) as unset. */
+const unsetIfEmpty = <T extends z.ZodType>(s: T) => z.preprocess((v) => (v === '' ? undefined : v), s);
+
+/** PostHog is used only with key + host + pseudonym key; otherwise analytics is a no-op. */
+export function analyticsMode(c: Config): 'posthog' | 'disabled' | 'disabled_missing_pseudonym_key' {
+  if (!c.POSTHOG_API_KEY || !c.POSTHOG_HOST) return 'disabled';
+  return c.ANALYTICS_PSEUDONYM_KEY ? 'posthog' : 'disabled_missing_pseudonym_key';
+}
 
 const schema = z
   .object({
@@ -117,6 +125,18 @@ const schema = z
     WHATSAPP_FREE_SERVICE_MONTHLY: int(1000, 0, 10_000_000),
     WHATSAPP_FREE_SERVICE_WARN_AT: int(800, 0, 10_000_000),
     WORKSPACE_EXISTING_TENANT_MX_SUFFIXES: csv.default([]),
+
+    // Product analytics (PostHog). Enabled only when BOTH key and host are set; empty = unset.
+    POSTHOG_API_KEY: unsetIfEmpty(
+      z
+        .string()
+        .regex(/^phc_[A-Za-z0-9]+$/, 'must look like phc_… (PostHog project API key)')
+        .optional(),
+    ),
+    POSTHOG_HOST: unsetIfEmpty(httpsUrl.optional()),
+    /** Secret HMAC key for pseudonymous distinct ids; PostHog stays disabled without it. */
+    ANALYTICS_PSEUDONYM_KEY: unsetIfEmpty(z.string().min(32, 'must be at least 32 characters').optional()),
+    ANALYTICS_SWEEP_SECONDS: int(300, 30, 86_400),
   })
   .superRefine((c, ctx) => {
     const req = (cond: boolean, path: string, message: string) => {
@@ -177,6 +197,13 @@ const schema = z
       'WHATSAPP_WEBHOOK_PATH',
       'must differ from /mcp, /healthz and WEBHOOK_PATH',
     );
+    if (!!c.POSTHOG_API_KEY !== !!c.POSTHOG_HOST) {
+      req(
+        false,
+        c.POSTHOG_API_KEY ? 'POSTHOG_HOST' : 'POSTHOG_API_KEY',
+        'POSTHOG_API_KEY and POSTHOG_HOST must be set together (or both left unset to disable analytics)',
+      );
+    }
     if (c.STORAGE === 'postgres')
       req(
         c.EMBEDDINGS_DIM === 256,

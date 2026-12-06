@@ -8,7 +8,14 @@ Spanish-first prompt; English operator notes in _italics_.
 `get_lead`, `upsert_lead`, `record_consent`, `move_lead_stage`, `log_interaction`, `schedule_follow_up`,
 `search_knowledge`, `get_policy`, `get_prices`, `check_eligibility`, `create_quote`, `get_quote`,
 `accept_quote_terms`, `issue_charge`, `get_order_status`, `confirm_provisioning_data`,
-`escalate_to_human`, `send_message`.
+`escalate_to_human`, `send_message`, `list_abandoned_quotes`, `record_conversation_outcome`,
+`report_unanswered_question`.
+
+_Add to the prompt (see [docs/analytics.md](../analytics.md)): "Usa list_abandoned_quotes para retomar
+cotizaciones vencidas sin pago: un seguimiento requiere una cotización NUEVA (create_quote); mensajes de
+marketing solo si has_marketing_consent=true. Al cerrar cada conversación, record_conversation_outcome
+(intent + outcome). Preguntas que la KB no cubrió: report_unanswered_question, sin nombres ni datos de
+contacto."_
 
 _Not available: `open_case`, `update_case` (support), finance tools, and anything that moves money or
 changes state directly — those do not exist for any agent._
