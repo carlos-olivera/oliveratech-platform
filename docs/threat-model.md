@@ -9,7 +9,7 @@ I = information disclosure, D = denial of service, E = elevation of privilege).
 
 - Money flow integrity: quotes, charges, `paid`/`active` states, ledger.
 - Customer data: contact handles, names, conversation summaries, provisioning data.
-- Secrets: payment API key, webhook secrets, agent tokens, board credential, DB credentials.
+- Secrets: payment API key, webhook secrets, agent tokens, board credential, DB credentials, handoff tokens.
 - Knowledge base: the policies customers accept.
 - Availability of sales and support channels.
 
@@ -20,6 +20,10 @@ flowchart LR
   CUST[Customer text - untrusted] --> CH[Channel / LLM agent - semi-trusted]
   CH -- Bearer token --> MCP[/POST /mcp/]
   PROV[Payment provider] -- signed webhook --> WH[/webhook path/]
+  EL[ElevenLabs] -- HMAC post-call webhook --> ELW[/webhooks/elevenlabs/post-call/]
+  WEB[Website widget - public] --> ST[/GET /public/web-agent/status/]
+  ELW --> CORE
+  ST --> CORE
   MCP --> CORE[application + domain]
   WH --> CORE
   BOARD[Board operator + BOARD_TOKEN] --> CLI[board CLI] --> CORE
@@ -179,6 +183,52 @@ _New outbound egress to PostHog (EU) and new MCP metrics tools._ Details: [analy
   listings return ids, stage and consent flag only — never contact data. Marking KB gaps resolved is a
   board CLI action, not an MCP tool.
 - KB-gap text is customer text: stored only after redaction, never interpreted, not linked to a person.
+
+### 17. WhatsApp → web handoff tokens (S, I, E)
+
+_A bearer link (`https://<site>/?h=<token>`) gives the web agent one lead's context._
+
+- **Token strength and storage:** 32 random bytes (base64url); only sha256(token) is stored. The token is
+  never logged, audited (the audit holds no arguments/results), sent to analytics or stored by the
+  post-call webhook (the `handoff_token` dynamic variable is ignored).
+- **Token in the URL / outbox:** the agent sends the url once through `send_message`, so the token is in
+  the outbound message body (`outbox`) and in the customer's WhatsApp chat. Mitigations: single use, 24 h
+  expiry, a newer link revokes the older unused one, the website strips `h` from the address bar after
+  reading it, handoff urls are replaced by `[enlace]` in the summaries returned by `resume_handoff`, and the
+  outbox is erased with the subject. Residual: whoever reads the customer's chat before them can redeem the
+  link first (the customer then gets a generic error and can ask for a new one).
+- **Guessing:** 256-bit tokens; strict charset/length validation; every invalid, expired, used or revoked
+  token returns the same `not_found` (no oracle); failed attempts are rate limited per web conversation (the client's correlation id;
+  `HANDOFF_RESUME_FAILURES_PER_MINUTE`, in-process) and, 30× looser, per agent identity. One visitor can only
+  block their own conversation; a coordinated flood across many conversations can still temporarily block
+  redemption for the shared web identity (availability, not confidentiality). Malformed tokens get the same
+  generic error.
+- **Replay:** consumption is one conditional `UPDATE … WHERE consumed_at IS NULL AND revoked_at IS NULL AND
+expires_at > now` (integration test: concurrent consumers, exactly one wins).
+- **Scope:** only `attention`, `sales` and `support` can issue links, only for existing WhatsApp threads
+  (max 5 per thread per rolling 24 h, serialized by a lead row lock so races cannot exceed it or leave two
+  open links); only `attention` and `web_attention` can redeem. `web_attention` has no
+  WhatsApp work-queue tools, so orders, cases and WhatsApp messages reach the web agent only through a
+  valid token. The summary is redacted, truncated and labelled as customer data (prompt injection).
+
+### 18. ElevenLabs post-call webhook spoofing; public status endpoint (S, T, I, D)
+
+- `ElevenLabs-Signature` (`t=…,v0=HMAC-SHA256(secret, "<t>.<raw body>")`) is verified in constant time over
+  the raw body before parsing; 30-minute timestamp tolerance; previous secret accepted during rotation;
+  missing secret → boot fails (enabled) or the route does not exist (disabled). Failures get a bare `401`.
+- Replays/redeliveries are idempotent by `conversation_id`; events from agents outside
+  `ELEVENLABS_AGENT_IDS` are ignored.
+- Erasure and the webhook both lock the lead row, so a webhook racing an erasure cannot re-attach a summary
+  or link to an erased subject.
+- A forged event could at most add a usage row or a CRM note; both require the secret. A note is written
+  only when the conversation id was linked to a lead by an authenticated web/attention agent call.
+- No transcript or audio is stored; the summary is redacted and capped (2000 chars) and stored only for a
+  linked lead. Subject keys are HMACs of the opaque browser id.
+- The public status endpoint returns availability and configured limits only (no totals); CORS is limited to
+  the configured origins, responses are `no-store`, and there is a per-IP rate limit (behind a proxy with `TRUST_PROXY=true` the
+  key is the last `X-Forwarded-For` entry, which the proxy appends; earlier entries are client-controlled). The browser id is a
+  self-chosen opaque value: a visitor can rotate it to get more voice calls per day, which the monthly cap,
+  per-call limit and business-hours rule still bound (accepted).
 
 ## Residual risks and open items
 

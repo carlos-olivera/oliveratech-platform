@@ -1,17 +1,20 @@
 import { AbandonmentSweep, AnalyticsService } from './analytics-service.js';
 import { BoardService } from './board-service.js';
 import { ChannelGatewayService } from './channel-gateway-service.js';
+import { ChannelUsageService } from './channel-usage-service.js';
 import { ChargeService, type ChargeServiceOptions } from './charge-service.js';
 import type { AppContext } from './context.js';
 import { CrmService } from './crm-service.js';
 import { FinanceService } from './finance-service.js';
 import { FulfillmentService } from './fulfillment-service.js';
+import { HandoffService } from './handoff-service.js';
 import type { KbService } from './kb-service.js';
 import { MessagingService } from './messaging-service.js';
 import { PaymentEventService } from './payment-event-service.js';
 import { PrivacyService } from './privacy-service.js';
 import { QuoteService } from './quote-service.js';
 import type { PaymentEventVerifier } from '../ports/payments.js';
+import { WebConversationService } from './web-conversation-service.js';
 import { WhatsAppOutbound } from './whatsapp-outbound.js';
 
 export interface Services {
@@ -30,6 +33,9 @@ export interface Services {
   whatsapp: { gateway: ChannelGatewayService; outbound: WhatsAppOutbound } | null;
   analytics: AnalyticsService;
   abandonmentSweep: AbandonmentSweep;
+  handoffs: HandoffService;
+  webConversations: WebConversationService;
+  channelUsage: ChannelUsageService;
 }
 
 export function createServices(
@@ -59,5 +65,8 @@ export function createServices(
         : null,
     analytics: new AnalyticsService(ctx, crm),
     abandonmentSweep: new AbandonmentSweep(ctx),
+    handoffs: new HandoffService(ctx),
+    webConversations: new WebConversationService(ctx),
+    channelUsage: new ChannelUsageService(ctx),
   };
 }

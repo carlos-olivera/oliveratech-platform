@@ -366,14 +366,84 @@ export interface WhatsAppUsageMonth {
   exceededAt: Date | null;
 }
 
+// ---------------------------------------------------------------- WhatsApp → web handoff, web conversations
+
+export const HANDOFF_REASONS = ['quote', 'purchase', 'long_support', 'voice_note', 'other'] as const;
+export type HandoffReason = (typeof HANDOFF_REASONS)[number];
+
+/**
+ * Single-use link that moves a WhatsApp conversation to the web agent. Only sha256(token) is stored;
+ * the token itself exists only in the URL handed to the customer.
+ */
+export interface HandoffLink {
+  id: string;
+  tokenHash: string;
+  leadId: string;
+  /** The WhatsApp thread the customer came from. */
+  threadId: string;
+  reason: HandoffReason;
+  createdBy: string;
+  createdAt: Date;
+  expiresAt: Date;
+  consumedAt: Date | null;
+  consumedBy: string | null;
+  revokedAt: Date | null;
+}
+
+/** Correlation id of a web-agent conversation (sent as X-Correlation-Id) → the lead it was about. */
+export interface WebConversationLink {
+  correlationId: string;
+  leadId: string;
+  handoffId: string | null;
+  firstSeenAt: Date;
+}
+
+export type WebChannel = 'web_voice' | 'web_chat';
+export const CALL_SUCCESS_VALUES = ['success', 'failure', 'unknown'] as const;
+export type CallSuccess = (typeof CALL_SUCCESS_VALUES)[number];
+
+/**
+ * Usage record of one finished web-agent conversation (from the post-call webhook). Deliberately no
+ * transcript, audio or summary: the summary goes to the CRM only when a lead is linked.
+ */
+export interface WebConversationRecord {
+  conversationId: string;
+  channel: WebChannel;
+  startedAt: Date;
+  durationSecs: number;
+  leadId: string | null;
+  handoffId: string | null;
+  /** HMAC of the opaque browser id (`ot_sid`); never the id itself. */
+  subjectKey: string | null;
+  callSuccessful: CallSuccess | null;
+  recordedAt: Date;
+}
+
+/** Per La Paz day and channel: conversation count and total seconds. */
+export interface WebUsageDay {
+  day: string;
+  channel: WebChannel;
+  conversations: number;
+  seconds: number;
+}
+
 /**
  * `channel_gateway` is NOT an LLM agent: it is the deterministic channel bridge (e.g. the WhatsApp or
  * web-chat webhook receiver) and the only identity whose inbound messages count as verified.
  */
 export type AgentRole =
-  'attention' | 'sales' | 'support' | 'marketing' | 'finance_supervisor' | 'ceo' | 'qa' | 'channel_gateway';
+  | 'attention'
+  | 'web_attention'
+  | 'sales'
+  | 'support'
+  | 'marketing'
+  | 'finance_supervisor'
+  | 'ceo'
+  | 'qa'
+  | 'channel_gateway';
 export const AGENT_ROLES: readonly AgentRole[] = [
   'attention',
+  'web_attention',
   'sales',
   'support',
   'marketing',

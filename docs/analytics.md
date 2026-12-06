@@ -65,7 +65,10 @@ values are never logged.
 `distinct_id = "u_" + first 24 hex chars of HMAC-SHA256(ANALYTICS_PSEUDONYM_KEY, lead_id)`.
 
 Events about a person use this id; events that are not about a person (`kb_gap_detected`) use the fixed
-id `srv_platform`. Lead ids, contact handles, names, e-mails, phones, NITs, message text, product facts,
+id `srv_platform`. Web-agent events about a visitor who is not linked to a lead use a **subject pseudonym**:
+`"s_" + first 24 hex chars of HMAC-SHA256(ANALYTICS_PSEUDONYM_KEY, "subject:" + subject_key)`, where
+`subject_key` is itself `HMAC-SHA256(WEB_SUBJECT_PEPPER, "ot_sid:" + <opaque browser id>)`; the browser id is
+never stored or sent. Lead and subject pseudonyms are not linkable to each other. Lead ids, contact handles, names, e-mails, phones, NITs, message text, product facts,
 QR payloads and provider references are **never** sent. Order/quote ids are not sent either (the database
 answers per-order questions).
 
@@ -74,19 +77,26 @@ answers per-order questions).
 All properties are bounded enums, integers, booleans or short slugs. `channel` ∈ `whatsapp`, `web_chat`,
 `web_voice`, `email`, `phone`, `other`, `unknown`.
 
-| Event                  | Emitted when (after commit)                                              | Properties                                                                                                         |
-| ---------------------- | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------ |
-| `lead_created`         | `CrmService.upsertLead` creates a lead                                   | `channel`                                                                                                          |
-| `quote_created`        | `QuoteService.createQuote` (also when held for review)                   | `product_type`, `sku`, `operation` (new/renewal), `quantity`, `amount_minor`, `currency`, `channel`, `held`        |
-| `terms_accepted`       | `QuoteService.acceptTerms`                                               | `product_type`                                                                                                     |
-| `charge_issued`        | a new QR is generated (`ChargeService`, not on reuse) — "QR generated"   | `product_type`, `provider`, `amount_minor`, `currency`                                                             |
-| `payment_confirmed`    | verified `charge.paid` processed (`PaymentEventService`)                 | `product_type`, `amount_minor`, `currency`, `late`, `held` (held for review, e.g. paid after expiry)               |
-| `order_active`         | provisioning succeeded (`FulfillmentService`)                            | `product_type`                                                                                                     |
-| `order_failed`         | provisioning failed                                                      | `product_type`                                                                                                     |
-| `quote_abandoned`      | sweep: quote validity ended unpaid while waiting for the customer (once) | `product_type`, `stage` (`quoted_only` / `qr_issued`)                                                              |
-| `qr_abandoned`         | sweep: an issued QR expired unpaid (once)                                | `product_type`, `provider`                                                                                         |
-| `conversation_outcome` | `record_conversation_outcome` (not on idempotent repeats)                | `intent`, `outcome`, `channel`, `kb_gap`                                                                           |
-| `kb_gap_detected`      | KB search without a confident answer, or `report_unanswered_question`    | `intent` (or `unknown`), `locale`, `channel` (or `unknown`), `source` (`auto` / `agent`) — never the question text |
+| Event                      | Emitted when (after commit)                                                   | Properties                                                                                                                |
+| -------------------------- | ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `lead_created`             | `CrmService.upsertLead` creates a lead                                        | `channel`                                                                                                                 |
+| `quote_created`            | `QuoteService.createQuote` (also when held for review)                        | `product_type`, `sku`, `operation` (new/renewal), `quantity`, `amount_minor`, `currency`, `channel`, `held`               |
+| `terms_accepted`           | `QuoteService.acceptTerms`                                                    | `product_type`                                                                                                            |
+| `charge_issued`            | a new QR is generated (`ChargeService`, not on reuse) — "QR generated"        | `product_type`, `provider`, `amount_minor`, `currency`                                                                    |
+| `payment_confirmed`        | verified `charge.paid` processed (`PaymentEventService`)                      | `product_type`, `amount_minor`, `currency`, `late`, `held` (held for review, e.g. paid after expiry)                      |
+| `order_active`             | provisioning succeeded (`FulfillmentService`)                                 | `product_type`                                                                                                            |
+| `order_failed`             | provisioning failed                                                           | `product_type`                                                                                                            |
+| `quote_abandoned`          | sweep: quote validity ended unpaid while waiting for the customer (once)      | `product_type`, `stage` (`quoted_only` / `qr_issued`)                                                                     |
+| `qr_abandoned`             | sweep: an issued QR expired unpaid (once)                                     | `product_type`, `provider`                                                                                                |
+| `conversation_outcome`     | `record_conversation_outcome` (not on idempotent repeats)                     | `intent`, `outcome`, `channel`, `kb_gap`                                                                                  |
+| `kb_gap_detected`          | KB search without a confident answer, or `report_unanswered_question`         | `intent` (or `unknown`), `locale`, `channel` (or `unknown`), `source` (`auto` / `agent`) — never the question text        |
+| `handoff_link_sent`        | `create_handoff_link` issued a WhatsApp → web link                            | `reason` (`quote`/`purchase`/`long_support`/`voice_note`/`other`), `source_channel` (`whatsapp`) — never the token or url |
+| `handoff_link_opened`      | `resume_handoff` redeemed a link                                              | `reason`, `minutes_since_sent` bucket (`lt_15m`, `15m_1h`, `1h_6h`, `6h_24h`, `gt_24h`)                                   |
+| `web_conversation_started` | ElevenLabs post-call webhook (first delivery); timestamp = conversation start | `channel` (`web_voice`/`web_chat`), `via_handoff`                                                                         |
+| `voice_minutes`            | same webhook, voice conversations only                                        | `minutes` (one decimal, 0–600), `over_limit` (duration > `VOICE_MAX_CALL_SECONDS`)                                        |
+
+The handoff events use the lead pseudonym; the two web-conversation events use the lead pseudonym when the
+conversation is linked to a lead, otherwise the subject pseudonym (or `srv_platform` without a browser id).
 
 ### Abandonment rules (shared by both adapters, `src/domain/analytics.ts`)
 
@@ -156,14 +166,15 @@ PostHog project settings enable **"Discard client IP data"** and keep session re
 
 Deny by default; every call is audited without arguments or results.
 
-| Tool                          | Kind  | Roles                              | Notes                                                                                            |
-| ----------------------------- | ----- | ---------------------------------- | ------------------------------------------------------------------------------------------------ |
-| `get_funnel_stats`            | read  | ceo, finance_supervisor, marketing | `days` 1–90 (7), `product_type?`, `channel?`; revenue per currency only for finance/ceo          |
-| `list_abandoned_quotes`       | read  | ceo, finance_supervisor, sales     | `days` 1–30 (7), `stage?`, `limit` ≤ 50; no contact data; amount only for roles with `get_quote` |
-| `list_unanswered_questions`   | read  | ceo, marketing, support, qa        | `question_status` (open), `days?` 1–365, `min_occurrences`, `limit` ≤ 50                         |
-| `get_conversation_stats`      | read  | ceo, marketing, support, qa        | `days` 1–90 (7), `channel?`, `intent?`                                                           |
-| `record_conversation_outcome` | write | sales, support, attention          | `lead_id`, `thread_id?` (must belong to the lead), `intent`, `outcome`, `kb_gap?`                |
-| `report_unanswered_question`  | write | sales, support, attention          | `question` ≤ 300 chars (redacted before storage), `intent?`, `locale?`, `channel?`               |
+| Tool                          | Kind  | Roles                                    | Notes                                                                                            |
+| ----------------------------- | ----- | ---------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| `get_funnel_stats`            | read  | ceo, finance_supervisor, marketing       | `days` 1–90 (7), `product_type?`, `channel?`; revenue per currency only for finance/ceo          |
+| `list_abandoned_quotes`       | read  | ceo, finance_supervisor, sales           | `days` 1–30 (7), `stage?`, `limit` ≤ 50; no contact data; amount only for roles with `get_quote` |
+| `list_unanswered_questions`   | read  | ceo, marketing, support, qa              | `question_status` (open), `days?` 1–365, `min_occurrences`, `limit` ≤ 50                         |
+| `get_conversation_stats`      | read  | ceo, marketing, support, qa              | `days` 1–90 (7), `channel?`, `intent?`                                                           |
+| `record_conversation_outcome` | write | sales, support, attention, web_attention | `lead_id`, `thread_id?` (must belong to the lead), `intent`, `outcome`, `kb_gap?`                |
+| `report_unanswered_question`  | write | sales, support, attention, web_attention | `question` ≤ 300 chars (redacted before storage), `intent?`, `locale?`, `channel?`               |
+| `get_channel_usage`           | read  | ceo, finance_supervisor, qa              | `month?` (`YYYY-MM`, La Paz); voice/chat usage, handoffs, WhatsApp, credits, alarms, last 7 days |
 
 Capabilities: `analytics:read`, `analytics:write`. None of these tools can touch orders, quotes,
 charges, the ledger or prices. `channel_gateway` gets nothing new.
@@ -171,6 +182,26 @@ charges, the ledger or prices. `channel_gateway` gets nothing new.
 Intents: `pricing`, `purchase`, `renewal`, `transfer`, `activation`, `billing_payment`, `support_howto`,
 `terms_policy`, `complaint`, `other`. Outcomes: `resolved`, `unresolved`, `escalated`, `abandoned`.
 `record_conversation_outcome` is idempotent per (lead, thread, intent, outcome, UTC day).
+
+### Channel usage and alarms (`get_channel_usage`, `pnpm board channel-usage [YYYY-MM]`)
+
+Computed from the database (web conversation usage rows, handoff links, the WhatsApp monthly counter, the
+outbox) plus, if `ELEVENLABS_API_KEY` is set, a read-only `GET /v1/user/subscription` (timeout; any failure =
+`unknown`, never an error). Months and days are America/La_Paz. Alarms (pure function
+`computeChannelAlarms`, `src/domain/web-agent.ts`):
+
+| Code                            | Level    | When                                                                       |
+| ------------------------------- | -------- | -------------------------------------------------------------------------- |
+| `voice_cap_50`                  | info     | ≥ 50 % of `VOICE_MONTHLY_CAP_MINUTES`                                      |
+| `voice_cap_80`                  | warn     | ≥ 80 %: voice only in business hours (Mon–Fri 09:00–18:00 La Paz)          |
+| `voice_cap_100`                 | critical | ≥ 100 %: voice off until next month, chat continues                        |
+| `voice_daily_spike`             | warn     | today > 3 × the daily average, with ≥ 7 days of history and ≥ 10 min today |
+| `elevenlabs_credits_low`        | critical | remaining credits < 20 % (board vote)                                      |
+| `whatsapp_free_tier_80`         | warn     | service messages this month ≥ `WHATSAPP_FREE_SERVICE_WARN_AT`              |
+| `whatsapp_marketing_unapproved` | critical | any marketing-category message left without a board approval               |
+
+A daily orchestrator job reads the tool and relays the alarms to the CEO digest (never to customers). The
+`last_7_days` block (and `weekly_report_due` on Mondays) feeds the weekly Monday report.
 
 ## 8. KB-gap workflow
 
@@ -204,5 +235,7 @@ Intents: `pricing`, `purchase`, `renewal`, `transfer`, `activation`, `billing_pa
   management "delete events for distinct id", or the PostHog API). Rotating or deleting
   `ANALYTICS_PSEUDONYM_KEY` unlinks all past events from future ones (new ids); keep the old key only as
   long as you may need to answer deletion requests for past events.
+- **Web conversations:** usage rows (`web_conversations`) hold no transcript, audio or summary; erasure
+  unlinks them from the lead and deletes the subject's handoff links and conversation links.
 - Residual risk: the KB-gap text is customer text after automatic redaction; names cannot be detected
   reliably. Agents are instructed not to include names or contact data in `report_unanswered_question`.

@@ -25,6 +25,8 @@ export class ToolExecutor {
     toolName: string,
     rawArgs: unknown,
     correlationId: string,
+    /** The client's own X-Correlation-Id, when it sent a valid one (web conversation id). */
+    clientCorrelationId: string | null = null,
   ): Promise<ToolResult> {
     const started = Date.now();
     const { logger, repos, clock } = this.services.ctx;
@@ -73,7 +75,11 @@ export class ToolExecutor {
       };
     }
     try {
-      const data = await tool.handler(parsed.data, { identity, correlationId }, this.services);
+      const data = await tool.handler(
+        parsed.data,
+        { identity, correlationId, clientCorrelationId },
+        this.services,
+      );
       await audit('ok', null);
       return { ok: true, data };
     } catch (e) {

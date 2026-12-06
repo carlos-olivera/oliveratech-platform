@@ -6,6 +6,7 @@ import type {
   Charge,
   Consent,
   FollowUp,
+  HandoffLink,
   Interaction,
   Lead,
   LedgerEntry,
@@ -16,6 +17,9 @@ import type {
   Quote,
   SupportCase,
   Thread,
+  WebConversationLink,
+  WebConversationRecord,
+  WebUsageDay,
   WhatsAppEventRecord,
   WhatsAppMessageRecord,
   WhatsAppUsageMonth,
@@ -39,6 +43,8 @@ import type { KbCandidate, KbChunk, KbDocument, KbSearchFilter } from '../domain
 export interface LeadRepo {
   insert(lead: Lead): Promise<void>;
   get(id: string): Promise<Lead | null>;
+  /** Inside a transaction: reads the lead and locks its row until commit (Postgres: FOR UPDATE). */
+  lockForUpdate(id: string): Promise<Lead | null>;
   findByContact(channel: Lead['contactChannel'], handle: string): Promise<Lead | null>;
   update(
     id: string,
@@ -197,6 +203,11 @@ export interface OutboxRepo {
   ): Promise<void>;
   listPendingApproval(): Promise<OutboxMessage[]>;
   deleteForLead(leadId: string): Promise<void>;
+  /**
+   * Marketing messages that left (status `sent`, decided in [from, to)) without a board decision
+   * (`decided_by` not starting with `board:`). Should always be 0: marketing is never `auto`.
+   */
+  countMarketingSentWithoutBoard(from: Date, to: Date): Promise<number>;
 }
 
 /** Inbox of verified WhatsApp webhook deliveries (processed asynchronously). */
@@ -233,6 +244,10 @@ export interface WhatsAppMessageRepo {
   lastWithPurpose(threadId: string, purpose: string): Promise<WhatsAppMessageRecord | null>;
   listForLead(leadId: string): Promise<WhatsAppMessageRecord[]>;
   deleteForLead(leadId: string): Promise<void>;
+  /** Outbound messages sent in [from, to) that Meta billed as `marketing` (we never send marketing). */
+  countBilledAsMarketing(from: Date, to: Date): Promise<number>;
+  /** Distinct threads with at least one inbound message in [from, to). */
+  countInboundThreads(from: Date, to: Date): Promise<number>;
 }
 
 export interface WorkItemRepo {
@@ -256,6 +271,56 @@ export interface WhatsAppUsageRepo {
   get(month: string): Promise<WhatsAppUsageMonth | null>;
   /** Sets the flag once; returns true only for the caller that set it. */
   flag(month: string, flag: 'warned' | 'exceeded', at: Date): Promise<boolean>;
+}
+
+/** Single-use WhatsApp → web handoff links (token stored as sha256 only). */
+export interface HandoffRepo {
+  insert(h: HandoffLink): Promise<void>;
+  get(id: string): Promise<HandoffLink | null>;
+  /** Links of the thread created strictly after `since` (rolling 24 h rate limit). */
+  countCreatedForThreadSince(threadId: string, since: Date): Promise<number>;
+  /** Revokes every unconsumed, unrevoked link of the thread; returns how many. */
+  revokeOpenForThread(threadId: string, at: Date): Promise<number>;
+  /**
+   * Atomic single use: marks the link consumed only if it is unconsumed, unrevoked and not expired at
+   * `at` (Postgres: one conditional UPDATE … RETURNING). Null for anything else — callers must not
+   * tell the cases apart.
+   */
+  consume(tokenHash: string, agentId: string, at: Date): Promise<HandoffLink | null>;
+  countCreated(from: Date, to: Date): Promise<number>;
+  countConsumed(from: Date, to: Date): Promise<number>;
+  listForLead(leadId: string): Promise<HandoffLink[]>;
+  deleteForLead(leadId: string): Promise<void>;
+}
+
+/** Web-agent conversations: correlation links to leads and per-conversation usage rows. */
+export interface WebConversationRepo {
+  /**
+   * Idempotent: the first link for a correlation id wins, except that a link carrying a handoff id
+   * replaces one without (the handoff identifies the customer authoritatively).
+   */
+  upsertLink(l: WebConversationLink): Promise<void>;
+  getLink(correlationId: string): Promise<WebConversationLink | null>;
+  /** False when the conversation id was already recorded (webhook redelivery). */
+  insertIfNew(c: WebConversationRecord): Promise<boolean>;
+  get(conversationId: string): Promise<WebConversationRecord | null>;
+  /** Conversations started in [from, to), oldest first. */
+  list(q: { from: Date; to: Date; limit: number }): Promise<WebConversationRecord[]>;
+  /** Totals per La Paz day and channel for conversations started in [from, to), by day. */
+  usageByDay(from: Date, to: Date): Promise<WebUsageDay[]>;
+  /** Started-at of the oldest recorded conversation of the channel, if any. */
+  firstStartedAt(channel: WebConversationRecord['channel']): Promise<Date | null>;
+  countForSubject(q: {
+    subjectKey: string;
+    channel: WebConversationRecord['channel'];
+    from: Date;
+    to: Date;
+  }): Promise<number>;
+  listForLead(leadId: string): Promise<WebConversationRecord[]>;
+  /** Erasure: usage rows stay (no PII) but lose their lead/handoff link; links are deleted. */
+  unlinkLead(leadId: string): Promise<void>;
+  /** Retention: deletes usage rows started before `before`; returns the count. */
+  deleteStartedBefore(before: Date): Promise<number>;
 }
 
 export interface AgentRepo {
@@ -393,6 +458,8 @@ export interface Repos {
   insights: ConversationInsightRepo;
   unansweredQuestions: UnansweredQuestionRepo;
   analytics: AnalyticsRepo;
+  handoffs: HandoffRepo;
+  webConversations: WebConversationRepo;
 }
 
 /** Runs `fn` atomically. The Postgres adapter binds all repos to one transaction. */
