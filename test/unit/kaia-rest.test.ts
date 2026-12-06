@@ -50,7 +50,7 @@ const req = {
   amountMinor: 1593,
   currency: 'BOB',
   description: 'Pedido 000001',
-  idempotencyKey: 'oat-q-0123456789abcdef',
+  idempotencyKey: 'oat-q-0123456789abcdef', // gitleaks:allow (idempotency key fixture)
 };
 
 describe('KaiaPayRestProvider.createCharge', () => {
