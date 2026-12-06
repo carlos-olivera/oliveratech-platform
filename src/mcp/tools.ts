@@ -445,7 +445,9 @@ export const TOOLS: readonly ToolDefinition[] = [
         reused: r.reused,
         charge: presentCharge(r.charge),
         next_step:
-          'Send the QR with send_message template charge_qr_link. Payment status: pending until the provider confirms.',
+          'Show the QR exactly as returned (qr_image_url and qr_page_url); never build or edit QR links. ' +
+          'On WhatsApp, send them with send_message template charge_qr_link. In the web chat, paste both URLs ' +
+          'so the panel can render the image. Payment status: pending until the signed provider webhook confirms.',
       };
     },
   }),

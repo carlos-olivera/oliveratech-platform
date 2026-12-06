@@ -320,13 +320,13 @@ authorization on every call. All input schemas are strict (unknown keys rejected
 | `get_policy`                  | attention, web_attention, sales, support, marketing, ceo, qa          | yes       |
 | `get_prices`                  | attention, web_attention, sales, support, marketing, ceo, qa          | yes       |
 | `check_eligibility`           | attention, web_attention, sales                                       | yes       |
-| `create_quote`                | sales                                                                 | no        |
-| `get_quote`                   | sales, finance_supervisor, ceo, qa                                    | yes       |
-| `accept_quote_terms`          | sales                                                                 | no        |
-| `issue_charge`                | sales                                                                 | no        |
+| `create_quote`                | sales, web_attention                                                  | no        |
+| `get_quote`                   | sales, web_attention, finance_supervisor, ceo, qa                     | yes       |
+| `accept_quote_terms`          | sales, web_attention                                                  | no        |
+| `issue_charge`                | sales, web_attention                                                  | no        |
 | `get_order_status`            | attention, web_attention, sales, support, finance_supervisor, ceo, qa | yes       |
 | `get_order`                   | support, finance_supervisor, ceo                                      | yes       |
-| `confirm_provisioning_data`   | sales, support                                                        | no        |
+| `confirm_provisioning_data`   | sales, support, web_attention                                         | no        |
 | `open_case`                   | attention, web_attention, support                                     | no        |
 | `update_case`                 | support (not `resolved` for billing/refund/legal)                     | no        |
 | `escalate_to_human`           | attention, web_attention, sales, support, finance_supervisor, ceo     | no        |
