@@ -40,8 +40,11 @@ ElevenLabs.
 
 `web_attention` = `attention` **without** the WhatsApp work queue (`list_pending_conversations`,
 `read_conversation`, `mark_conversation_handled`) and without `create_handoff_link`, **plus**
-`resume_handoff`. The web agent can therefore never browse WhatsApp conversations; it sees one only through a
-valid, single-use handoff token. Use `sales` only if the web agent must quote and issue QR charges.
+`resume_handoff` and the purchase money path (`create_quote`, `get_quote`, `accept_quote_terms`,
+`issue_charge`, `confirm_provisioning_data`). The web agent can therefore never browse WhatsApp
+conversations; it sees one only through a valid, single-use handoff token. Amounts come only from
+tools; the QR is issued by code; payment is confirmed only by the signed provider webhook; critical
+provisioning data must be confirmed in writing via `confirm_provisioning_data`.
 
 With `AUTH_MODE=jwt`, issue the agent a JWT from your identity provider instead (`sub` = agent id, role in
 `JWT_ROLE_CLAIM`). Tool list and prompt: [../agents/elevenlabs-web.md](../agents/elevenlabs-web.md).

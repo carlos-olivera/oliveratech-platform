@@ -39,8 +39,19 @@ export const ROLE_TOOLS: Readonly<Record<AgentRole, readonly string[]>> = {
     'resume_handoff',
   ],
   // Web agent (ElevenLabs chat + voice): attention without the WhatsApp work queue, plus redeeming
-  // handoff links. It cannot read or list WhatsApp conversations except through a valid handoff token.
-  web_attention: [...ATTENTION_CORE, 'resume_handoff'],
+  // handoff links and the purchase money path (binding quotes and QR charges). It cannot read or list
+  // WhatsApp conversations except through a valid handoff token. Amounts come only from tools; the QR
+  // is issued by code (issue_charge); payment is confirmed only by the signed provider webhook;
+  // critical provisioning data is confirmed in writing (confirm_provisioning_data).
+  web_attention: [
+    ...ATTENTION_CORE,
+    'resume_handoff',
+    'create_quote',
+    'get_quote',
+    'accept_quote_terms',
+    'issue_charge',
+    'confirm_provisioning_data',
+  ],
   sales: [
     ...CUSTOMER_FACING_READ,
     'upsert_lead',

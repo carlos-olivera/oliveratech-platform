@@ -376,9 +376,16 @@ describe('handoff analytics', () => {
 describe('role web_attention (deny by default)', () => {
   const holders = (tool: string) => AGENT_ROLES.filter((r) => ROLE_TOOLS[r].includes(tool));
 
-  it('= attention minus the WhatsApp work queue and link issuing, plus resume_handoff', () => {
-    const expected = ROLE_TOOLS.attention.filter((t) => !WA_QUEUE.includes(t) && t !== 'create_handoff_link');
-    expect([...ROLE_TOOLS.web_attention].sort()).toEqual(expected.sort());
+  it('= attention minus the WhatsApp work queue and link issuing, plus resume_handoff and the quote/QR money path', () => {
+    const expected = [
+      ...ROLE_TOOLS.attention.filter((t) => !WA_QUEUE.includes(t) && t !== 'create_handoff_link'),
+      'create_quote',
+      'get_quote',
+      'accept_quote_terms',
+      'issue_charge',
+      'confirm_provisioning_data',
+    ];
+    expect([...ROLE_TOOLS.web_attention].sort()).toEqual([...new Set(expected)].sort());
     expect(ROLE_TOOLS.web_attention).toContain('resume_handoff');
     for (const t of [
       'send_message',
@@ -386,10 +393,19 @@ describe('role web_attention (deny by default)', () => {
       'get_prices',
       'open_case',
       'record_conversation_outcome',
+      'create_quote',
+      'get_quote',
+      'accept_quote_terms',
+      'issue_charge',
+      'confirm_provisioning_data',
     ])
       expect(ROLE_TOOLS.web_attention).toContain(t);
     expect(holders('create_handoff_link')).toEqual(['attention', 'sales', 'support']);
     expect(holders('resume_handoff')).toEqual(['attention', 'web_attention']);
+    expect(holders('create_quote').sort()).toEqual(['sales', 'web_attention'].sort());
+    expect(holders('issue_charge').sort()).toEqual(['sales', 'web_attention'].sort());
+    expect(holders('accept_quote_terms').sort()).toEqual(['sales', 'web_attention'].sort());
+    expect(holders('confirm_provisioning_data').sort()).toEqual(['sales', 'support', 'web_attention'].sort());
     expect(TOOLS_BY_NAME.get('create_handoff_link')?.capabilities).toEqual(['handoff:create']);
     expect(TOOLS_BY_NAME.get('resume_handoff')?.capabilities).toEqual(['handoff:resume']);
   });

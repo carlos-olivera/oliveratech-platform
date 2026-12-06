@@ -80,11 +80,11 @@ describe('MCP tool surface per role', () => {
     for (const name of ROLE_TOOLS.qa) expect(TOOLS_BY_NAME.get(name)?.readOnly).toBe(true);
   });
 
-  it('settlement info is finance_supervisor only; charges/quotes only for sales', () => {
+  it('settlement info is finance_supervisor only; charges/quotes only for sales and web_attention', () => {
     const holders = (tool: string) => AGENT_ROLES.filter((r) => ROLE_TOOLS[r].includes(tool));
     expect(holders('get_settlement_info')).toEqual(['finance_supervisor']);
-    expect(holders('issue_charge')).toEqual(['sales']);
-    expect(holders('create_quote')).toEqual(['sales']);
+    expect(holders('issue_charge').sort()).toEqual(['sales', 'web_attention'].sort());
+    expect(holders('create_quote').sort()).toEqual(['sales', 'web_attention'].sort());
   });
 
   it('conversation work-queue tools (WhatsApp) are attention only; the channel_gateway role gains nothing', () => {

@@ -20,7 +20,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   every invalid/expired/used/revoked token; failed attempts rate limited per web conversation
   (`HANDOFF_RESUME_FAILURES_PER_MINUTE`) with a looser per-agent brake.
 - New role `web_attention` for the ElevenLabs web agent: attention without the WhatsApp work queue, plus
-  `resume_handoff`. MCP calls with `X-Correlation-Id` (web roles) link the web conversation to the lead.
+  `resume_handoff` and the purchase money path (`create_quote`, `get_quote`, `accept_quote_terms`,
+  `issue_charge`, `confirm_provisioning_data`) under the same rules as sales (amounts only from tools,
+  QR issued by code, payment only via the signed provider webhook, critical data confirmed in writing).
+  MCP calls with `X-Correlation-Id` (web roles) link the web conversation to the lead.
 - `POST /webhooks/elevenlabs/post-call` (only with `ELEVENLABS_ENABLED=true`): `ElevenLabs-Signature` HMAC
   over the raw body (constant time, 30 min tolerance, rotation secret), agent allow-list, idempotent by
   conversation id. Stores a usage row only (never transcript or audio, never `handoff_token`); a linked
