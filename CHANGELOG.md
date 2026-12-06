@@ -7,6 +7,35 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+### Added (customer accounts, passwordless auth, "Mi cuenta", renewal reminders)
+
+- Migration `005_customer_accounts.sql` (additive): `customers`, `customer_contacts`, `subscriptions`
+  (`auto_renew` always false, DB check), `invoices` (receipts and SIAT invoices), `customer_order_links`,
+  `auth_otp_challenges`, `customer_sessions`, `renewal_reminders`; `outbox.contact_id/subscription_id`;
+  customer-scoped `handoff_links` (reason `account`) and `web_conversation_links.customer_id`. Memory and
+  Postgres adapters with parity, concurrency and migration integration tests.
+- Customer, contacts, subscription and receipt created by code from the first verified payment (post-commit,
+  exactly once per order, periodic sweep); renewals extend the subscription; activation sets the vendor
+  reference. Board tasks `account_review` for missing NIT/legal name and subscription conflicts.
+- Renewal quotes made from Mi cuenta / the customer-scoped agent for the customer's own active subscription
+  (same plan and domain, not fewer seats) are no longer held as "existing tenant" transfers; paid renewals that
+  change the plan or reduce seats are held for the board.
+- Passwordless sign-in: e-mail one-time codes via Resend (`EmailSender` port) and optional Google OIDC
+  (PKCE, state, nonce, local/remote JWKS); server-side sessions in `__Host-` cookies; CSRF (Origin +
+  synchronizer token); per-e-mail and per-IP rate limits; generic answers.
+- "Mi cuenta" at `/cuenta` (server-rendered, Spanish, no JavaScript, strict CSP): subscriptions, invoices and
+  receipts, cases and conversations, contacts, renewal / more seats through the existing quote, terms and QR
+  path, sensitive changes as cases, "Hablar con el asistente" (customer-scoped handoff).
+- MCP `get_customer_account`, `list_subscriptions`, `request_renewal_quote`, `request_account_change`
+  (web_attention only), scoped to the customer bound by the handoff; capabilities
+  `account:read`, `account:request`.
+- Renewal reminders (`pnpm board renewal-reminders`): 30/15/7/1 La Paz days, e-mail to verified contacts,
+  WhatsApp utility template only at 1 day, board approval by default (`RENEWAL_REMINDERS_REQUIRE_APPROVAL`).
+- Board CLI: `accounts-sync`, `record-invoice`, `customer-set-billing`, `customer-contact-add|remove`,
+  `subscription-apply-order`, `subscription-activate`. Account events in `audit_log` (pseudonymous).
+- Privacy: export/erasure cover the account (tax records kept); purge deletes OTP challenges after 24 h and
+  sessions 7 days after they end. Docs: [docs/customer-accounts.md](docs/customer-accounts.md), threat model §19.
+
 ### Added (WhatsApp → web handoff, ElevenLabs post-call webhook, voice limits, channel usage)
 
 - Migration `004_handoff_voice.sql` (additive): `handoff_links`, `web_conversation_links`,

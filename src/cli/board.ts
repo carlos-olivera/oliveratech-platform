@@ -29,11 +29,23 @@ import { parseCreateAgentArgs } from './create-agent-args.js';
  *   pnpm board channel-usage [YYYY-MM]        # web voice/chat, handoffs, WhatsApp, credits + alarms (La Paz month)
  *   pnpm board kb-gaps [--status open|added_to_kb|dismissed|all]
  *   pnpm board kb-gap-resolve <questionId> --status added_to_kb|dismissed   # human-only, never via MCP
+ *
+ * Customer accounts (docs/customer-accounts.md):
+ *   pnpm board renewal-reminders [--dry-run]                 # 30/15/7/1-day reminders → outbox (approval by default)
+ *   pnpm board accounts-sync                                 # apply paid orders not applied yet; activations
+ *   pnpm board record-invoice <orderId> <siatNumber> <cuf> [--pdf-ref <storageKey>]   # resolves invoice_due
+ *   pnpm board customer-set-billing <customerId> [--legal-name "<razón social>"] [--nit <digits>]
+ *   pnpm board customer-contact-add <customerId> email|phone <value> admin|billing
+ *   pnpm board customer-contact-remove <contactId>
+ *   pnpm board subscription-apply-order <orderId>           # after reviewing a payment held for review
+ *   pnpm board subscription-activate <subscriptionId> [--vendor-ref <reseller provider order id>]
  */
 const HELP = `Usage: pnpm board <command> [args]
 Commands: approve-draft, reject-draft, list-drafts, list-tasks, resolve-task, resolve-case, release-order, cancel-order,
           create-agent, deactivate-agent, load-prices, ledger-reverse, export-subject, erase-subject,
-          kb-gaps, kb-gap-resolve, kaia-pay-webhook-help, whatsapp-usage, channel-usage
+          kb-gaps, kb-gap-resolve, kaia-pay-webhook-help, whatsapp-usage, channel-usage,
+          renewal-reminders, accounts-sync, record-invoice, customer-set-billing, customer-contact-add,
+          customer-contact-remove, subscription-apply-order, subscription-activate
 Roles for create-agent: attention, web_attention (ElevenLabs web agent), sales, support, marketing,
           finance_supervisor, ceo, qa, channel_gateway`;
 
@@ -173,6 +185,51 @@ runCli(async () => {
         const r = await s.analytics.resolveKbGap(positional(0, 'questionId'), status, actor);
         return print(r ? presentQuestion(r) : null);
       }
+      case 'renewal-reminders':
+        return print(await s.renewalReminders.run({ dryRun: args.includes('--dry-run') }));
+      case 'accounts-sync':
+        return print(await s.accounts.sync(500));
+      case 'record-invoice':
+        return print(
+          await s.accounts.recordInvoice({
+            orderId: positional(0, 'orderId'),
+            siatNumber: positional(1, 'siatNumber'),
+            cuf: positional(2, 'cuf'),
+            pdfRef: flag('pdf-ref') ?? null,
+            boardActor: actor,
+          }),
+        );
+      case 'customer-set-billing': {
+        const legalName = flag('legal-name');
+        const nit = flag('nit');
+        if (legalName === undefined && nit === undefined) throw new Error('Give --legal-name and/or --nit');
+        return print(
+          await s.accounts.setBillingData(
+            positional(0, 'customerId'),
+            { ...(legalName !== undefined ? { legalName } : {}), ...(nit !== undefined ? { nit } : {}) },
+            actor,
+          ),
+        );
+      }
+      case 'customer-contact-add': {
+        const kind = arg(1, 'kind');
+        const role = arg(3, 'role');
+        if (kind !== 'email' && kind !== 'phone') throw new Error('kind must be email or phone');
+        if (role !== 'admin' && role !== 'billing') throw new Error('role must be admin or billing');
+        return print(await s.accounts.addContact(arg(0, 'customerId'), kind, arg(2, 'value'), role, actor));
+      }
+      case 'customer-contact-remove':
+        return print(await s.accounts.removeContact(arg(0, 'contactId'), actor));
+      case 'subscription-apply-order':
+        return print(await s.accounts.applyPaidOrder(arg(0, 'orderId'), { force: true }));
+      case 'subscription-activate':
+        return print(
+          await s.accounts.activateSubscription(
+            positional(0, 'subscriptionId'),
+            flag('vendor-ref') ?? null,
+            actor,
+          ),
+        );
       default:
         throw new Error(`Unknown command ${cmd}\n${HELP}`);
     }

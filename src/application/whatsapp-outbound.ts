@@ -2,7 +2,7 @@ import type { Lead, OutboxMessage, Thread, WhatsAppMessageRecord } from '../doma
 import type { TransactionalTemplate } from '../domain/send-policy.js';
 import { isServiceWindowOpen, usageMonth, type WhatsAppTemplateCategory } from '../domain/whatsapp.js';
 import type { WhatsAppClient, WhatsAppWebhookVerifier } from '../ports/whatsapp.js';
-import { type AppContext, createBoardTask } from './context.js';
+import { accountsOf, type AppContext, createBoardTask } from './context.js';
 
 export interface WhatsAppSettings {
   phoneNumberId: string;
@@ -60,6 +60,13 @@ export class WhatsAppOutbound {
     };
   }
 
+  /** Templates of deterministic jobs; their WhatsApp name is configuration (unset = not configured). */
+  private systemTemplate(templateId: string): { name: string; category: WhatsAppTemplateCategory } | null {
+    if (templateId !== 'renewal_reminder') return null;
+    const name = accountsOf(this.ctx).reminders.whatsappTemplate;
+    return name ? { name, category: 'utility' } : null;
+  }
+
   async deliver(input: {
     msg: OutboxMessage;
     lead: Lead;
@@ -71,7 +78,9 @@ export class WhatsAppOutbound {
     const { repos, clock, ids, logger } = this.ctx;
     if (!lead.contactHandle)
       return { ok: false, recordId: null, reason: 'no_contact_handle', errorCode: null };
-    const tpl = msg.templateId ? WHATSAPP_TEMPLATES[msg.templateId as TransactionalTemplate] : null;
+    const tpl = msg.templateId
+      ? (WHATSAPP_TEMPLATES[msg.templateId as TransactionalTemplate] ?? this.systemTemplate(msg.templateId))
+      : null;
     if (msg.templateId && (!tpl || !input.templateParams))
       return { ok: false, recordId: null, reason: 'template_not_configured', errorCode: null };
     if (!tpl && !this.channelRules(thread).freeTextWindowOpen) {

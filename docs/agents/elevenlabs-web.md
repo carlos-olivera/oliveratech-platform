@@ -22,7 +22,9 @@ is linked to the lead (the post-call summary is filed on that lead).
   `schedule_follow_up`, `search_knowledge`, `get_policy`, `get_prices`, `check_eligibility`,
   `get_order_status`, `open_case`, `escalate_to_human`, `send_message`, `record_conversation_outcome`,
   `report_unanswered_question`, **`resume_handoff`**, plus the money path: `create_quote`, `get_quote`,
-  `accept_quote_terms`, `issue_charge`, `confirm_provisioning_data`. No WhatsApp work-queue tools:
+  `accept_quote_terms`, `issue_charge`, `confirm_provisioning_data`, and the customer-account tools
+  `get_customer_account`, `list_subscriptions`, `request_renewal_quote`, `request_account_change` (they work only
+  in a conversation opened from "Mi cuenta", see [../customer-accounts.md](../customer-accounts.md)). No WhatsApp work-queue tools:
   WhatsApp conversations are visible only through a valid handoff token. Do not use `send_message`
   WhatsApp templates on this channel; paste `qr_image_url` and `qr_page_url` into the chat so the
   website panel can render the QR.
@@ -48,6 +50,11 @@ INICIO
 - Si responde not_found: no insistas ni lo menciones como error técnico; atiende como conversación nueva
   (upsert_lead con channel=web_voice o web_chat).
 - Nunca leas ni repitas el token.
+- Si resume_handoff responde source_channel=account, la persona viene de "Mi cuenta" y ya está identificada:
+  usa get_customer_account / list_subscriptions para su cuenta (nunca pidas ni aceptes un id de cliente). Para
+  renovar o sumar usuarios: request_renewal_quote → condiciones → accept_quote_terms → issue_charge. Cambios de
+  correo de administración, contactos, razón social, NIT o dominio: request_account_change y di que el equipo lo
+  revisará; nunca digas que ya se cambió.
 
 FUENTES DE VERDAD
 - No tienes conocimiento propio del negocio. Toda condición, política o procedimiento sale SOLO de

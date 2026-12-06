@@ -1,16 +1,23 @@
+import { formatBoliviaDate, type Subscription } from '../domain/accounts.js';
 import {
   CHARGE_EXPIRY_MISSING_ES,
   CHARGE_REFERENCE_MISSING_ES,
   orderStateLabelEs,
   policyLabelEs,
+  renewalReminderCopy,
 } from '../domain/customer-copy.js';
 import { DomainError, notFound } from '../domain/errors.js';
 import type { Lead, Order, OutboundKind, OutboxMessage, Thread } from '../domain/model.js';
 import { formatMoney } from '../domain/money.js';
-import { decideSend, type SendDecision, type TransactionalTemplate } from '../domain/send-policy.js';
+import {
+  decideSend,
+  type SendDecision,
+  type SystemTemplate,
+  type TransactionalTemplate,
+} from '../domain/send-policy.js';
 import { formatBoliviaDateTime } from '../domain/time.js';
 import { presentCharge } from './charge-service.js';
-import { type AppContext, createBoardTask } from './context.js';
+import { accountsOf, type AppContext, createBoardTask } from './context.js';
 import type { CrmService } from './crm-service.js';
 import { isOrderPaid } from './orders.js';
 import type { WhatsAppOutbound } from './whatsapp-outbound.js';
@@ -35,7 +42,7 @@ interface RenderedTemplate {
   params: string[];
 }
 
-type DeliveryOutcome = { status: 'sent' } | { status: 'failed'; failure: string };
+export type DeliveryOutcome = { status: 'sent' } | { status: 'failed'; failure: string };
 
 /**
  * Every outbound message goes through the send policy. Templates are rendered by code from data
@@ -220,12 +227,91 @@ export class MessagingService {
     return channel === 'whatsapp' && this.whatsapp ? this.whatsapp.channelRules(thread) : null;
   }
 
+  /** Renewal reminder copy for a subscription (same rendering at creation and at delivery). */
+  reminderCopy(sub: Subscription) {
+    let plan = sub.productSku;
+    try {
+      plan = this.ctx.products.sku(sub.productType, sub.productSku).title;
+    } catch {
+      // unknown SKU: keep the code
+    }
+    return renewalReminderCopy({
+      plan,
+      seats: sub.seats,
+      domain: sub.domain,
+      expiresOn: formatBoliviaDate(sub.expiresAt),
+      portalUrl: `${accountsOf(this.ctx).portalOrigin}/cuenta`,
+    });
+  }
+
+  /**
+   * Delivers an outbox message the policy (or the board) approved. Exposed for deterministic jobs that
+   * build their own outbox items (renewal reminders); everything else goes through `send`.
+   */
+  async deliverApproved(msg: OutboxMessage, by: string): Promise<DeliveryOutcome> {
+    const lead = await this.crm.requireLead(msg.leadId);
+    return this.deliver(msg, lead, by);
+  }
+
+  /**
+   * Renewal reminders: refused if the subscription was renewed, cancelled or already expired since the
+   * reminder was created (stale), or if the contact was removed. E-mail goes to the customer contact
+   * through the EmailSender port; WhatsApp uses the configured utility template.
+   */
+  private async deliverReminder(msg: OutboxMessage, lead: Lead, by: string): Promise<DeliveryOutcome> {
+    const { repos, clock } = this.ctx;
+    const failed = async (failure: string): Promise<DeliveryOutcome> => {
+      await repos.outbox.decide(msg.id, 'failed', by, clock.now());
+      return { status: 'failed', failure };
+    };
+    const sub = msg.subscriptionId ? await repos.subscriptions.get(msg.subscriptionId) : null;
+    const reminder = sub
+      ? (await repos.reminders.listForSubscription(sub.id)).find((r) => r.outboxId === msg.id)
+      : undefined;
+    if (
+      !sub ||
+      !reminder ||
+      sub.status === 'cancelled' ||
+      sub.expiresAt.getTime() !== reminder.cycleExpiresAt.getTime() ||
+      clock.now().getTime() >= sub.expiresAt.getTime()
+    )
+      return failed('reminder_stale');
+    const copy = this.reminderCopy(sub);
+    if (msg.channel === 'email') {
+      const contact = msg.contactId ? await repos.contacts.get(msg.contactId) : null;
+      if (!contact || contact.removedAt || contact.kind !== 'email' || contact.customerId !== sub.customerId)
+        return failed('contact_removed');
+      const r = await accountsOf(this.ctx).email.send({
+        to: contact.value,
+        from: 'notices',
+        tag: 'renewal_reminder',
+        subject: copy.subject,
+        text: msg.body,
+      });
+      if (!r.ok) return failed(r.reason);
+    } else if (msg.channel === 'whatsapp') {
+      if (!this.whatsapp) return failed('whatsapp_disabled');
+      const thread = msg.threadId ? await repos.threads.get(msg.threadId) : null;
+      const r = await this.whatsapp.deliver({
+        msg,
+        lead,
+        thread,
+        templateParams: copy.whatsappParams,
+        purpose: 'renewal_reminder',
+      });
+      if (!r.ok) return failed(r.reason);
+    } else return failed('channel_not_supported');
+    await repos.outbox.decide(msg.id, 'sent', by, clock.now());
+    return { status: 'sent' };
+  }
+
   private async deliver(
     msg: OutboxMessage,
     lead: Lead,
     by: string,
     purpose: string | null = null,
   ): Promise<DeliveryOutcome> {
+    if (msg.templateId === 'renewal_reminder') return this.deliverReminder(msg, lead, by);
     if (msg.channel === 'whatsapp' && this.whatsapp) {
       const { repos } = this.ctx;
       const thread = msg.threadId ? await repos.threads.get(msg.threadId) : null;
@@ -282,7 +368,7 @@ export class MessagingService {
     const order = msg.orderId ? await repos.orders.get(msg.orderId) : null;
     const recheck = decideSend({
       kind: msg.kind,
-      templateId: (msg.templateId as TransactionalTemplate | null) ?? null,
+      templateId: (msg.templateId as TransactionalTemplate | SystemTemplate | null) ?? null,
       body: msg.body,
       thread,
       orderState: order?.state ?? null,

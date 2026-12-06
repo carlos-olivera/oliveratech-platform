@@ -6,6 +6,16 @@ import {
   type QuoteFactRow,
   type UnansweredQuestion,
 } from '../../domain/analytics.js';
+import type {
+  Customer,
+  CustomerContact,
+  CustomerOrderLink,
+  CustomerSession,
+  Invoice,
+  OtpChallenge,
+  RenewalReminder,
+  Subscription,
+} from '../../domain/accounts.js';
 import { DomainError } from '../../domain/errors.js';
 import type { KbCandidate, KbChunk, KbDocument, KbSearchFilter } from '../../domain/kb/model.js';
 import { GENESIS_HASH, ledgerEntryHash } from '../../domain/ledger.js';
@@ -297,6 +307,17 @@ export function createMemoryRepos(): MemoryRepos {
   const handoffs = new Table<HandoffLink>();
   const webLinks = new Table<WebConversationLink>();
   const webConversations = new Table<WebConversationRecord>();
+  const customers = new Table<Customer>();
+  const contacts = new Table<CustomerContact>();
+  const subscriptions = new Table<Subscription>();
+  const invoices = new Table<Invoice>();
+  const orderLinks = new Table<CustomerOrderLink>();
+  const otp = new Table<OtpChallenge>();
+  const sessions = new Table<CustomerSession>();
+  const reminders = new Table<RenewalReminder>();
+  const conflict = (what: string) => new DomainError('conflict', `Duplicate record (${what})`);
+  const byCreated = <T extends { createdAt: Date; id: string }>(a: T, b: T) =>
+    a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id);
 
   /** Same join as the Postgres read model: quote ⋈ order ⋈ lead ⟕ charge. */
   const quoteFacts = (): QuoteFactRow[] => {
@@ -365,6 +386,14 @@ export function createMemoryRepos(): MemoryRepos {
       handoffs: handoffs.all(),
       webConversationLinks: webLinks.all(),
       webConversations: webConversations.all(),
+      customers: customers.all(),
+      contacts: contacts.all(),
+      subscriptions: subscriptions.all(),
+      invoices: invoices.all(),
+      orderLinks: orderLinks.all(),
+      otpChallenges: otp.all(),
+      sessions: sessions.all(),
+      reminders: reminders.all(),
     }),
     leads: {
       insert: async (l) => leads.put(l.id, l),
@@ -516,6 +545,25 @@ export function createMemoryRepos(): MemoryRepos {
       decide: async (id, status, by, at) => outbox.patch(id, { status, decidedBy: by, decidedAt: at }),
       listPendingApproval: async () => outbox.all().filter((m) => m.status === 'pending_approval'),
       deleteForLead: async (id) => outbox.deleteWhere((m) => m.leadId === id),
+      deleteForCustomer: async (customerId) => {
+        const contactIds = new Set(
+          contacts
+            .all()
+            .filter((c) => c.customerId === customerId)
+            .map((c) => c.id),
+        );
+        const subIds = new Set(
+          subscriptions
+            .all()
+            .filter((x) => x.customerId === customerId)
+            .map((x) => x.id),
+        );
+        outbox.deleteWhere(
+          (m) =>
+            (!!m.contactId && contactIds.has(m.contactId)) ||
+            (!!m.subscriptionId && subIds.has(m.subscriptionId)),
+        );
+      },
       countMarketingSentWithoutBoard: async (from, to) =>
         outbox
           .all()
@@ -836,6 +884,15 @@ export function createMemoryRepos(): MemoryRepos {
         for (const h of open) handoffs.patch(h.id, { revokedAt: at });
         return open.length;
       },
+      countCreatedForCustomerSince: async (customerId, since) =>
+        handoffs.all().filter((h) => h.customerId === customerId && h.createdAt > since).length,
+      revokeOpenForCustomer: async (customerId, at) => {
+        const open = handoffs
+          .all()
+          .filter((h) => h.customerId === customerId && h.consumedAt === null && h.revokedAt === null);
+        for (const h of open) handoffs.patch(h.id, { revokedAt: at });
+        return open.length;
+      },
       // Synchronous check-and-set (no await in between): atomic within the single JS thread.
       consume: async (tokenHash, agentId, at) => {
         const h = [...handoffs.rows.values()].find((x) => x.tokenHash === tokenHash);
@@ -852,9 +909,17 @@ export function createMemoryRepos(): MemoryRepos {
     webConversations: {
       upsertLink: async (l) => {
         const existing = webLinks.get(l.correlationId);
-        if (!existing) webLinks.put(l.correlationId, l);
-        else if (existing.handoffId === null && l.handoffId !== null)
-          webLinks.patch(l.correlationId, { leadId: l.leadId, handoffId: l.handoffId });
+        if (!existing) webLinks.put(l.correlationId, { ...l, customerId: l.customerId ?? null });
+        else if (
+          (existing.handoffId === null && l.handoffId !== null) ||
+          (!existing.customerId && l.customerId)
+        )
+          webLinks.patch(l.correlationId, {
+            leadId: l.leadId,
+            handoffId: l.handoffId,
+            customerId: l.customerId ?? null,
+            firstSeenAt: l.firstSeenAt,
+          });
       },
       getLink: async (id) => webLinks.get(id),
       insertIfNew: async (c) => {
@@ -902,6 +967,7 @@ export function createMemoryRepos(): MemoryRepos {
               c.subjectKey === q.subjectKey && c.channel === q.channel && inRange(c.startedAt, q.from, q.to),
           ).length,
       listForLead: async (id) => webConversations.all().filter((c) => c.leadId === id),
+      deleteLinksForCustomer: async (customerId) => webLinks.deleteWhere((l) => l.customerId === customerId),
       unlinkLead: async (id) => {
         for (const c of webConversations.all())
           if (c.leadId === id) webConversations.patch(c.conversationId, { leadId: null, handoffId: null });
@@ -912,6 +978,232 @@ export function createMemoryRepos(): MemoryRepos {
         webConversations.deleteWhere((c) => c.startedAt < before);
         return n;
       },
+    },
+    customers: {
+      insert: async (c) => {
+        const all = customers.all();
+        if (all.some((x) => x.leadId === c.leadId)) throw conflict('customers_lead_id_key');
+        if (
+          c.nit &&
+          c.primaryDomain &&
+          all.some((x) => x.nit === c.nit && x.primaryDomain === c.primaryDomain)
+        )
+          throw conflict('customers_nit_domain_uidx');
+        customers.put(c.id, c);
+      },
+      get: async (id) => customers.get(id),
+      getByLead: async (leadId) => customers.all().find((c) => c.leadId === leadId) ?? null,
+      lockForUpdate: async (id) => customers.get(id),
+      update: async (id, p) => {
+        const cur = customers.get(id);
+        if (!cur) return;
+        const next = { ...cur, ...p };
+        if (
+          next.nit &&
+          next.primaryDomain &&
+          customers
+            .all()
+            .some((x) => x.id !== id && x.nit === next.nit && x.primaryDomain === next.primaryDomain)
+        )
+          throw conflict('customers_nit_domain_uidx');
+        customers.patch(id, p);
+      },
+      markErased: async (id, at) =>
+        customers.patch(id, {
+          legalName: null,
+          nit: null,
+          primaryDomain: null,
+          status: 'closed',
+          erasedAt: at,
+          updatedAt: at,
+        }),
+    },
+    contacts: {
+      insert: async (c) => {
+        if (
+          contacts
+            .all()
+            .some(
+              (x) =>
+                x.customerId === c.customerId && x.kind === c.kind && x.value === c.value && !x.removedAt,
+            )
+        )
+          throw conflict('customer_contacts_active_uidx');
+        contacts.put(c.id, c);
+      },
+      get: async (id) => contacts.get(id),
+      listForCustomer: async (customerId) =>
+        contacts
+          .all()
+          .filter((c) => c.customerId === customerId && !c.removedAt)
+          .sort(byCreated),
+      findActiveByValue: async (kind, value) =>
+        contacts
+          .all()
+          .filter((c) => c.kind === kind && c.value === value && !c.removedAt)
+          .sort(byCreated),
+      markVerified: async (id, at) => contacts.patch(id, { verifiedAt: at }),
+      markRemoved: async (id, at) => contacts.patch(id, { removedAt: at }),
+      deleteForCustomer: async (customerId) => contacts.deleteWhere((c) => c.customerId === customerId),
+    },
+    subscriptions: {
+      insert: async (x) => {
+        if (subscriptions.all().some((y) => y.createdFromOrderId === x.createdFromOrderId))
+          throw conflict('subscriptions_created_from_order_id_key');
+        subscriptions.put(x.id, x);
+      },
+      get: async (id) => subscriptions.get(id),
+      listForCustomer: async (customerId) =>
+        subscriptions
+          .all()
+          .filter((x) => x.customerId === customerId)
+          .sort((a, b) => b.expiresAt.getTime() - a.expiresAt.getTime() || a.id.localeCompare(b.id)),
+      listByDomain: async (domain) =>
+        subscriptions.all().filter((x) => x.domain === domain && x.status !== 'cancelled'),
+      update: async (id, p) => subscriptions.patch(id, p),
+      listExpiringBetween: async (from, to, limit) =>
+        subscriptions
+          .all()
+          .filter((x) => (x.status === 'active' || x.status === 'pending') && inRange(x.expiresAt, from, to))
+          .sort((a, b) => a.expiresAt.getTime() - b.expiresAt.getTime() || a.id.localeCompare(b.id))
+          .slice(0, limit),
+      listPendingWithActiveOrder: async (limit) =>
+        subscriptions
+          .all()
+          .filter((x) => x.status === 'pending' && orders.get(x.createdFromOrderId)?.state === 'active')
+          .slice(0, limit),
+    },
+    invoices: {
+      insert: async (i) => {
+        if (invoices.all().some((x) => x.chargeId === i.chargeId && x.kind === i.kind))
+          throw conflict('invoices_charge_kind_uidx');
+        invoices.put(i.id, i);
+      },
+      get: async (id) => invoices.get(id),
+      getByChargeKind: async (chargeId, kind) =>
+        invoices.all().find((x) => x.chargeId === chargeId && x.kind === kind) ?? null,
+      listForCustomer: async (customerId) =>
+        invoices
+          .all()
+          .filter((x) => x.customerId === customerId)
+          .sort(
+            (a, b) => b.issuedOn.localeCompare(a.issuedOn) || b.createdAt.getTime() - a.createdAt.getTime(),
+          ),
+    },
+    orderLinks: {
+      insertIfNew: async (l) => {
+        if (orderLinks.get(l.orderId)) return false;
+        orderLinks.put(l.orderId, l);
+        return true;
+      },
+      get: async (id) => orderLinks.get(id),
+      update: async (id, p) => orderLinks.patch(id, p),
+      listForCustomer: async (customerId) => orderLinks.all().filter((l) => l.customerId === customerId),
+      listPaidOrdersWithoutLink: async (limit) =>
+        charges
+          .all()
+          .filter((c) => {
+            const lead = leads.get(orders.get(c.orderId)?.leadId ?? '');
+            return c.status === 'paid' && !orderLinks.get(c.orderId) && !!lead && !lead.erasedAt;
+          })
+          .sort((a, b) => a.updatedAt.getTime() - b.updatedAt.getTime())
+          .map((c) => c.orderId)
+          .filter((id, i, arr) => arr.indexOf(id) === i)
+          .slice(0, limit),
+    },
+    otp: {
+      invalidateOpen: async (emailHash, at) => {
+        const open = otp.all().filter((c) => c.emailHash === emailHash && !c.consumedAt && !c.invalidatedAt);
+        for (const c of open) otp.patch(c.id, { invalidatedAt: at });
+        return open.length;
+      },
+      insert: async (c) => {
+        if (otp.all().some((x) => x.emailHash === c.emailHash && !x.consumedAt && !x.invalidatedAt))
+          throw conflict('auth_otp_one_open_uidx');
+        otp.put(c.id, c);
+      },
+      countCreatedSince: async (emailHash, since) =>
+        otp.all().filter((c) => c.emailHash === emailHash && c.createdAt > since).length,
+      sumAttemptsSince: async (emailHash, since) =>
+        otp
+          .all()
+          .filter((c) => c.emailHash === emailHash && c.createdAt > since)
+          .reduce((n, c) => n + c.attempts, 0),
+      findOpen: async (emailHash) =>
+        otp.all().find((c) => c.emailHash === emailHash && !c.consumedAt && !c.invalidatedAt) ?? null,
+      // Synchronous check-and-set (no await in between): atomic within the single JS thread.
+      registerAttempt: async (id, at) => {
+        const c = otp.rows.get(id);
+        if (
+          !c ||
+          c.consumedAt ||
+          c.invalidatedAt ||
+          c.expiresAt.getTime() <= at.getTime() ||
+          c.attempts >= c.maxAttempts
+        )
+          return null;
+        otp.patch(id, { attempts: c.attempts + 1 });
+        return otp.get(id);
+      },
+      consume: async (id, at) => {
+        const c = otp.rows.get(id);
+        if (!c || c.consumedAt || c.invalidatedAt || c.expiresAt.getTime() <= at.getTime()) return false;
+        otp.patch(id, { consumedAt: at });
+        return true;
+      },
+      deleteCreatedBefore: async (before) => {
+        const n = otp.all().filter((c) => c.createdAt < before).length;
+        otp.deleteWhere((c) => c.createdAt < before);
+        return n;
+      },
+      deleteForEmail: async (emailHash) => otp.deleteWhere((c) => c.emailHash === emailHash),
+    },
+    sessions: {
+      insert: async (x) => {
+        if (sessions.all().some((y) => y.tokenHash === x.tokenHash))
+          throw conflict('customer_sessions_token_hash_key');
+        sessions.put(x.id, x);
+      },
+      getByTokenHash: async (h) => sessions.all().find((x) => x.tokenHash === h) ?? null,
+      touch: async (id, at) => sessions.patch(id, { lastSeenAt: at }),
+      revoke: async (id, at, reason) => {
+        if (sessions.get(id)?.revokedAt) return;
+        sessions.patch(id, { revokedAt: at, revokedReason: reason });
+      },
+      revokeForCustomer: async (customerId, at, reason) => {
+        const open = sessions.all().filter((x) => x.customerId === customerId && !x.revokedAt);
+        for (const x of open) sessions.patch(x.id, { revokedAt: at, revokedReason: reason });
+        return open.length;
+      },
+      deleteEndedBefore: async (before) => {
+        const ended = (x: CustomerSession) =>
+          x.expiresAt < before || (x.revokedAt !== null && x.revokedAt < before);
+        const n = sessions.all().filter(ended).length;
+        sessions.deleteWhere(ended);
+        return n;
+      },
+      deleteForCustomer: async (customerId) => sessions.deleteWhere((x) => x.customerId === customerId),
+      listForCustomer: async (customerId) => sessions.all().filter((x) => x.customerId === customerId),
+    },
+    reminders: {
+      insertIfNew: async (r) => {
+        const dup = reminders
+          .all()
+          .some(
+            (x) =>
+              x.subscriptionId === r.subscriptionId &&
+              x.cycleExpiresAt.getTime() === r.cycleExpiresAt.getTime() &&
+              x.milestoneDays === r.milestoneDays &&
+              x.channel === r.channel &&
+              (x.contactId ?? '') === (r.contactId ?? ''),
+          );
+        if (dup) return false;
+        reminders.put(r.id, r);
+        return true;
+      },
+      setOutbox: async (id, outboxId) => reminders.patch(id, { outboxId }),
+      listForSubscription: async (id) => reminders.all().filter((r) => r.subscriptionId === id),
+      deleteForSubscription: async (id) => reminders.deleteWhere((r) => r.subscriptionId === id),
     },
   };
 }

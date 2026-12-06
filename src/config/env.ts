@@ -185,6 +185,51 @@ const schema = z
     VOICE_CALLS_PER_SUBJECT_PER_DAY: int(3, 0, 1000),
     /** Manual kill switch for web voice (chat continues). */
     VOICE_FORCE_OFF: bool.default(false),
+
+    // Customer accounts: "Mi cuenta" portal (/cuenta), passwordless auth, renewal reminders.
+    ACCOUNT_PORTAL_ENABLED: bool.default(false),
+    /** https origin that serves /cuenta (Origin/CSRF checks, links in reminder e-mails). */
+    ACCOUNT_PORTAL_ORIGIN: unsetIfEmpty(
+      httpsUrl.refine((u) => new URL(u).origin === u, 'must be a bare https origin').optional(),
+    ),
+    /** HMAC key for OTP codes, e-mail/IP pseudonyms, CSRF tokens and the Google state cookie. */
+    AUTH_CODE_PEPPER: unsetIfEmpty(z.string().min(32, 'must be at least 32 characters').max(512).optional()),
+    /** OTP e-mails are sent directly (no board approval). false = e-mail sign-in disabled. */
+    AUTH_OTP_DIRECT_SEND: bool.default(true),
+    AUTH_OTP_TTL_MINUTES: int(10, 2, 30),
+    AUTH_OTP_MAX_ATTEMPTS: int(5, 1, 10),
+    AUTH_OTP_PER_EMAIL_15MIN: int(3, 1, 20),
+    AUTH_OTP_PER_EMAIL_DAY: int(10, 1, 100),
+    AUTH_OTP_PER_IP_15MIN: int(10, 1, 1000),
+    AUTH_OTP_PER_IP_DAY: int(50, 1, 10_000),
+    SESSION_ABSOLUTE_HOURS: int(12, 1, 72),
+    SESSION_IDLE_MINUTES: int(30, 5, 720),
+    /** Resend (transactional e-mail): OTP codes and renewal reminders. */
+    RESEND_API_KEY: unsetIfEmpty(
+      z
+        .string()
+        .regex(/^re_[A-Za-z0-9_]{8,}$/, 'must look like re_…')
+        .optional(),
+    ),
+    AUTH_EMAIL_FROM: unsetIfEmpty(z.string().min(3).max(200).optional()),
+    /** Sender for reminders; falls back to AUTH_EMAIL_FROM. */
+    NOTICES_EMAIL_FROM: unsetIfEmpty(z.string().min(3).max(200).optional()),
+    AUTH_GOOGLE_ENABLED: bool.default(false),
+    GOOGLE_OAUTH_CLIENT_ID: unsetIfEmpty(z.string().min(10).max(200).optional()),
+    GOOGLE_OAUTH_CLIENT_SECRET: unsetIfEmpty(z.string().min(10).max(200).optional()),
+    AUTH_GOOGLE_REDIRECT_URL: unsetIfEmpty(httpsUrl.optional()),
+    /** Customer-scoped web-agent link ("Hablar con el asistente"): validity, and binding of the conversation. */
+    ACCOUNT_HANDOFF_TTL_MINUTES: int(15, 1, 60),
+    ACCOUNT_AGENT_BINDING_HOURS: int(2, 1, 24),
+    /** Every renewal reminder waits for board approval (default). */
+    RENEWAL_REMINDERS_REQUIRE_APPROVAL: bool.default(true),
+    /** Approved WhatsApp utility template for the 1-day reminder; unset = WhatsApp reminders skipped. */
+    RENEWAL_REMINDER_WA_TEMPLATE: unsetIfEmpty(
+      z
+        .string()
+        .regex(/^[a-z0-9_]{1,512}$/, 'WhatsApp template names are lowercase letters, digits and _')
+        .optional(),
+    ),
   })
   .superRefine((c, ctx) => {
     const req = (cond: boolean, path: string, message: string) => {
@@ -265,6 +310,55 @@ const schema = z
         'required when ELEVENLABS_ENABLED=true (or set ANALYTICS_PSEUDONYM_KEY)',
       );
     }
+    if (c.ACCOUNT_PORTAL_ENABLED) {
+      req(!!c.ACCOUNT_PORTAL_ORIGIN, 'ACCOUNT_PORTAL_ORIGIN', 'required when ACCOUNT_PORTAL_ENABLED=true');
+      req(!!c.AUTH_CODE_PEPPER, 'AUTH_CODE_PEPPER', 'required when ACCOUNT_PORTAL_ENABLED=true');
+      // Own origin: scripts of the public website (widgets, analytics, any XSS) must not reach /cuenta.
+      if (c.ACCOUNT_PORTAL_ORIGIN) {
+        const portal = c.ACCOUNT_PORTAL_ORIGIN;
+        const pattern = c.WEB_ALLOWED_ORIGIN_PATTERN ? new RegExp(c.WEB_ALLOWED_ORIGIN_PATTERN) : null;
+        req(
+          portal !== new URL(c.PUBLIC_WEB_BASE_URL).origin &&
+            !c.WEB_ALLOWED_ORIGINS.includes(portal) &&
+            !(pattern?.test(portal) ?? false),
+          'ACCOUNT_PORTAL_ORIGIN',
+          'must be its own origin (not the public website or a widget origin)',
+        );
+      }
+      if (c.AUTH_OTP_DIRECT_SEND) {
+        req(
+          !!c.RESEND_API_KEY,
+          'RESEND_API_KEY',
+          'required for e-mail sign-in (or set AUTH_OTP_DIRECT_SEND=false)',
+        );
+        req(
+          !!c.AUTH_EMAIL_FROM,
+          'AUTH_EMAIL_FROM',
+          'required for e-mail sign-in (or set AUTH_OTP_DIRECT_SEND=false)',
+        );
+      }
+    }
+    if (c.RESEND_API_KEY) req(!!c.AUTH_EMAIL_FROM, 'AUTH_EMAIL_FROM', 'required when RESEND_API_KEY is set');
+    if (c.AUTH_GOOGLE_ENABLED) {
+      req(c.ACCOUNT_PORTAL_ENABLED, 'AUTH_GOOGLE_ENABLED', 'requires ACCOUNT_PORTAL_ENABLED=true');
+      for (const k of [
+        'GOOGLE_OAUTH_CLIENT_ID',
+        'GOOGLE_OAUTH_CLIENT_SECRET',
+        'AUTH_GOOGLE_REDIRECT_URL',
+      ] as const)
+        req(!!c[k], k, 'required when AUTH_GOOGLE_ENABLED=true');
+      if (c.AUTH_GOOGLE_REDIRECT_URL && c.ACCOUNT_PORTAL_ORIGIN)
+        req(
+          c.AUTH_GOOGLE_REDIRECT_URL === `${c.ACCOUNT_PORTAL_ORIGIN}/cuenta/google/callback`,
+          'AUTH_GOOGLE_REDIRECT_URL',
+          'must be <ACCOUNT_PORTAL_ORIGIN>/cuenta/google/callback',
+        );
+    }
+    req(
+      c.AUTH_OTP_PER_EMAIL_15MIN <= c.AUTH_OTP_PER_EMAIL_DAY,
+      'AUTH_OTP_PER_EMAIL_15MIN',
+      'must not exceed AUTH_OTP_PER_EMAIL_DAY',
+    );
     req(
       c.VOICE_WARN_AT_SECONDS < c.VOICE_MAX_CALL_SECONDS,
       'VOICE_WARN_AT_SECONDS',

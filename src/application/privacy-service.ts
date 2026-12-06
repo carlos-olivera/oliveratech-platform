@@ -1,9 +1,14 @@
+import { emailHash } from '../domain/accounts.js';
 import { notFound } from '../domain/errors.js';
 import { TERMINAL_STATES } from '../domain/order/state-machine.js';
-import type { AppContext } from './context.js';
+import { accountsOf, type AppContext } from './context.js';
 import type { CrmService } from './crm-service.js';
 
 export const ANALYTICS_EMITTED_RETENTION_DAYS = 90;
+/** OTP challenges are kept 24 h (rate limits look back one day), then deleted. */
+export const OTP_RETENTION_HOURS = 24;
+/** Sessions are deleted 7 days after they expired or were revoked. */
+export const SESSION_RETENTION_DAYS = 7;
 
 /**
  * Data-subject rights and retention. Erasure removes conversational data and PII; orders and the
@@ -33,6 +38,25 @@ export class PrivacyService {
       // Handoff links without the token hash; web conversations are usage rows (no transcript exists).
       handoffLinks: (await repos.handoffs.listForLead(leadId)).map(({ tokenHash: _omit, ...h }) => h),
       webConversations: await repos.webConversations.listForLead(leadId),
+      account: await this.exportAccount(leadId),
+    };
+  }
+
+  /** Customer account of the subject (contacts, subscriptions, documents, sessions without token hashes). */
+  private async exportAccount(leadId: string) {
+    const { repos } = this.ctx;
+    const customer = await repos.customers.getByLead(leadId);
+    if (!customer) return null;
+    const subscriptions = await repos.subscriptions.listForCustomer(customer.id);
+    const reminders = [];
+    for (const sub of subscriptions) reminders.push(...(await repos.reminders.listForSubscription(sub.id)));
+    return {
+      customer,
+      contacts: await repos.contacts.listForCustomer(customer.id),
+      subscriptions,
+      documents: await repos.invoices.listForCustomer(customer.id),
+      sessions: (await repos.sessions.listForCustomer(customer.id)).map(({ tokenHash: _omit, ...x }) => x),
+      renewalReminders: reminders,
     };
   }
 
@@ -49,6 +73,28 @@ export class PrivacyService {
       // Lock the subject first: writers that attach data to a lead (the post-call webhook) lock the same
       // row, so they cannot slip rows in between the deletes below.
       await tx.leads.lockForUpdate(leadId);
+      // Customer account first (its rows reference outbox, contacts and handoff links). Kept: invoice and
+      // receipt rows (tax records: ids, SIAT number, CUF, document reference, date), order links and
+      // subscription rows without the domain; the customer row stays pseudonymous (erased_at set).
+      const customer = await tx.customers.getByLead(leadId);
+      if (customer) {
+        const pepper = accountsOf(this.ctx).pepper;
+        for (const c of await tx.contacts.listForCustomer(customer.id))
+          if (c.kind === 'email' && pepper) await tx.otp.deleteForEmail(emailHash(pepper, c.value));
+        for (const sub of await tx.subscriptions.listForCustomer(customer.id)) {
+          await tx.reminders.deleteForSubscription(sub.id);
+          await tx.subscriptions.update(sub.id, {
+            domain: null,
+            status: 'cancelled',
+            updatedAt: clock.now(),
+          });
+        }
+        await tx.outbox.deleteForCustomer(customer.id);
+        await tx.sessions.deleteForCustomer(customer.id);
+        await tx.webConversations.deleteLinksForCustomer(customer.id);
+        await tx.contacts.deleteForCustomer(customer.id);
+        await tx.customers.markErased(customer.id, clock.now());
+      }
       // Channel records reference threads/outbox, so they go first.
       await tx.whatsappMessages.deleteForLead(leadId);
       await tx.workItems.deleteForLead(leadId);
@@ -96,6 +142,14 @@ export class PrivacyService {
         (o) => !TERMINAL_STATES.includes(o.state) && o.state !== 'expired' && o.state !== 'failed',
       );
       if (openOrder) continue;
+      // A customer whose subscription is current (or ended inside the window) is not inactive.
+      const customer = await repos.customers.getByLead(lead.id);
+      if (
+        customer &&
+        !customer.erasedAt &&
+        (await repos.subscriptions.listForCustomer(customer.id)).some((s) => s.expiresAt > cutoff)
+      )
+        continue;
       if (!opts.dryRun) await this.eraseSubject(lead.id);
       purged.push(lead.id);
     }
@@ -111,12 +165,23 @@ export class PrivacyService {
             new Date(clock.now().getTime() - ANALYTICS_EMITTED_RETENTION_DAYS * 86_400_000),
           ),
         };
+    const accounts = opts.dryRun
+      ? null
+      : {
+          otpChallengesDeleted: await repos.otp.deleteCreatedBefore(
+            new Date(clock.now().getTime() - OTP_RETENTION_HOURS * 3_600_000),
+          ),
+          sessionsDeleted: await repos.sessions.deleteEndedBefore(
+            new Date(clock.now().getTime() - SESSION_RETENTION_DAYS * 86_400_000),
+          ),
+        };
     return {
       cutoff: cutoff.toISOString(),
       dryRun: opts.dryRun,
       count: purged.length,
       leadIds: purged,
       analytics,
+      accounts,
     };
   }
 }

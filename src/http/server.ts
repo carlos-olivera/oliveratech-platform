@@ -8,6 +8,7 @@ import type { Authenticator } from '../mcp/auth.js';
 import type { ToolExecutor } from '../mcp/executor.js';
 import { createMcpServerForAgent } from '../mcp/server.js';
 import type { Logger } from '../observability/logger.js';
+import { createPortalHandler } from './portal.js';
 
 export interface HttpOptions {
   mcpMaxBodyBytes: number;
@@ -79,6 +80,8 @@ export function createHttpServer(deps: {
   const statusLimiter = options.publicStatus
     ? new RateLimiter(options.publicStatus.ratePerMinute, services.ctx.clock)
     : null;
+  // "Mi cuenta" exists only when the portal is enabled (otherwise /cuenta is a plain 404).
+  const portal = services.ctx.accounts?.portalEnabled ? createPortalHandler({ services, logger }) : null;
 
   async function handleMcp(req: IncomingMessage, res: ServerResponse) {
     const identity = await authenticator.authenticate(req.headers.authorization);
@@ -249,6 +252,7 @@ export function createHttpServer(deps: {
       if (options.whatsapp && route === options.whatsapp.path) return handleWhatsApp(req, res, url);
       if (options.elevenlabs && route === ELEVENLABS_WEBHOOK_ROUTE) return handleElevenLabs(req, res);
       if (options.publicStatus && route === PUBLIC_STATUS_ROUTE) return handlePublicStatus(req, res, url);
+      if (portal && (route === '/cuenta' || route.startsWith('/cuenta/'))) return portal(req, res, url);
       return json(res, 404, { error: 'not_found' });
     };
     run().catch((err: unknown) => {

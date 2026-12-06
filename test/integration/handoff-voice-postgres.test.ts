@@ -114,7 +114,11 @@ describe.skipIf(!DATABASE_URL)('handoff + web voice on Postgres (integration)', 
         ['b'.repeat(64)],
       ),
     ).rejects.toThrow(/agents_role_check/);
-    expect(await migrate(pool)).toEqual(['004_handoff_voice.sql']);
+    await copyFile(join(MIGRATIONS_DIR, '004_handoff_voice.sql'), join(tmp, '004_handoff_voice.sql'));
+    expect(await migrate(pool, tmp)).toEqual(['004_handoff_voice.sql']);
+    expect(await migrate(pool, tmp)).toEqual([]);
+    // Later migrations (005 customer accounts) apply on top; the rest of this file uses the full schema.
+    expect(await migrate(pool)).toEqual(['005_customer_accounts.sql']);
     expect(await migrate(pool)).toEqual([]);
     await pool.query(await readFile(join(MIGRATIONS_DIR, '004_handoff_voice.sql'), 'utf8'));
     expect((await pool.query(`SELECT role FROM agents WHERE agent_id = 'agent_pre_004'`)).rows).toEqual([
