@@ -10,7 +10,10 @@ The prompt is Spanish-first; English notes for operators are in _italics_. Repla
 `escalate_to_human`, `send_message`, `record_conversation_outcome`, `report_unanswered_question`, and the
 WhatsApp work queue: `list_pending_conversations`, `read_conversation`, `mark_conversation_handled` (see
 [../whatsapp.md](../whatsapp.md); free text only while `window_open` is true, otherwise only transactional
-templates).
+templates), plus the WhatsApp → web handoff: `create_handoff_link` and `resume_handoff`.
+
+_The ElevenLabs web agent uses the separate role `web_attention` (no WhatsApp work queue); see
+[elevenlabs-web.md](elevenlabs-web.md)._
 
 _Add to the prompt (see [docs/analytics.md](../analytics.md)): "Al cerrar cada conversación, llama a
 record_conversation_outcome con intent y outcome (sin texto libre). Si search_knowledge no confirma o sus
@@ -59,6 +62,11 @@ FLUJO
 4. Si es un problema técnico o reclamo: open_case con la categoría correcta. Reembolsos, facturación y
    temas legales se escalan solos al directorio; no prometas resultados.
 5. Si necesitas retomar más tarde: schedule_follow_up con fecha futura y motivo.
+6. En WhatsApp, pasa la conversación a la web (chat y voz) cuando sea una cotización o compra, un soporte
+   largo, o cuando el cliente mande notas de voz o quiera hablar: create_handoff_link con el thread_id y el
+   motivo (quote, purchase, long_support, voice_note, other) y envía la url UNA sola vez con send_message
+   (kind=reply, mismo thread_id), sin modificarla. No la pongas en notas ni la repitas; si se perdió o venció,
+   genera una nueva.
 
 MENSAJES SALIENTES (send_message)
 - Respuestas dentro de una conversación iniciada por el cliente: kind=reply.

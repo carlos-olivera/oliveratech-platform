@@ -7,6 +7,7 @@ import type {
   BoardTask,
   ChannelWorkItem,
   Charge,
+  HandoffLink,
   Lead,
   LedgerEntry,
   LedgerEntryInput,
@@ -15,6 +16,8 @@ import type {
   PaymentEventRecord,
   Quote,
   SupportCase,
+  WebConversationLink,
+  WebConversationRecord,
   WhatsAppEventRecord,
   WhatsAppMessageRecord,
   WhatsAppUsageMonth,
@@ -47,6 +50,42 @@ const toLead = (r: Row): Lead => ({
   lastActivityAt: d(r.last_activity_at),
   erasedAt: dn(r.erased_at),
 });
+
+const toHandoff = (r: Row): HandoffLink => ({
+  id: r.id,
+  tokenHash: r.token_hash,
+  leadId: r.lead_id,
+  threadId: r.thread_id,
+  reason: r.reason,
+  createdBy: r.created_by,
+  createdAt: d(r.created_at),
+  expiresAt: d(r.expires_at),
+  consumedAt: dn(r.consumed_at),
+  consumedBy: r.consumed_by,
+  revokedAt: dn(r.revoked_at),
+});
+
+const toWebLink = (r: Row): WebConversationLink => ({
+  correlationId: r.correlation_id,
+  leadId: r.lead_id,
+  handoffId: r.handoff_id,
+  firstSeenAt: d(r.first_seen_at),
+});
+
+const toWebConversation = (r: Row): WebConversationRecord => ({
+  conversationId: r.conversation_id,
+  channel: r.channel,
+  startedAt: d(r.started_at),
+  durationSecs: num(r.duration_secs),
+  leadId: r.lead_id,
+  handoffId: r.handoff_id,
+  subjectKey: r.subject_key,
+  callSuccessful: r.call_successful,
+  recordedAt: d(r.recorded_at),
+});
+
+/** La Paz calendar day of a timestamptz (fixed UTC−4, same rule as domain/time.ts). */
+const LA_PAZ_DAY_SQL = (col: string) => `to_char(timezone('America/La_Paz', ${col}), 'YYYY-MM-DD')`;
 
 function reviveConfirmation(v: any): Order['confirmation'] {
   return v ? { ...v, confirmedAt: d(v.confirmedAt) } : null;
@@ -621,6 +660,7 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
         );
       },
       get: (id) => one('SELECT * FROM leads WHERE id = $1', [id], toLead),
+      lockForUpdate: (id) => one('SELECT * FROM leads WHERE id = $1 FOR UPDATE', [id], toLead),
       findByContact: (ch, h) =>
         one('SELECT * FROM leads WHERE contact_channel = $1 AND contact_handle = $2', [ch, h], toLead),
       async update(id, p) {
@@ -1056,6 +1096,15 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
       async deleteForLead(id) {
         await q('DELETE FROM outbox WHERE lead_id = $1', [id]);
       },
+      async countMarketingSentWithoutBoard(from, to) {
+        const r = await q(
+          `SELECT COUNT(*) AS n FROM outbox
+           WHERE kind = 'marketing' AND status = 'sent' AND decided_at >= $1 AND decided_at < $2
+             AND (decided_by IS NULL OR decided_by NOT LIKE 'board:%')`,
+          [from, to],
+        );
+        return num(r.rows[0]?.n ?? 0);
+      },
     },
     whatsappEvents: {
       async insertIfNew(e) {
@@ -1175,6 +1224,22 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
         many('SELECT * FROM whatsapp_messages WHERE lead_id = $1 ORDER BY at', [id], toWaMessage),
       async deleteForLead(id) {
         await q('DELETE FROM whatsapp_messages WHERE lead_id = $1', [id]);
+      },
+      async countBilledAsMarketing(from, to) {
+        const r = await q(
+          `SELECT COUNT(*) AS n FROM whatsapp_messages
+           WHERE direction = 'outbound' AND pricing_category = 'marketing' AND at >= $1 AND at < $2`,
+          [from, to],
+        );
+        return num(r.rows[0]?.n ?? 0);
+      },
+      async countInboundThreads(from, to) {
+        const r = await q(
+          `SELECT COUNT(DISTINCT thread_id) AS n FROM whatsapp_messages
+           WHERE direction = 'inbound' AND thread_id IS NOT NULL AND at >= $1 AND at < $2`,
+          [from, to],
+        );
+        return num(r.rows[0]?.n ?? 0);
       },
     },
     workItems: {
@@ -1398,6 +1463,148 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
       },
       async deleteNotSeenSince(before) {
         return (await q('DELETE FROM unanswered_questions WHERE last_seen_at < $1', [before])).rowCount ?? 0;
+      },
+    },
+    handoffs: {
+      async insert(h) {
+        await q(
+          `INSERT INTO handoff_links (id, token_hash, lead_id, thread_id, reason, created_by, created_at, expires_at, consumed_at, consumed_by, revoked_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+          [
+            h.id,
+            h.tokenHash,
+            h.leadId,
+            h.threadId,
+            h.reason,
+            h.createdBy,
+            h.createdAt,
+            h.expiresAt,
+            h.consumedAt,
+            h.consumedBy,
+            h.revokedAt,
+          ],
+        );
+      },
+      get: (id) => one('SELECT * FROM handoff_links WHERE id = $1', [id], toHandoff),
+      async countCreatedForThreadSince(threadId, since) {
+        const r = await q(
+          'SELECT COUNT(*) AS n FROM handoff_links WHERE thread_id = $1 AND created_at > $2',
+          [threadId, since],
+        );
+        return num(r.rows[0]?.n ?? 0);
+      },
+      async revokeOpenForThread(threadId, at) {
+        const r = await q(
+          `UPDATE handoff_links SET revoked_at = $2
+           WHERE thread_id = $1 AND consumed_at IS NULL AND revoked_at IS NULL`,
+          [threadId, at],
+        );
+        return r.rowCount ?? 0;
+      },
+      // One conditional UPDATE: concurrent consumers race on the row lock and only one sees it unconsumed.
+      consume: (tokenHash, agentId, at) =>
+        one(
+          `UPDATE handoff_links SET consumed_at = $3, consumed_by = $2
+           WHERE token_hash = $1 AND consumed_at IS NULL AND revoked_at IS NULL AND expires_at > $3
+           RETURNING *`,
+          [tokenHash, agentId, at],
+          toHandoff,
+        ),
+      async countCreated(from, to) {
+        const r = await q(
+          'SELECT COUNT(*) AS n FROM handoff_links WHERE created_at >= $1 AND created_at < $2',
+          [from, to],
+        );
+        return num(r.rows[0]?.n ?? 0);
+      },
+      async countConsumed(from, to) {
+        const r = await q(
+          'SELECT COUNT(*) AS n FROM handoff_links WHERE consumed_at >= $1 AND consumed_at < $2',
+          [from, to],
+        );
+        return num(r.rows[0]?.n ?? 0);
+      },
+      listForLead: (id) =>
+        many('SELECT * FROM handoff_links WHERE lead_id = $1 ORDER BY created_at', [id], toHandoff),
+      async deleteForLead(id) {
+        await q('DELETE FROM handoff_links WHERE lead_id = $1', [id]);
+      },
+    },
+    webConversations: {
+      async upsertLink(l) {
+        await q(
+          `INSERT INTO web_conversation_links (correlation_id, lead_id, handoff_id, first_seen_at)
+           VALUES ($1,$2,$3,$4)
+           ON CONFLICT (correlation_id) DO UPDATE SET lead_id = EXCLUDED.lead_id, handoff_id = EXCLUDED.handoff_id
+           WHERE web_conversation_links.handoff_id IS NULL AND EXCLUDED.handoff_id IS NOT NULL`,
+          [l.correlationId, l.leadId, l.handoffId, l.firstSeenAt],
+        );
+      },
+      getLink: (id) => one('SELECT * FROM web_conversation_links WHERE correlation_id = $1', [id], toWebLink),
+      async insertIfNew(c) {
+        const r = await q(
+          `INSERT INTO web_conversations (conversation_id, channel, started_at, duration_secs, lead_id, handoff_id, subject_key, call_successful, recorded_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (conversation_id) DO NOTHING`,
+          [
+            c.conversationId,
+            c.channel,
+            c.startedAt,
+            c.durationSecs,
+            c.leadId,
+            c.handoffId,
+            c.subjectKey,
+            c.callSuccessful,
+            c.recordedAt,
+          ],
+        );
+        return r.rowCount === 1;
+      },
+      get: (id) => one('SELECT * FROM web_conversations WHERE conversation_id = $1', [id], toWebConversation),
+      list: (f) =>
+        many(
+          `SELECT * FROM web_conversations WHERE started_at >= $1 AND started_at < $2
+           ORDER BY started_at, conversation_id LIMIT $3`,
+          [f.from, f.to, f.limit],
+          toWebConversation,
+        ),
+      usageByDay: (from, to) =>
+        many(
+          `SELECT ${LA_PAZ_DAY_SQL('started_at')} AS day, channel, COUNT(*) AS conversations,
+                  COALESCE(SUM(duration_secs), 0) AS seconds
+           FROM web_conversations WHERE started_at >= $1 AND started_at < $2
+           GROUP BY 1, 2 ORDER BY 1, 2`,
+          [from, to],
+          (r) => ({
+            day: r.day,
+            channel: r.channel,
+            conversations: num(r.conversations),
+            seconds: num(r.seconds),
+          }),
+        ),
+      async firstStartedAt(channel) {
+        const r = await q('SELECT MIN(started_at) AS m FROM web_conversations WHERE channel = $1', [channel]);
+        return dn(r.rows[0]?.m);
+      },
+      async countForSubject(f) {
+        const r = await q(
+          `SELECT COUNT(*) AS n FROM web_conversations
+           WHERE subject_key = $1 AND channel = $2 AND started_at >= $3 AND started_at < $4`,
+          [f.subjectKey, f.channel, f.from, f.to],
+        );
+        return num(r.rows[0]?.n ?? 0);
+      },
+      listForLead: (id) =>
+        many(
+          'SELECT * FROM web_conversations WHERE lead_id = $1 ORDER BY started_at',
+          [id],
+          toWebConversation,
+        ),
+      async unlinkLead(id) {
+        await q('UPDATE web_conversations SET lead_id = NULL, handoff_id = NULL WHERE lead_id = $1', [id]);
+        await q('DELETE FROM web_conversation_links WHERE lead_id = $1', [id]);
+      },
+      async deleteStartedBefore(before) {
+        return (await q('DELETE FROM web_conversations WHERE started_at < $1', [before])).rowCount ?? 0;
       },
     },
     analytics: {

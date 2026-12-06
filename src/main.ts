@@ -38,6 +38,20 @@ async function main() {
       whatsapp: services.whatsapp
         ? { path: config.WHATSAPP_WEBHOOK_PATH, maxBodyBytes: config.WHATSAPP_MAX_BODY_BYTES }
         : null,
+      // ElevenLabs post-call webhook and the public widget status exist only when enabled.
+      elevenlabs: config.ELEVENLABS_ENABLED
+        ? { maxBodyBytes: config.ELEVENLABS_WEBHOOK_MAX_BODY_BYTES }
+        : null,
+      publicStatus: config.ELEVENLABS_ENABLED
+        ? {
+            allowedOrigins: config.WEB_ALLOWED_ORIGINS,
+            originPattern: config.WEB_ALLOWED_ORIGIN_PATTERN
+              ? new RegExp(config.WEB_ALLOWED_ORIGIN_PATTERN)
+              : null,
+            ratePerMinute: config.PUBLIC_STATUS_RATE_LIMIT_PER_MINUTE,
+            trustProxy: config.TRUST_PROXY,
+          }
+        : null,
     },
   });
   server.requestTimeout = 30_000;
@@ -68,6 +82,7 @@ async function main() {
       storage: config.STORAGE,
       paymentProvider: config.PAYMENT_PROVIDER,
       whatsapp: config.WHATSAPP_ENABLED,
+      elevenlabs: config.ELEVENLABS_ENABLED,
       analytics: app.analytics.enabled ? 'posthog' : 'disabled',
     });
   });

@@ -26,6 +26,10 @@ export const CAPABILITIES = [
   'analytics:read',
   /** Conversation outcomes and unanswered questions only (no PII, nothing money-related). */
   'analytics:write',
+  /** Issue a single-use WhatsApp → web handoff link for an existing WhatsApp thread. */
+  'handoff:create',
+  /** Redeem a handoff token once (returns the lead context behind the token). */
+  'handoff:resume',
 ] as const;
 export type Capability = (typeof CAPABILITIES)[number];
 

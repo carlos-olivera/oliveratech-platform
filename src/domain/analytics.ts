@@ -1,5 +1,6 @@
 import { z } from 'zod';
-import { CHANNELS, type Channel } from './model.js';
+import { CHANNELS, HANDOFF_REASONS, type Channel } from './model.js';
+import { HANDOFF_OPEN_BUCKETS } from './web-agent.js';
 import type { OrderState } from './order/state-machine.js';
 
 /**
@@ -171,6 +172,27 @@ export const ANALYTICS_EVENT_SCHEMAS = {
     locale: localeProp,
     channel: channelProp,
     source: z.enum(['auto', 'agent']),
+  }),
+  handoff_link_sent: z.strictObject({
+    reason: z.enum(HANDOFF_REASONS),
+    source_channel: z.enum(['whatsapp']),
+  }),
+  handoff_link_opened: z.strictObject({
+    reason: z.enum(HANDOFF_REASONS),
+    minutes_since_sent: z.enum(HANDOFF_OPEN_BUCKETS),
+  }),
+  web_conversation_started: z.strictObject({
+    channel: z.enum(['web_voice', 'web_chat']),
+    via_handoff: z.boolean(),
+  }),
+  voice_minutes: z.strictObject({
+    // One decimal, bounded (a call is capped far below 10 h).
+    minutes: z
+      .number()
+      .min(0)
+      .max(600)
+      .refine((n) => Math.abs(n * 10 - Math.round(n * 10)) < 1e-9, 'one decimal at most'),
+    over_limit: z.boolean(),
   }),
 } as const;
 

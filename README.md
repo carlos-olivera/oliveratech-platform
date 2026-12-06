@@ -16,7 +16,7 @@
 
 - **CRM en PostgreSQL**: leads, consentimientos, hilos e interacciones, seguimientos, casos de soporte,
   pedidos, cotizaciones, cobros, tareas del directorio y bandeja de salida (outbox).
-- **Servidor MCP como ÚNICA interfaz operativa para agentes de IA**. Cada agente (`attention`, `sales`,
+- **Servidor MCP como ÚNICA interfaz operativa para agentes de IA**. Cada agente (`attention`, `web_attention`, `sales`,
   `support`, `marketing`, `finance_supervisor`, `ceo`, `qa`, más el puente de canal no-LLM `channel_gateway`) tiene su propia identidad y una lista
   cerrada de herramientas. Los canales (WhatsApp, chat web, agente de voz web de ElevenLabs) son
   **clientes MCP**: no tienen lógica de negocio propia.
@@ -41,7 +41,7 @@ src/
   application/   servicios: cotización, cobro, eventos de pago, cumplimiento, mensajería, KB, privacidad, finanzas, directorio
   adapters/      Postgres, memoria, Kaia Pay (REST + verificador de webhooks), proveedor falso, embeddings, precios
   mcp/           catálogo de herramientas, roles, capacidades prohibidas, ejecutor, auth, rate limit
-  http/          servidor node:http: POST /mcp, webhook de pagos, /healthz
+  http/          servidor node:http: POST /mcp, webhooks (pagos, WhatsApp, ElevenLabs), estado público del widget, /healthz
   cli/           board, migrate, kb:sync, kb:lint, privacy:purge, servidor stdio de desarrollo
   products/      plugins de tipo de producto (workspace + stubs)
 ```
@@ -171,7 +171,7 @@ Más: [SECURITY.md](SECURITY.md), [PRIVACY.md](PRIVACY.md), [docs/threat-model.m
 
 - **A CRM in PostgreSQL**: leads, consents, threads and interactions, follow-ups, support cases, orders,
   quotes, charges, board tasks and an outbox.
-- **An MCP server as the ONLY operating interface for AI agents.** Each agent (`attention`, `sales`,
+- **An MCP server as the ONLY operating interface for AI agents.** Each agent (`attention`, `web_attention`, `sales`,
   `support`, `marketing`, `finance_supervisor`, `ceo`, `qa`, plus the non-LLM channel bridge `channel_gateway`) has its own identity and a closed tool
   allow-list. Channels (WhatsApp, web chat, the ElevenLabs web voice agent) are **MCP clients** with no
   business logic of their own.
@@ -308,41 +308,44 @@ Deny by default: a tool not granted to a role is neither listed nor callable, an
 authorization on every call. All input schemas are strict (unknown keys rejected). Source of truth:
 `src/mcp/tools.ts` and `src/mcp/roles.ts`.
 
-| Tool                          | Roles                                                  | Read-only |
-| ----------------------------- | ------------------------------------------------------ | --------- |
-| `get_lead`                    | attention, sales, support, marketing                   | yes       |
-| `upsert_lead`                 | attention, sales, marketing, channel_gateway           | no        |
-| `record_consent`              | attention, sales, marketing, channel_gateway¹          | no        |
-| `move_lead_stage`             | sales                                                  | no        |
-| `log_interaction`             | attention, sales, support, marketing, channel_gateway¹ | no        |
-| `schedule_follow_up`          | attention, sales, support                              | no        |
-| `search_knowledge`            | attention, sales, support, marketing, ceo, qa          | yes       |
-| `get_policy`                  | attention, sales, support, marketing, ceo, qa          | yes       |
-| `get_prices`                  | attention, sales, support, marketing, ceo, qa          | yes       |
-| `check_eligibility`           | attention, sales                                       | yes       |
-| `create_quote`                | sales                                                  | no        |
-| `get_quote`                   | sales, finance_supervisor, ceo, qa                     | yes       |
-| `accept_quote_terms`          | sales                                                  | no        |
-| `issue_charge`                | sales                                                  | no        |
-| `get_order_status`            | attention, sales, support, finance_supervisor, ceo, qa | yes       |
-| `get_order`                   | support, finance_supervisor, ceo                       | yes       |
-| `confirm_provisioning_data`   | sales, support                                         | no        |
-| `open_case`                   | attention, support                                     | no        |
-| `update_case`                 | support (not `resolved` for billing/refund/legal)      | no        |
-| `escalate_to_human`           | attention, sales, support, finance_supervisor, ceo     | no        |
-| `send_message`                | attention, sales, support, marketing                   | no        |
-| `list_pending_conversations`  | attention                                              | yes       |
-| `read_conversation`           | attention                                              | yes       |
-| `mark_conversation_handled`   | attention                                              | no        |
-| `get_ledger_summary`          | finance_supervisor, ceo                                | yes       |
-| `get_settlement_info`         | finance_supervisor                                     | yes       |
-| `list_board_tasks`            | finance_supervisor, ceo                                | yes       |
-| `get_funnel_stats`            | ceo, finance_supervisor, marketing²                    | yes       |
-| `list_abandoned_quotes`       | ceo, finance_supervisor, sales                         | yes       |
-| `list_unanswered_questions`   | ceo, marketing, support, qa                            | yes       |
-| `get_conversation_stats`      | ceo, marketing, support, qa                            | yes       |
-| `record_conversation_outcome` | attention, sales, support                              | no        |
-| `report_unanswered_question`  | attention, sales, support                              | no        |
+| Tool                          | Roles                                                                 | Read-only |
+| ----------------------------- | --------------------------------------------------------------------- | --------- |
+| `get_lead`                    | attention, web_attention, sales, support, marketing                   | yes       |
+| `upsert_lead`                 | attention, web_attention, sales, marketing, channel_gateway           | no        |
+| `record_consent`              | attention, web_attention, sales, marketing, channel_gateway¹          | no        |
+| `move_lead_stage`             | sales                                                                 | no        |
+| `log_interaction`             | attention, web_attention, sales, support, marketing, channel_gateway¹ | no        |
+| `schedule_follow_up`          | attention, web_attention, sales, support                              | no        |
+| `search_knowledge`            | attention, web_attention, sales, support, marketing, ceo, qa          | yes       |
+| `get_policy`                  | attention, web_attention, sales, support, marketing, ceo, qa          | yes       |
+| `get_prices`                  | attention, web_attention, sales, support, marketing, ceo, qa          | yes       |
+| `check_eligibility`           | attention, web_attention, sales                                       | yes       |
+| `create_quote`                | sales                                                                 | no        |
+| `get_quote`                   | sales, finance_supervisor, ceo, qa                                    | yes       |
+| `accept_quote_terms`          | sales                                                                 | no        |
+| `issue_charge`                | sales                                                                 | no        |
+| `get_order_status`            | attention, web_attention, sales, support, finance_supervisor, ceo, qa | yes       |
+| `get_order`                   | support, finance_supervisor, ceo                                      | yes       |
+| `confirm_provisioning_data`   | sales, support                                                        | no        |
+| `open_case`                   | attention, web_attention, support                                     | no        |
+| `update_case`                 | support (not `resolved` for billing/refund/legal)                     | no        |
+| `escalate_to_human`           | attention, web_attention, sales, support, finance_supervisor, ceo     | no        |
+| `send_message`                | attention, web_attention, sales, support, marketing                   | no        |
+| `list_pending_conversations`  | attention                                                             | yes       |
+| `read_conversation`           | attention                                                             | yes       |
+| `mark_conversation_handled`   | attention                                                             | no        |
+| `create_handoff_link`         | attention, sales, support                                             | no        |
+| `resume_handoff`              | attention, web_attention³                                             | no        |
+| `get_ledger_summary`          | finance_supervisor, ceo                                               | yes       |
+| `get_settlement_info`         | finance_supervisor                                                    | yes       |
+| `list_board_tasks`            | finance_supervisor, ceo                                               | yes       |
+| `get_funnel_stats`            | ceo, finance_supervisor, marketing²                                   | yes       |
+| `list_abandoned_quotes`       | ceo, finance_supervisor, sales                                        | yes       |
+| `list_unanswered_questions`   | ceo, marketing, support, qa                                           | yes       |
+| `get_conversation_stats`      | ceo, marketing, support, qa                                           | yes       |
+| `get_channel_usage`           | ceo, finance_supervisor, qa                                           | yes       |
+| `record_conversation_outcome` | attention, web_attention, sales, support                              | no        |
+| `report_unanswered_question`  | attention, web_attention, sales, support                              | no        |
 
 ¹ `channel_gateway` is not an LLM agent: it is the deterministic channel bridge (e.g. the WhatsApp/web-chat
 webhook receiver). Only inbound messages it logs are `verified`; only verified inbound messages open
@@ -351,6 +354,10 @@ recorded by LLM agents. Inbound text logged by an LLM agent is kept as a note bu
 
 ² Revenue per currency is included only for `finance_supervisor` and `ceo`. Analytics tools, KB gaps and
 the optional PostHog export: [docs/analytics.md](docs/analytics.md).
+
+³ `web_attention` is the ElevenLabs web agent (chat + voice): `attention` without the WhatsApp work queue,
+plus `resume_handoff` to redeem single-use WhatsApp → web handoff links. Web conversations, limits and the
+post-call webhook: [docs/channels/elevenlabs.md](docs/channels/elevenlabs.md).
 
 Agent system-prompt templates: [docs/agents/](docs/agents/). Channel notes: [docs/channels/elevenlabs.md](docs/channels/elevenlabs.md), [docs/whatsapp.md](docs/whatsapp.md).
 

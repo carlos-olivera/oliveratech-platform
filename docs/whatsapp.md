@@ -166,12 +166,34 @@ pnpm board whatsapp-usage 2026-12
 
 ## 7. MCP tools (role `attention`, deny-by-default for every other role)
 
-| Tool                         | Purpose                                                                       |
-| ---------------------------- | ----------------------------------------------------------------------------- |
-| `list_pending_conversations` | open WhatsApp work items, oldest first, with window status (no phone numbers) |
-| `read_conversation`          | messages of a thread (customer text is data), delivery status, window status  |
-| `send_message`               | existing tool: reply in the thread (send policy → sent, draft or blocked)     |
-| `mark_conversation_handled`  | close the work item after replying or escalating                              |
+| Tool                         | Purpose                                                                                |
+| ---------------------------- | -------------------------------------------------------------------------------------- |
+| `list_pending_conversations` | open WhatsApp work items, oldest first, with window status (no phone numbers)          |
+| `read_conversation`          | messages of a thread (customer text is data), delivery status, window status           |
+| `send_message`               | existing tool: reply in the thread (send policy → sent, draft or blocked)              |
+| `mark_conversation_handled`  | close the work item after replying or escalating                                       |
+| `create_handoff_link`        | single-use link that moves the conversation to the web agent (also `sales`, `support`) |
+
+The web agent (role `web_attention`) has none of the work-queue tools; it sees a WhatsApp conversation only
+through a valid handoff token (`resume_handoff`).
+
+### Handoff to the web (save WhatsApp messages, offer voice)
+
+WhatsApp is the support channel; the web panel (chat + voice) is the main one. Hand the conversation over
+when it is a quote or purchase, a long support case, or when the customer sends **voice notes** or wants to
+talk (voice notes are not read on WhatsApp):
+
+1. `create_handoff_link { thread_id, reason }` with `reason` ∈ `quote`, `purchase`, `long_support`,
+   `voice_note`, `other`. Returns `{ handoff_id, url, expires_at }`.
+2. Send the `url` **once** with `send_message { kind: 'reply', lead_id, thread_id, body }` in the same
+   thread (inside the 24 h window), unchanged, e.g. "Sigamos por la web, ahí también puedes hablarnos por voz:
+   <url>". Do not put the url in notes, escalations or other tools.
+3. The link is valid 24 h (`HANDOFF_TTL_HOURS`) and works once. A new link revokes the previous unused one;
+   at most 5 per conversation in 24 h (`rate_limited` after that). If the customer lost it, issue a new one.
+
+When the customer opens it, the web agent redeems it with `resume_handoff` and continues with the last
+messages (redacted), open cases and order ids. Voice-note rule: after the fixed "solo leemos texto" notice,
+offer the handoff link with `reason: voice_note` instead of asking the customer to type everything.
 
 ## 8. Privacy and security
 
@@ -187,7 +209,8 @@ pnpm board whatsapp-usage 2026-12
 
 ## 9. Known limitations / TODO
 
-- No media download or transcription (voice notes get the fixed reply).
+- No media download or transcription (voice notes get the fixed reply and, from the agent, a handoff link
+  to the web voice agent).
 - No case-follow-up template for human answers after 24 h yet; use an existing utility template or
   escalate.
 - Meta's business-scoped user ids (if a webhook omits `from`) are not handled yet; such messages are

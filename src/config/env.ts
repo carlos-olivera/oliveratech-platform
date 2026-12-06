@@ -137,6 +137,54 @@ const schema = z
     /** Secret HMAC key for pseudonymous distinct ids; PostHog stays disabled without it. */
     ANALYTICS_PSEUDONYM_KEY: unsetIfEmpty(z.string().min(32, 'must be at least 32 characters').optional()),
     ANALYTICS_SWEEP_SECONDS: int(300, 30, 86_400),
+
+    // Web agent (ElevenLabs chat + voice), WhatsApp → web handoff and voice limits.
+    PUBLIC_WEB_BASE_URL: httpsUrl
+      .refine((u) => !u.endsWith('/'), 'must not end with a slash')
+      .default('https://www.oliveratech.com'),
+    HANDOFF_TTL_HOURS: int(24, 1, 72),
+    HANDOFF_RESUME_FAILURES_PER_MINUTE: int(10, 1, 1000),
+    ELEVENLABS_ENABLED: bool.default(false),
+    ELEVENLABS_WEBHOOK_SECRET: unsetIfEmpty(z.string().min(16).max(256).optional()),
+    ELEVENLABS_WEBHOOK_SECRET_PREVIOUS: unsetIfEmpty(z.string().min(16).max(256).optional()),
+    ELEVENLABS_AGENT_IDS: csv
+      .pipe(z.array(z.string().regex(/^[A-Za-z0-9_-]{1,100}$/, 'agent ids are [A-Za-z0-9_-]')))
+      .default([]),
+    ELEVENLABS_WEBHOOK_MAX_BODY_BYTES: int(1024 * 1024, 1024, 8 * 1024 * 1024),
+    /** Optional, read-only use: subscription credits for the low-credits alarm. */
+    ELEVENLABS_API_KEY: unsetIfEmpty(z.string().min(16).max(256).optional()),
+    /** HMAC key for the web visitor subject key; falls back to ANALYTICS_PSEUDONYM_KEY. */
+    WEB_SUBJECT_PEPPER: unsetIfEmpty(z.string().min(32, 'must be at least 32 characters').optional()),
+    WEB_ALLOWED_ORIGINS: csv
+      .pipe(z.array(httpsUrl.refine((u) => new URL(u).origin === u, 'must be a bare https origin')))
+      .default(['https://www.oliveratech.com', 'https://oliveratech.com']),
+    WEB_ALLOWED_ORIGIN_PATTERN: unsetIfEmpty(
+      z
+        .string()
+        .max(300)
+        .refine((p) => {
+          try {
+            new RegExp(p);
+            // No alternation: `^a|b$` would leave each branch anchored on one side only.
+            return p.startsWith('^') && p.endsWith('$') && !p.includes('|');
+          } catch {
+            return false;
+          }
+        }, 'must be a valid anchored regular expression (^…$) without |')
+        .optional(),
+    ).default('^https://[a-z0-9-]+\\.oliveratech\\.pages\\.dev$'),
+    PUBLIC_STATUS_RATE_LIMIT_PER_MINUTE: int(30, 1, 10_000),
+    /** Use the last X-Forwarded-For address (appended by our proxy) for the public IP rate limit. */
+    TRUST_PROXY: bool.default(false),
+    VOICE_MONTHLY_CAP_MINUTES: int(120, 0, 1_000_000),
+    VOICE_MAX_CALL_SECONDS: int(480, 30, 7200),
+    VOICE_WARN_AT_SECONDS: int(420, 10, 7200),
+    CHAT_MAX_SESSION_SECONDS: int(1200, 60, 14_400),
+    VOICE_INACTIVITY_SECONDS: int(45, 5, 3600),
+    CHAT_INACTIVITY_SECONDS: int(300, 10, 7200),
+    VOICE_CALLS_PER_SUBJECT_PER_DAY: int(3, 0, 1000),
+    /** Manual kill switch for web voice (chat continues). */
+    VOICE_FORCE_OFF: bool.default(false),
   })
   .superRefine((c, ctx) => {
     const req = (cond: boolean, path: string, message: string) => {
@@ -204,6 +252,24 @@ const schema = z
         'POSTHOG_API_KEY and POSTHOG_HOST must be set together (or both left unset to disable analytics)',
       );
     }
+    if (c.ELEVENLABS_ENABLED) {
+      req(
+        !!c.ELEVENLABS_WEBHOOK_SECRET,
+        'ELEVENLABS_WEBHOOK_SECRET',
+        'required when ELEVENLABS_ENABLED=true',
+      );
+      req(c.ELEVENLABS_AGENT_IDS.length > 0, 'ELEVENLABS_AGENT_IDS', 'required when ELEVENLABS_ENABLED=true');
+      req(
+        !!(c.WEB_SUBJECT_PEPPER ?? c.ANALYTICS_PSEUDONYM_KEY),
+        'WEB_SUBJECT_PEPPER',
+        'required when ELEVENLABS_ENABLED=true (or set ANALYTICS_PSEUDONYM_KEY)',
+      );
+    }
+    req(
+      c.VOICE_WARN_AT_SECONDS < c.VOICE_MAX_CALL_SECONDS,
+      'VOICE_WARN_AT_SECONDS',
+      'must be lower than VOICE_MAX_CALL_SECONDS',
+    );
     if (c.STORAGE === 'postgres')
       req(
         c.EMBEDDINGS_DIM === 256,
