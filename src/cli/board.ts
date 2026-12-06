@@ -22,11 +22,12 @@ import { bootstrap, print, requireBoardCredential, runCli } from './common.js';
  *   pnpm board export-subject <leadId>
  *   pnpm board erase-subject <leadId>
  *   pnpm board kaia-pay-webhook-help          # how ops registers the webhook (no network call)
+ *   pnpm board whatsapp-usage [YYYY-MM]       # service/template messages this month (UTC) vs free tier
  */
 const HELP = `Usage: pnpm board <command> [args]
 Commands: approve-draft, reject-draft, list-drafts, list-tasks, resolve-task, resolve-case, release-order, cancel-order,
           create-agent, deactivate-agent, load-prices, ledger-reverse, export-subject, erase-subject,
-          kaia-pay-webhook-help`;
+          kaia-pay-webhook-help, whatsapp-usage`;
 
 const WEBHOOK_HELP = `Kaia Pay webhook registration (ops/owner only, never agents) — contract provisional, TODO-sync-with-kaia-pay.
 
@@ -112,6 +113,17 @@ runCli(async () => {
         );
       case 'export-subject':
         return print(await s.privacy.exportSubject(arg(0, 'leadId')));
+      case 'whatsapp-usage': {
+        if (!s.whatsapp) throw new Error('WhatsApp channel is not enabled (WHATSAPP_ENABLED=false)');
+        const month = args[0] ?? new Date().toISOString().slice(0, 7);
+        if (!/^\d{4}-\d{2}$/.test(month)) throw new Error('month must be YYYY-MM');
+        const u = await s.whatsapp.outbound.usage(month);
+        return print({
+          ...u,
+          status:
+            u.serviceSent >= u.freeServiceMonthly ? 'EXCEEDED' : u.serviceSent >= u.warnAt ? 'WARNING' : 'ok',
+        });
+      }
       case 'erase-subject':
         return print(await s.privacy.eraseSubject(arg(0, 'leadId')));
       default:

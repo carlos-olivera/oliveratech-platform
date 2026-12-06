@@ -1,0 +1,181 @@
+# Channel: WhatsApp Cloud API (direct)
+
+Direct integration with Meta's **WhatsApp Cloud API**: no Twilio, no BSP. Inbound messages arrive on a
+signed webhook, a deterministic bridge (`channel_gateway`, code and not an LLM) records them, and
+the attention agent answers through MCP. Every outbound message goes through the send policy.
+
+```mermaid
+flowchart LR
+  WA[Meta WhatsApp Cloud API] -- signed webhook --> WH[/GET+POST WHATSAPP_WEBHOOK_PATH/]
+  WH -- verify X-Hub-Signature-256, store --> EV[(whatsapp_events)]
+  EV -- async worker --> GW[ChannelGatewayService<br/>deterministic]
+  GW --> CRM[(leads · threads · interactions)]
+  GW --> Q[(channel_work_items)]
+  AT[attention agent] -- MCP: list_pending_conversations / read_conversation --> Q
+  AT -- MCP: send_message --> POL[send policy] --> OUT[WhatsAppOutbound] -- Graph API --> WA
+  POL -- draft_for_approval --> BOARD[board CLI]
+```
+
+The channel is **off by default** (`WHATSAPP_ENABLED=false`). When it is off, the webhook route does not
+exist (404) and nothing is sent over WhatsApp.
+
+## 1. Setup in Meta
+
+1. Create a Meta app of type _Business_ with the **WhatsApp** product, linked to your WhatsApp Business
+   Account (WABA). Add the business phone number to the WABA and verify it. A number used with the
+   Cloud API cannot be active in the WhatsApp or WhatsApp Business mobile apps.
+2. Create a **system user** with a permanent token that has `whatsapp_business_messaging` and
+   `whatsapp_business_management` for the WABA. This is `WHATSAPP_ACCESS_TOKEN`.
+3. Copy the **phone number id** (`WHATSAPP_PHONE_NUMBER_ID`) and the **WABA id** (`WHATSAPP_WABA_ID`)
+   from WhatsApp Manager / the app's _API setup_ page, and the **App Secret** (`WHATSAPP_APP_SECRET`)
+   from _App settings → Basic_.
+4. Choose a long random **verify token** (`WHATSAPP_VERIFY_TOKEN`, ≥ 16 characters), for example
+   `openssl rand -hex 24`.
+5. Deploy with the variables below, then under _WhatsApp → Configuration → Webhook_ set:
+   - **Callback URL:** `https://<public-host><WHATSAPP_WEBHOOK_PATH>` (default
+     `https://<public-host>/webhooks/whatsapp`)
+   - **Verify token:** the value of `WHATSAPP_VERIFY_TOKEN`
+
+   Meta calls `GET …?hub.mode=subscribe&hub.verify_token=…&hub.challenge=…`. The server echoes the
+   challenge (`200 text/plain`) only if the token matches; otherwise it returns `403`.
+
+6. **Subscribe the `messages` field** of the WABA webhook. It carries both inbound messages and
+   delivery statuses.
+7. Register the **utility** templates in §4 (category _Utility_, never _Marketing_) and wait for approval.
+8. Test first with Meta's test number. Use only fictitious numbers in tests, logs and tickets
+   (e.g. `+1 555 000 1111`).
+
+## 2. Environment
+
+| Variable                        | Default              | Notes                                                                    |
+| ------------------------------- | -------------------- | ------------------------------------------------------------------------ |
+| `WHATSAPP_ENABLED`              | `false`              | `true` requires every secret/id below; boot fails if one is missing      |
+| `WHATSAPP_WEBHOOK_PATH`         | `/webhooks/whatsapp` | must differ from `/mcp`, `/healthz` and `WEBHOOK_PATH`                   |
+| `WHATSAPP_VERIFY_TOKEN`         | —                    | secret, ≥ 16 chars, GET handshake                                        |
+| `WHATSAPP_APP_SECRET`           | —                    | secret, HMAC key for `X-Hub-Signature-256`                               |
+| `WHATSAPP_ACCESS_TOKEN`         | —                    | secret, system-user token for the Graph API                              |
+| `WHATSAPP_PHONE_NUMBER_ID`      | —                    | numeric; batches for other numbers are ignored                           |
+| `WHATSAPP_WABA_ID`              | —                    | numeric; required for completeness and operations (not used per request) |
+| `WHATSAPP_GRAPH_VERSION`        | `v27.0`              | Graph API version (`vNN.0`); v27.0 was current on 2026-12-05             |
+| `WHATSAPP_GRAPH_TIMEOUT_MS`     | `10000`              | per request, 1000–30000                                                  |
+| `WHATSAPP_TEMPLATE_LANGUAGE`    | `es`                 | language code of the registered templates                                |
+| `WHATSAPP_MAX_BODY_BYTES`       | `262144`             | webhook body limit (413 above it)                                        |
+| `WHATSAPP_FREE_SERVICE_MONTHLY` | `1000`               | free service messages per calendar month                                 |
+| `WHATSAPP_FREE_SERVICE_WARN_AT` | `800`                | warning threshold (≤ monthly)                                            |
+
+Keep secrets in the host's secret store. The token and the recipients' numbers are never logged.
+
+## 3. Inbound processing
+
+- **Signature first.** `POST` reads the raw body (bounded), verifies
+  `X-Hub-Signature-256: sha256=<HMAC-SHA256(app secret, raw body)>` in constant time and returns `401`
+  if the header is missing or wrong. JSON is parsed only after that. There is no bypass, even in
+  development.
+- **Persist, then process.** The verified delivery is minimized (WhatsApp id, message id, type,
+  timestamp, text for text-like types; no profile name, captions or media ids) and stored in
+  `whatsapp_events` (`event_key` = sha256 of the body, so Meta retries are acknowledged with `200` and
+  not stored twice) **before** the `200` response. An in-process worker drains the table (kicked on each
+  event and every 30 s), so a crash after the `200` does not lose the event. Once processed (or failed
+  5 times, with a `channel_alert` board task) the stored data is cleared.
+- **Per message (deduplicated by `wamid`):** the bridge finds or creates the lead by WhatsApp id
+  (stored as an E.164 handle, PII), reuses or opens the customer-initiated WhatsApp thread, records a
+  **verified** inbound interaction, moves the thread's `last_inbound_at` forward to the message's own
+  timestamp (this opens or refreshes the 24 h window) and opens or refreshes the thread's work item for
+  the attention agent.
+- **Non-text messages** (voice notes/audio, image, video, document, sticker, location, contacts, …) are
+  recorded as their type only; media is not downloaded. The bridge replies with the fixed text
+  `UNSUPPORTED_INBOUND_REPLY` (`src/domain/whatsapp.ts`), at most once per thread every 10 minutes:
+
+  > Por ahora solo leemos texto; para hablar por voz usa el chat de la web.
+
+  Reactions and system notices are recorded silently. They get no reply and no work item, and they do
+  not open the window.
+
+- **Nothing from WhatsApp can confirm a payment.** A screenshot, image or text such as "ya pagué" is
+  stored as conversation data only. Orders become paid only through the verified payment-provider
+  webhook. A test asserts this, and a static test asserts that the WhatsApp code never touches order
+  state, charges, payment events or the ledger.
+
+## 4. Sending
+
+Agents reply with `send_message` (`kind: reply`, `thread_id`). The send policy decides first, then
+`WhatsAppOutbound` enforces the channel rules again at delivery time:
+
+| Situation                                                     | Result                                                                                      |
+| ------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
+| Reply inside the 24 h window, customer thread, nothing risky  | `auto`, sent as free text                                                                   |
+| Free text when the window is closed (or there is no inbound)  | `never` (`channel_free_text_outside_service_window`), no API call                           |
+| Transactional template (`template_id`), inside or outside     | `auto` as a WhatsApp utility template if the thread is customer-initiated or opted in       |
+| Free text with amounts, money/legal matters, new conditions … | `draft_for_approval` → `pnpm board approve-draft` (re-checked: window still has to be open) |
+| Any `marketing` message                                       | `never` (`channel_marketing_not_allowed`)                                                   |
+
+The 24 h window is Meta's customer service window, counted from the timestamp of the customer's
+latest message (`window_open` / `window_expires_at` in the MCP tools). There are **no marketing
+templates**. The adapter refuses any template whose category is not `utility`, and a status webhook
+billed as `marketing` (Meta recategorized a template) opens a `channel_alert` board task.
+
+Templates (register them in WhatsApp Manager with these names, category **Utility**, language
+`WHATSAPP_TEMPLATE_LANGUAGE`). Body parameters are filled by code, in this order:
+
+| Template            | `{{1}}`  | `{{2}}`            | `{{3}}`         | `{{4}}`     | `{{5}}`  |
+| ------------------- | -------- | ------------------ | --------------- | ----------- | -------- |
+| `quote_summary`     | quote id | product × quantity | total (by code) | valid until | policies |
+| `charge_qr_link`    | amount   | QR link (provider) | reference       | expires at  |          |
+| `quote_reminder`    | quote id | valid until        |                 |             |          |
+| `payment_confirmed` | order id |                    |                 |             |          |
+| `purchase_details`  | order id | product × quantity | order state     |             |          |
+
+The Graph API call is `POST https://graph.facebook.com/<WHATSAPP_GRAPH_VERSION>/<WHATSAPP_PHONE_NUMBER_ID>/messages`
+with `Authorization: Bearer <WHATSAPP_ACCESS_TOKEN>` and a timeout. Failures are not retried
+automatically. The outbox message becomes `failed` and the delivery record keeps Meta's error code.
+
+## 5. Delivery statuses
+
+Status webhooks (`sent`, `delivered`, `read`, `failed`) update the outbound record in
+`whatsapp_messages`: latest status (monotonic; `failed` is terminal), Meta error code/title, pricing
+category and billable flag. A `failed` status opens a `channel_alert` board task. Statuses for unknown
+message ids are ignored.
+
+## 6. Monthly service-message counter
+
+Every free-form message accepted by the Graph API increments `whatsapp_usage_monthly.service_sent`
+for the current calendar month **in UTC** (Meta reports usage in UTC; for America/La_Paz this shifts
+the boundary by four hours). Templates are counted separately. When the count reaches
+`WHATSAPP_FREE_SERVICE_WARN_AT` (and again at `WHATSAPP_FREE_SERVICE_MONTHLY`), the server logs a
+warning and opens a `channel_alert` board task, once per month. The task is visible in
+`pnpm board list-tasks` and to the finance supervisor via `list_board_tasks`. Current figures:
+
+```bash
+pnpm board whatsapp-usage            # this month
+pnpm board whatsapp-usage 2026-12
+```
+
+## 7. MCP tools (role `attention`, deny-by-default for every other role)
+
+| Tool                         | Purpose                                                                       |
+| ---------------------------- | ----------------------------------------------------------------------------- |
+| `list_pending_conversations` | open WhatsApp work items, oldest first, with window status (no phone numbers) |
+| `read_conversation`          | messages of a thread (customer text is data), delivery status, window status  |
+| `send_message`               | existing tool: reply in the thread (send policy → sent, draft or blocked)     |
+| `mark_conversation_handled`  | close the work item after replying or escalating                              |
+
+## 8. Privacy and security
+
+- The WhatsApp id/phone is stored only as the lead's contact handle (PII, never logged, never returned
+  by MCP tools). The profile name is not stored. Message ids (`wamid`) are not logged because they
+  encode the number.
+- `pnpm board erase-subject` and the retention purge also delete the subject's `whatsapp_messages`,
+  `channel_work_items` and any not-yet-processed `whatsapp_events` mentioning their WhatsApp id;
+  `export-subject` includes them.
+- Signature verification uses constant-time comparison; the verify token is compared in constant time
+  too. Missing configuration → boot fails (enabled) or the route does not exist (disabled).
+- See [threat-model.md](threat-model.md) §15 and [../PRIVACY.md](../PRIVACY.md).
+
+## 9. Known limitations / TODO
+
+- No media download or transcription (voice notes get the fixed reply).
+- No case-follow-up template for human answers after 24 h yet; use an existing utility template or
+  escalate.
+- Meta's business-scoped user ids (if a webhook omits `from`) are not handled yet; such messages are
+  dropped by the parser.
+- A single business phone number per deployment.

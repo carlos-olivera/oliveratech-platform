@@ -11,6 +11,8 @@ export interface HttpOptions {
   mcpMaxBodyBytes: number;
   webhookMaxBodyBytes: number;
   webhookPath: string;
+  /** WhatsApp Cloud API webhook; null/absent = channel disabled (route does not exist → 404). */
+  whatsapp?: { path: string; maxBodyBytes: number } | null;
 }
 
 class BodyTooLarge extends Error {}
@@ -122,6 +124,47 @@ export function createHttpServer(deps: {
     if (!r.duplicate) services.paymentEvents.kick();
   }
 
+  async function handleWhatsApp(req: IncomingMessage, res: ServerResponse, url: URL) {
+    const wa = services.whatsapp;
+    if (!wa) return json(res, 404, { error: 'not_found' });
+    if (req.method === 'GET') {
+      // Meta subscription handshake: echo hub.challenge only for the right verify token.
+      const challenge = url.searchParams.get('hub.challenge');
+      const ok = wa.gateway.verifySubscription(
+        url.searchParams.get('hub.mode'),
+        url.searchParams.get('hub.verify_token'),
+      );
+      if (!ok || !challenge || challenge.length > 200 || !/^[A-Za-z0-9_-]+$/.test(challenge)) {
+        logger.warn('whatsapp webhook verification refused');
+        return json(res, 403, { error: 'forbidden' });
+      }
+      res.writeHead(200, {
+        'content-type': 'text/plain; charset=utf-8',
+        'x-content-type-options': 'nosniff',
+        'cache-control': 'no-store',
+      });
+      res.end(challenge);
+      return;
+    }
+    if (req.method !== 'POST') return json(res, 405, { error: 'method_not_allowed' }, { allow: 'GET, POST' });
+    let raw: Buffer;
+    try {
+      raw = await readRawBody(req, options.whatsapp?.maxBodyBytes ?? options.webhookMaxBodyBytes);
+    } catch (e) {
+      return json(res, e instanceof BodyTooLarge ? 413 : 400, { error: 'bad_request' });
+    }
+    // Signature first (over the raw bytes); JSON is parsed only after it verifies. Then persist and
+    // answer fast; processing happens asynchronously.
+    const r = await wa.gateway.ingest({
+      rawBody: raw,
+      signature: req.headers['x-hub-signature-256'],
+      receivedAt: services.ctx.clock.now(),
+    });
+    if (r.status !== 200) return json(res, r.status, { ok: false });
+    json(res, 200, { ok: true });
+    if (!r.duplicate) wa.gateway.kick();
+  }
+
   return createServer((req, res) => {
     const url = new URL(req.url ?? '/', 'http://localhost');
     const route = url.pathname;
@@ -129,6 +172,7 @@ export function createHttpServer(deps: {
       if (route === '/healthz') return json(res, 200, { ok: true });
       if (route === '/mcp') return handleMcp(req, res);
       if (route === options.webhookPath) return handleWebhook(req, res);
+      if (options.whatsapp && route === options.whatsapp.path) return handleWhatsApp(req, res, url);
       return json(res, 404, { error: 'not_found' });
     };
     run().catch((err: unknown) => {

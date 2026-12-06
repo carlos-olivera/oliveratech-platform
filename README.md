@@ -95,6 +95,7 @@ valor inválido detiene el proceso. La lista completa con comentarios está en `
 | Límites            | `RATE_LIMIT_PER_MINUTE`, `MCP_MAX_BODY_BYTES`, `WEBHOOK_MAX_BODY_BYTES`                                                                                                                                                                                                                     | por agente / por petición                                                                                                                                                        |
 | KB                 | `KB_MIN_CONFIDENCE`, `KB_REQUIRED_POLICY_KEYS`, `KB_SEED_EXAMPLES`, `EMBEDDINGS_PROVIDER`, `EMBEDDINGS_BASE_URL`, `EMBEDDINGS_API_KEY`, `EMBEDDINGS_MODEL`, `EMBEDDINGS_DIM`                                                                                                                | con Postgres `EMBEDDINGS_DIM` debe ser 256; `KB_MIN_CONFIDENCE` (0.30 por defecto) está ajustado al embedder local por hashing — reajústelo al usar un modelo de embeddings real |
 | Productos          | `DNS_RESOLVER` (`node`\|`offline`), `WORKSPACE_EXISTING_TENANT_MX_SUFFIXES`                                                                                                                                                                                                                 |                                                                                                                                                                                  |
+| WhatsApp           | `WHATSAPP_ENABLED`, `WHATSAPP_WEBHOOK_PATH`, `WHATSAPP_VERIFY_TOKEN`, `WHATSAPP_APP_SECRET`, `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_WABA_ID`, `WHATSAPP_GRAPH_VERSION`, `WHATSAPP_FREE_SERVICE_MONTHLY`, `WHATSAPP_FREE_SERVICE_WARN_AT`                            | desactivado por defecto; activado exige todos los secretos. Ver [docs/whatsapp.md](docs/whatsapp.md)                                                                             |
 | CLI del directorio | `BOARD_TOKEN`, `BOARD_TOKEN_SHA256`, `BOARD_ACTOR`                                                                                                                                                                                                                                          | sólo para `pnpm board`                                                                                                                                                           |
 
 Tabla completa y reglas de arranque: [docs/deployment.md](docs/deployment.md).
@@ -142,6 +143,7 @@ Requiere `BOARD_TOKEN` (secreto del operador) cuyo SHA-256 coincida con `BOARD_T
 | `pnpm board ledger-reverse <entryId> <reason…>`                                     | Asiento de reversión (el original nunca se modifica)                                  |
 | `pnpm board export-subject <leadId>` / `erase-subject <leadId>`                     | Derechos del titular de datos                                                         |
 | `pnpm board kaia-pay-webhook-help`                                                  | Cómo registra el webhook el propietario (sin llamadas de red)                         |
+| `pnpm board whatsapp-usage [YYYY-MM]`                                               | Mensajes de servicio de WhatsApp del mes (UTC) frente al cupo gratuito                |
 
 ### Seguridad
 
@@ -150,6 +152,9 @@ Requiere `BOARD_TOKEN` (secreto del operador) cuyo SHA-256 coincida con `BOARD_T
   prohibidas y una prueba lo verifica.
 - Sólo un webhook `charge.paid` verificado (HMAC-SHA256, tolerancia de 5 minutos, deduplicación por `evt_…`)
   puede marcar un pedido como pagado. Las capturas de pantalla nunca son prueba de pago.
+- WhatsApp (Cloud API directa, [docs/whatsapp.md](docs/whatsapp.md)): webhook con firma `X-Hub-Signature-256`
+  obligatoria; texto libre sólo dentro de la ventana de 24 h, fuera de ella sólo plantillas de utilidad; nunca
+  marketing. Ningún contenido de WhatsApp (imagen, captura, texto) confirma un pago.
 - Los registros pasan por redacción obligatoria de PII y secretos.
 - Reporte vulnerabilidades sólo por _GitHub private vulnerability reporting_: ver [SECURITY.md](SECURITY.md).
 
@@ -267,6 +272,7 @@ variable with comments. Summary:
 | Business rules | `QUOTE_VALIDITY_HOURS`, `CAP_MAX_QUANTITY`, `CAP_MAX_AMOUNT_MINOR`, `REPLY_WINDOW_HOURS`, `PROVIDER_LIMITS_CACHE_SECONDS`, `RETENTION_DAYS`, `DEFAULT_LOCALE`                                                                                                                               | amounts in minor units                                                                                                                                                       |
 | Limits         | `RATE_LIMIT_PER_MINUTE`, `MCP_MAX_BODY_BYTES`, `WEBHOOK_MAX_BODY_BYTES`                                                                                                                                                                                                                     | per agent / per request                                                                                                                                                      |
 | Knowledge base | `KB_MIN_CONFIDENCE`, `KB_REQUIRED_POLICY_KEYS`, `KB_SEED_EXAMPLES`, `EMBEDDINGS_PROVIDER`, `EMBEDDINGS_BASE_URL`, `EMBEDDINGS_API_KEY`, `EMBEDDINGS_MODEL`, `EMBEDDINGS_DIM`                                                                                                                | with Postgres `EMBEDDINGS_DIM` must be 256; `KB_MIN_CONFIDENCE` (default 0.30) is tuned for the local hashing embedder — re-tune it when switching to a real embedding model |
+| WhatsApp       | `WHATSAPP_ENABLED`, `WHATSAPP_WEBHOOK_PATH`, `WHATSAPP_VERIFY_TOKEN`, `WHATSAPP_APP_SECRET`, `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_WABA_ID`, `WHATSAPP_GRAPH_VERSION`, `WHATSAPP_FREE_SERVICE_MONTHLY`, `WHATSAPP_FREE_SERVICE_WARN_AT`                            | off by default; when on, every secret is required. See [docs/whatsapp.md](docs/whatsapp.md)                                                                                  |
 | Products       | `DNS_RESOLVER` (`node`\|`offline`), `WORKSPACE_EXISTING_TENANT_MX_SUFFIXES`                                                                                                                                                                                                                 |                                                                                                                                                                              |
 | Board CLI      | `BOARD_TOKEN`, `BOARD_TOKEN_SHA256`, `BOARD_ACTOR`                                                                                                                                                                                                                                          | only read by `pnpm board`                                                                                                                                                    |
 
@@ -302,39 +308,42 @@ Deny by default: a tool not granted to a role is neither listed nor callable, an
 authorization on every call. All input schemas are strict (unknown keys rejected). Source of truth:
 `src/mcp/tools.ts` and `src/mcp/roles.ts`.
 
-| Tool                        | Roles                                                  | Read-only |
-| --------------------------- | ------------------------------------------------------ | --------- |
-| `get_lead`                  | attention, sales, support, marketing                   | yes       |
-| `upsert_lead`               | attention, sales, marketing, channel_gateway           | no        |
-| `record_consent`            | attention, sales, marketing, channel_gateway¹          | no        |
-| `move_lead_stage`           | sales                                                  | no        |
-| `log_interaction`           | attention, sales, support, marketing, channel_gateway¹ | no        |
-| `schedule_follow_up`        | attention, sales, support                              | no        |
-| `search_knowledge`          | attention, sales, support, marketing, ceo, qa          | yes       |
-| `get_policy`                | attention, sales, support, marketing, ceo, qa          | yes       |
-| `get_prices`                | attention, sales, support, marketing, ceo, qa          | yes       |
-| `check_eligibility`         | attention, sales                                       | yes       |
-| `create_quote`              | sales                                                  | no        |
-| `get_quote`                 | sales, finance_supervisor, ceo, qa                     | yes       |
-| `accept_quote_terms`        | sales                                                  | no        |
-| `issue_charge`              | sales                                                  | no        |
-| `get_order_status`          | attention, sales, support, finance_supervisor, ceo, qa | yes       |
-| `get_order`                 | support, finance_supervisor, ceo                       | yes       |
-| `confirm_provisioning_data` | sales, support                                         | no        |
-| `open_case`                 | attention, support                                     | no        |
-| `update_case`               | support (not `resolved` for billing/refund/legal)      | no        |
-| `escalate_to_human`         | attention, sales, support, finance_supervisor, ceo     | no        |
-| `send_message`              | attention, sales, support, marketing                   | no        |
-| `get_ledger_summary`        | finance_supervisor, ceo                                | yes       |
-| `get_settlement_info`       | finance_supervisor                                     | yes       |
-| `list_board_tasks`          | finance_supervisor, ceo                                | yes       |
+| Tool                         | Roles                                                  | Read-only |
+| ---------------------------- | ------------------------------------------------------ | --------- |
+| `get_lead`                   | attention, sales, support, marketing                   | yes       |
+| `upsert_lead`                | attention, sales, marketing, channel_gateway           | no        |
+| `record_consent`             | attention, sales, marketing, channel_gateway¹          | no        |
+| `move_lead_stage`            | sales                                                  | no        |
+| `log_interaction`            | attention, sales, support, marketing, channel_gateway¹ | no        |
+| `schedule_follow_up`         | attention, sales, support                              | no        |
+| `search_knowledge`           | attention, sales, support, marketing, ceo, qa          | yes       |
+| `get_policy`                 | attention, sales, support, marketing, ceo, qa          | yes       |
+| `get_prices`                 | attention, sales, support, marketing, ceo, qa          | yes       |
+| `check_eligibility`          | attention, sales                                       | yes       |
+| `create_quote`               | sales                                                  | no        |
+| `get_quote`                  | sales, finance_supervisor, ceo, qa                     | yes       |
+| `accept_quote_terms`         | sales                                                  | no        |
+| `issue_charge`               | sales                                                  | no        |
+| `get_order_status`           | attention, sales, support, finance_supervisor, ceo, qa | yes       |
+| `get_order`                  | support, finance_supervisor, ceo                       | yes       |
+| `confirm_provisioning_data`  | sales, support                                         | no        |
+| `open_case`                  | attention, support                                     | no        |
+| `update_case`                | support (not `resolved` for billing/refund/legal)      | no        |
+| `escalate_to_human`          | attention, sales, support, finance_supervisor, ceo     | no        |
+| `send_message`               | attention, sales, support, marketing                   | no        |
+| `list_pending_conversations` | attention                                              | yes       |
+| `read_conversation`          | attention                                              | yes       |
+| `mark_conversation_handled`  | attention                                              | no        |
+| `get_ledger_summary`         | finance_supervisor, ceo                                | yes       |
+| `get_settlement_info`        | finance_supervisor                                     | yes       |
+| `list_board_tasks`           | finance_supervisor, ceo                                | yes       |
 
 ¹ `channel_gateway` is not an LLM agent: it is the deterministic channel bridge (e.g. the WhatsApp/web-chat
 webhook receiver). Only inbound messages it logs are `verified`; only verified inbound messages open
 customer threads / reply windows (needed for `auto` replies) and serve as evidence for consent grants
 recorded by LLM agents. Inbound text logged by an LLM agent is kept as a note but unlocks nothing.
 
-Agent system-prompt templates: [docs/agents/](docs/agents/). Channel notes: [docs/channels/elevenlabs.md](docs/channels/elevenlabs.md).
+Agent system-prompt templates: [docs/agents/](docs/agents/). Channel notes: [docs/channels/elevenlabs.md](docs/channels/elevenlabs.md), [docs/whatsapp.md](docs/whatsapp.md).
 
 ### Board CLI
 
@@ -353,6 +362,7 @@ actor in records.
 | `pnpm board ledger-reverse <entryId> <reason…>`                                     | Append a reversal entry (the original is never modified)                         |
 | `pnpm board export-subject <leadId>` / `erase-subject <leadId>`                     | Data-subject rights                                                              |
 | `pnpm board kaia-pay-webhook-help`                                                  | How the owner registers the provider webhook (no network call)                   |
+| `pnpm board whatsapp-usage [YYYY-MM]`                                               | WhatsApp service messages this month (UTC) vs the free allowance                 |
 
 Other CLIs: `pnpm migrate`, `pnpm kb:lint`, `pnpm kb:sync`, `pnpm privacy:purge` — see
 [docs/knowledge-base.md](docs/knowledge-base.md) and [docs/deployment.md](docs/deployment.md).

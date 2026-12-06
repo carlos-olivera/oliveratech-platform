@@ -6,6 +6,7 @@ import { presentCharge } from './charge-service.js';
 import { type AppContext, createBoardTask } from './context.js';
 import type { CrmService } from './crm-service.js';
 import { isOrderPaid } from './orders.js';
+import type { WhatsAppOutbound } from './whatsapp-outbound.js';
 
 export interface SendMessageInput {
   leadId: string;
@@ -17,7 +18,17 @@ export interface SendMessageInput {
   body: string | null;
   declaresNewCondition: boolean;
   agentId: string;
+  /** Internal marker for automatic messages (e.g. the fixed unsupported-type notice); never from MCP. */
+  purpose?: string | null;
 }
+
+interface RenderedTemplate {
+  body: string;
+  /** Values for channel templates with positional parameters (WhatsApp {{1}}..{{n}}), in order. */
+  params: string[];
+}
+
+type DeliveryOutcome = { status: 'sent' } | { status: 'failed'; failure: string };
 
 /**
  * Every outbound message goes through the send policy. Templates are rendered by code from data
@@ -27,9 +38,14 @@ export class MessagingService {
   constructor(
     private readonly ctx: AppContext,
     private readonly crm: CrmService,
+    private readonly whatsapp: WhatsAppOutbound | null = null,
   ) {}
 
-  private async renderTemplate(templateId: TransactionalTemplate, order: Order, lead: Lead): Promise<string> {
+  private async renderTemplate(
+    templateId: TransactionalTemplate,
+    order: Order,
+    lead: Lead,
+  ): Promise<RenderedTemplate> {
     const { repos } = this.ctx;
     const quote = order.currentQuoteId ? await repos.quotes.get(order.currentQuoteId) : null;
     const charge = quote ? await repos.charges.getByQuote(quote.id) : null;
@@ -38,9 +54,12 @@ export class MessagingService {
       case 'quote_summary': {
         if (!quote) throw new DomainError('invalid_input', 'Order has no quote');
         const policies = quote.policyRefs.map((p) => `${p.docId} v${p.version}`).join(', ');
-        return es
+        const item = `${order.productType}/${order.sku} × ${quote.quantity}`;
+        const params = [quote.id, item, formatMoney(quote), quote.validUntil.toISOString(), policies];
+        const body = es
           ? `Cotización ${quote.id}: ${order.productType}/${order.sku} × ${quote.quantity}${quote.termMonths ? ` (${quote.termMonths} meses)` : ''}. Total: ${formatMoney(quote)}. Válida hasta ${quote.validUntil.toISOString()}. Condiciones aplicables: ${policies}.`
           : `Quote ${quote.id}: ${order.productType}/${order.sku} × ${quote.quantity}${quote.termMonths ? ` (${quote.termMonths} months)` : ''}. Total: ${formatMoney(quote)}. Valid until ${quote.validUntil.toISOString()}. Applicable conditions: ${policies}.`;
+        return { body, params };
       }
       case 'charge_qr_link': {
         if (!charge || charge.status !== 'qr_issued' || order.state !== 'charge_issued')
@@ -56,24 +75,40 @@ export class MessagingService {
         const c = presentCharge(charge);
         const link = c.qr_page_url ?? c.qr_image_url;
         if (!link) throw new DomainError('invalid_input', 'Provider returned no QR link for this charge');
-        return es
+        const body = es
           ? `Para pagar ${c.display}, abre tu QR: ${link} (referencia ${c.provider_reference}, vence ${c.expires_at}).`
           : `To pay ${c.display}, open your QR: ${link} (reference ${c.provider_reference}, expires ${c.expires_at}).`;
+        return {
+          body,
+          params: [c.display, link, String(c.provider_reference ?? ''), String(c.expires_at ?? '')],
+        };
       }
       case 'quote_reminder': {
         if (!quote) throw new DomainError('invalid_input', 'Order has no quote');
-        return es
-          ? `Recordatorio: tu cotización ${quote.id} vence el ${quote.validUntil.toISOString()}.`
-          : `Reminder: your quote ${quote.id} expires on ${quote.validUntil.toISOString()}.`;
+        const until = quote.validUntil.toISOString();
+        return {
+          body: es
+            ? `Recordatorio: tu cotización ${quote.id} vence el ${until}.`
+            : `Reminder: your quote ${quote.id} expires on ${until}.`,
+          params: [quote.id, until],
+        };
       }
       case 'payment_confirmed':
-        return es
-          ? `Pago confirmado para tu pedido ${order.id}. Te avisaremos cuando el servicio esté listo.`
-          : `Payment confirmed for your order ${order.id}. We will let you know when the service is ready.`;
-      case 'purchase_details':
-        return es
-          ? `Detalle de tu pedido ${order.id}: ${order.productType}/${order.sku} × ${order.quantity}. Estado: ${order.state}.`
-          : `Your order ${order.id}: ${order.productType}/${order.sku} × ${order.quantity}. Status: ${order.state}.`;
+        return {
+          body: es
+            ? `Pago confirmado para tu pedido ${order.id}. Te avisaremos cuando el servicio esté listo.`
+            : `Payment confirmed for your order ${order.id}. We will let you know when the service is ready.`,
+          params: [order.id],
+        };
+      case 'purchase_details': {
+        const item = `${order.productType}/${order.sku} × ${order.quantity}`;
+        return {
+          body: es
+            ? `Detalle de tu pedido ${order.id}: ${item}. Estado: ${order.state}.`
+            : `Your order ${order.id}: ${item}. Status: ${order.state}.`,
+          params: [order.id, item, order.state],
+        };
+      }
     }
   }
 
@@ -82,6 +117,8 @@ export class MessagingService {
     band: SendDecision['band'];
     reasons: string[];
     status: OutboxMessage['status'];
+    /** Set when the channel refused or could not deliver an approved message. */
+    failure?: string;
   }> {
     const { repos, clock, ids } = this.ctx;
     const lead = await this.crm.requireLead(input.leadId);
@@ -98,11 +135,12 @@ export class MessagingService {
     if (input.templateId && !order) throw new DomainError('invalid_input', 'Templates require orderId');
     const body =
       input.templateId && order
-        ? await this.renderTemplate(input.templateId, order, lead)
+        ? (await this.renderTemplate(input.templateId, order, lead)).body
         : (input.body ?? '').trim();
     if (!body) throw new DomainError('invalid_input', 'Message body is empty');
 
     const openCases = await repos.cases.listOpenForLead(lead.id);
+    const channel = thread?.channel ?? lead.contactChannel;
     const decision = decideSend({
       kind: input.kind,
       templateId: input.templateId,
@@ -116,12 +154,13 @@ export class MessagingService {
       declaresNewCondition: input.declaresNewCondition,
       now: clock.now(),
       replyWindowHours: this.ctx.rules.replyWindowHours,
+      channelRules: this.channelRulesFor(channel, thread),
     });
     const msg: OutboxMessage = {
       id: ids.next('msg'),
       leadId: lead.id,
       threadId: thread?.id ?? null,
-      channel: thread?.channel ?? lead.contactChannel,
+      channel,
       kind: input.kind,
       templateId: input.templateId,
       orderId: order?.id ?? null,
@@ -147,19 +186,58 @@ export class MessagingService {
       });
     }
     if (decision.band === 'auto') {
-      await this.deliver(msg, lead, 'system:send-policy');
-      msg.status = 'sent';
+      const outcome = await this.deliver(msg, lead, 'system:send-policy', input.purpose ?? null);
+      msg.status = outcome.status;
+      if (outcome.status === 'failed')
+        return {
+          messageId: msg.id,
+          band: decision.band,
+          reasons: decision.reasons,
+          status: msg.status,
+          failure: outcome.failure,
+        };
     }
     return { messageId: msg.id, band: decision.band, reasons: decision.reasons, status: msg.status };
   }
 
-  private async deliver(msg: OutboxMessage, lead: Lead, by: string) {
-    await this.ctx.channels.deliver({
-      channel: msg.channel,
-      to: lead.contactHandle ?? lead.id,
-      body: msg.body,
-      messageId: msg.id,
-    });
+  /** Channel constraints for the send policy; only channels with a real adapter have them. */
+  private channelRulesFor(channel: OutboxMessage['channel'], thread: Thread | null) {
+    return channel === 'whatsapp' && this.whatsapp ? this.whatsapp.channelRules(thread) : null;
+  }
+
+  private async deliver(
+    msg: OutboxMessage,
+    lead: Lead,
+    by: string,
+    purpose: string | null = null,
+  ): Promise<DeliveryOutcome> {
+    if (msg.channel === 'whatsapp' && this.whatsapp) {
+      const { repos } = this.ctx;
+      const thread = msg.threadId ? await repos.threads.get(msg.threadId) : null;
+      let templateParams: string[] | null = null;
+      try {
+        const order = msg.orderId ? await repos.orders.get(msg.orderId) : null;
+        if (msg.templateId && order)
+          templateParams = (await this.renderTemplate(msg.templateId as TransactionalTemplate, order, lead))
+            .params;
+      } catch (e) {
+        if (!(e instanceof DomainError)) throw e;
+        await repos.outbox.decide(msg.id, 'failed', by, this.ctx.clock.now());
+        return { status: 'failed', failure: e.code };
+      }
+      const r = await this.whatsapp.deliver({ msg, lead, thread, templateParams, purpose });
+      if (!r.ok) {
+        await repos.outbox.decide(msg.id, 'failed', by, this.ctx.clock.now());
+        return { status: 'failed', failure: r.reason };
+      }
+    } else {
+      await this.ctx.channels.deliver({
+        channel: msg.channel,
+        to: lead.contactHandle ?? lead.id,
+        body: msg.body,
+        messageId: msg.id,
+      });
+    }
     await this.ctx.repos.outbox.decide(msg.id, 'sent', by, this.ctx.clock.now());
     if (msg.threadId) {
       await this.ctx.repos.interactions.insert({
@@ -172,6 +250,7 @@ export class MessagingService {
         at: this.ctx.clock.now(),
       });
     }
+    return { status: 'sent' };
   }
 
   /**
@@ -199,14 +278,15 @@ export class MessagingService {
       declaresNewCondition: false,
       now: this.ctx.clock.now(),
       replyWindowHours: this.ctx.rules.replyWindowHours,
+      channelRules: this.channelRulesFor(msg.channel, thread),
     });
     if (recheck.band === 'never') {
       await repos.outbox.decide(msg.id, 'rejected', boardActor, this.ctx.clock.now());
       throw new DomainError('send_blocked', `Message can never be sent: ${recheck.reasons.join(',')}`);
     }
     await repos.outbox.decide(msg.id, 'approved', boardActor, this.ctx.clock.now());
-    await this.deliver(msg, lead, boardActor);
-    return { messageId: msg.id, status: 'sent' as const };
+    const outcome = await this.deliver(msg, lead, boardActor);
+    return { messageId: msg.id, ...outcome };
   }
 
   async rejectDraft(messageId: string, boardActor: string) {

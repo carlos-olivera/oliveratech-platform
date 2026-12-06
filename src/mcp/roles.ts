@@ -23,6 +23,10 @@ export const ROLE_TOOLS: Readonly<Record<AgentRole, readonly string[]>> = {
     'open_case',
     'escalate_to_human',
     'send_message',
+    // Channel work queue (WhatsApp): replies go through send_message (send policy).
+    'list_pending_conversations',
+    'read_conversation',
+    'mark_conversation_handled',
   ],
   sales: [
     ...CUSTOMER_FACING_READ,
