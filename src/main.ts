@@ -66,6 +66,14 @@ async function main() {
   services.paymentEvents.kick();
   services.whatsapp?.gateway.kick();
 
+  // Customer accounts: apply paid orders not applied yet (crash-safety net of the post-commit hook) and
+  // activate subscriptions of orders that became active. Idempotent.
+  const accountTimer = setInterval(() => {
+    services.accounts.sync().catch((err: unknown) => logger.warn('account sync failed', { err }));
+  }, 300_000);
+  accountTimer.unref();
+  services.accounts.sync().catch((err: unknown) => logger.warn('account sync failed', { err }));
+
   // Server-side abandonment events (read + dedupe-insert only), only when analytics is enabled.
   const sweepTimer = app.analytics.enabled
     ? setInterval(() => {
@@ -83,6 +91,7 @@ async function main() {
       paymentProvider: config.PAYMENT_PROVIDER,
       whatsapp: config.WHATSAPP_ENABLED,
       elevenlabs: config.ELEVENLABS_ENABLED,
+      accountPortal: config.ACCOUNT_PORTAL_ENABLED,
       analytics: app.analytics.enabled ? 'posthog' : 'disabled',
     });
   });
@@ -90,6 +99,7 @@ async function main() {
   const shutdown = () => {
     logger.info('shutting down');
     clearInterval(drainTimer);
+    clearInterval(accountTimer);
     if (sweepTimer) clearInterval(sweepTimer);
     server.close(() => {
       void app.close().then(() => process.exit(0));

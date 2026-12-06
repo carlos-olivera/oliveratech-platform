@@ -14,11 +14,15 @@ import {
 } from '../../src/adapters/payments/kaia-pay/webhook-verifier.js';
 import { EXAMPLE_KB_DIR, EXAMPLE_PRICE_TABLE } from '../../src/app.js';
 import {
+  type AccountSettings,
   type AppContext,
   type BusinessRules,
+  DEFAULT_ACCOUNT_SETTINGS,
   DEFAULT_WEB_SETTINGS,
   type WebAgentSettings,
 } from '../../src/application/context.js';
+import { MemoryEmailSender } from '../../src/adapters/email/index.js';
+import { MemoryDocumentStorage } from '../../src/adapters/storage/index.js';
 import { ElevenLabsWebhookVerifier, signElevenLabsPayload } from '../../src/adapters/elevenlabs/webhook.js';
 import type { ElevenLabsAccount } from '../../src/ports/web-agent.js';
 import type { VoiceLimits } from '../../src/domain/web-agent.js';
@@ -61,6 +65,10 @@ export const TEST_EL_SECRET_PREVIOUS = 'wsec_test_fixture_previous_secret_00';
 export const TEST_EL_AGENT_ID = 'agent_test_fixture_web';
 export const TEST_SUBJECT_PEPPER = 'fixture-subject-pepper-not-a-real-secret-000';
 
+/** Customer-portal fixtures (fictitious): server pepper and the portal origin. */
+export const TEST_AUTH_PEPPER = 'fixture-auth-pepper-not-a-real-secret-0000';
+export const TEST_PORTAL_ORIGIN = 'https://cuenta.example.bo';
+
 /** Fixture HMAC key for analytics pseudonyms — not a real secret. */
 export const TEST_PSEUDONYM_KEY = 'fixture-pseudonym-key-not-a-real-secret-000';
 
@@ -96,6 +104,9 @@ export interface Harness {
   channels: RecordingChannelGateway;
   /** Fake Graph API client when the harness was created with `whatsapp`, else null. */
   wa: FakeWhatsAppClient | null;
+  /** Recorded e-mails (OTP codes, reminders) and in-memory document storage. */
+  email: MemoryEmailSender;
+  storage: MemoryDocumentStorage;
   services: Services;
   executor: ToolExecutor;
   logLines: string[];
@@ -127,6 +138,12 @@ export async function createHarness(
       elevenlabs?: boolean;
       account?: ElevenLabsAccount | null;
     };
+    /** Customer accounts: portal enabled with fixture pepper, memory e-mail and storage, plus overrides. */
+    accounts?: Partial<Omit<AccountSettings, 'otp' | 'session' | 'reminders'>> & {
+      otp?: Partial<AccountSettings['otp']>;
+      session?: Partial<AccountSettings['session']>;
+      reminders?: Partial<AccountSettings['reminders']>;
+    };
   } = {},
 ): Promise<Harness> {
   const clock = opts.clock ?? new ManualClock('2026-03-10T12:00:00.000Z');
@@ -142,6 +159,7 @@ export async function createHarness(
   const dns = new StaticDnsResolver({
     'example-customer.test': { ns: ['ns1.example.test'], mx: ['mx.mailhost.test'] },
     'existing-tenant.test': { ns: ['ns1.example.test'], mx: ['aspmx.suite-provider.test'] },
+    'other-customer.test': { ns: ['ns1.example.test'], mx: ['mx.mailhost.test'] },
   });
   const products = new ProductRegistry()
     .register(createWorkspacePlugin({ dns, wholesaler, existingTenantMxSuffixes: ['suite-provider.test'] }))
@@ -155,6 +173,21 @@ export async function createHarness(
   });
   const channels = new RecordingChannelGateway();
   const wa = opts.whatsapp ? new FakeWhatsAppClient() : null;
+  const email = new MemoryEmailSender();
+  const storage = new MemoryDocumentStorage();
+  const accounts: AccountSettings = {
+    ...DEFAULT_ACCOUNT_SETTINGS,
+    portalEnabled: true,
+    portalOrigin: TEST_PORTAL_ORIGIN,
+    otpMinResponseMs: 0,
+    pepper: TEST_AUTH_PEPPER,
+    email,
+    storage,
+    ...opts.accounts,
+    otp: { ...DEFAULT_ACCOUNT_SETTINGS.otp, ...opts.accounts?.otp },
+    session: { ...DEFAULT_ACCOUNT_SETTINGS.session, ...opts.accounts?.session },
+    reminders: { ...DEFAULT_ACCOUNT_SETTINGS.reminders, ...opts.accounts?.reminders },
+  };
   const ctx: AppContext = {
     repos,
     tx,
@@ -197,6 +230,7 @@ export async function createHarness(
         account: opts.web?.account ?? null,
       },
     },
+    accounts,
     ...(opts.analyticsSink
       ? {
           analytics: new AnalyticsEmitter(
@@ -231,6 +265,8 @@ export async function createHarness(
     wholesaler,
     channels,
     wa,
+    email,
+    storage,
     services,
     executor,
     logLines,
@@ -336,11 +372,20 @@ export function signedEl(
 /** Creates a lead and an accepted, charged workspace order (happy path up to charge_issued). */
 export async function quoteAndCharge(
   h: Harness,
-  o: { quantity?: number; productType?: string; sku?: string; facts?: Record<string, unknown> } = {},
+  o: {
+    quantity?: number;
+    productType?: string;
+    sku?: string;
+    facts?: Record<string, unknown>;
+    /** Lead identity (default: a fictitious WhatsApp number). */
+    lead?: { channel: 'whatsapp' | 'email'; handle: string };
+    termMonths?: number;
+    operation?: 'new' | 'renewal';
+  } = {},
 ) {
   const lead = await h.call('sales', 'upsert_lead', {
-    channel: 'whatsapp',
-    handle: '+59100000000',
+    channel: o.lead?.channel ?? 'whatsapp',
+    handle: o.lead?.handle ?? '+59100000000',
     display_name: 'Cliente Prueba',
   });
   if (!lead.ok) throw new Error(JSON.stringify(lead.error));
@@ -356,7 +401,8 @@ export async function quoteAndCharge(
     product_type: o.productType ?? 'workspace',
     sku: o.sku ?? 'ws-starter',
     quantity: o.quantity ?? 2,
-    term_months: o.productType && o.productType !== 'workspace' ? undefined : 1,
+    term_months: o.productType && o.productType !== 'workspace' ? undefined : (o.termMonths ?? 1),
+    ...(o.operation ? { operation: o.operation } : {}),
     facts: o.facts ?? { domain: 'example-customer.test' },
   });
   if (!quote.ok) throw new Error(JSON.stringify(quote.error));
@@ -519,4 +565,43 @@ export async function deliverWa(h: Harness, payload: unknown) {
   const r = await gw.ingest({ ...signedWa(payload), receivedAt: h.clock.now() });
   await gw.processPending();
   return r;
+}
+
+/** Delivers a verified `charge.paid` for the quote and drains the payment worker. */
+let payEventSeq = 0;
+export async function payQuote(h: Harness, quoteId: string, overrides: Record<string, unknown> = {}) {
+  await h.services.paymentEvents.ingest(
+    kaiaWebhook({
+      eventId: `evt_acc_fixture_${++payEventSeq}_${Date.now()}`,
+      type: 'charge.paid',
+      data: await paidData(h, quoteId, overrides),
+      at: h.clock.now(),
+    }),
+  );
+  await h.services.paymentEvents.processPending();
+}
+
+/** A paying customer: lead → quote → terms → QR → verified payment (→ customer + subscription). */
+export async function paidCustomer(
+  h: Harness,
+  o: {
+    handle?: string;
+    channel?: 'whatsapp' | 'email';
+    domain?: string;
+    quantity?: number;
+    termMonths?: number;
+  } = {},
+) {
+  const r = await quoteAndCharge(h, {
+    lead: { channel: o.channel ?? 'email', handle: o.handle ?? 'cliente@example.com' },
+    facts: { domain: o.domain ?? 'example-customer.test' },
+    quantity: o.quantity ?? 2,
+    termMonths: o.termMonths ?? 12,
+  });
+  if (!r.charge.ok) throw new Error(JSON.stringify(r.charge.error));
+  await payQuote(h, r.quoteId);
+  const customer = await h.repos.customers.getByLead(r.leadId);
+  if (!customer) throw new Error('customer not created');
+  const subs = await h.repos.subscriptions.listForCustomer(customer.id);
+  return { ...r, customer, subscription: subs[0] ?? null };
 }

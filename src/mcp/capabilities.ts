@@ -30,6 +30,10 @@ export const CAPABILITIES = [
   'handoff:create',
   /** Redeem a handoff token once (returns the lead context behind the token). */
   'handoff:resume',
+  /** Read the account of the customer bound to this conversation (customer-scoped handoff only). */
+  'account:read',
+  /** Ask a human to change account data (becomes a case); never changes anything itself. */
+  'account:request',
 ] as const;
 export type Capability = (typeof CAPABILITIES)[number];
 

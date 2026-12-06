@@ -43,7 +43,8 @@ Core design answers:
 - No default secrets exist; every secret comes from the environment and is validated at boot. Error
   messages name variables, never values.
 - Secrets in scope: `KAIA_PAY_API_KEY`, `KAIA_PAY_WEBHOOK_SECRET`, `KAIA_PAY_WEBHOOK_SECRET_PREVIOUS`,
-  `EMBEDDINGS_API_KEY`, `DATABASE_URL` credentials, agent bearer tokens, `BOARD_TOKEN`. Keep them in a
+  `EMBEDDINGS_API_KEY`, `DATABASE_URL` credentials, agent bearer tokens, `BOARD_TOKEN`, `AUTH_CODE_PEPPER`,
+  `RESEND_API_KEY`, `GOOGLE_OAUTH_CLIENT_SECRET`. Keep them in a
   secret manager; never commit `.env`, real price tables or the private KB (all git-ignored).
 - Agent tokens are 256-bit random values shown once by `pnpm board create-agent`; only their SHA-256 is
   stored. The board credential is checked by comparing SHA-256(`BOARD_TOKEN`) with `BOARD_TOKEN_SHA256` in
@@ -64,6 +65,15 @@ Core design answers:
 
 Details: [docs/payments-kaia-pay.md](docs/payments-kaia-pay.md).
 
+## Customer portal ("Mi cuenta")
+
+- No passwords: e-mail one-time codes (HMAC-stored, 10 min, 5 attempts, rate limited, generic answers) and
+  optional Google OIDC (PKCE, state, nonce, verified ID token). Sessions: `__Host-` cookie, HttpOnly, Secure,
+  SameSite=Lax, sha256 stored, 12 h absolute / 30 min idle, rotated on login.
+- Every state change: same-origin check plus a session-bound CSRF token. Strict CSP, no JavaScript, no-store.
+- Sensitive account changes are never automatic: they open a case for a human.
+- Details and threats: [docs/customer-accounts.md](docs/customer-accounts.md), threat model §19.
+
 ## Least privilege
 
 - **Agents:** per-role tool allow-lists, deny by default; the tool list itself is filtered per role; every
@@ -79,6 +89,7 @@ Details: [docs/payments-kaia-pay.md](docs/payments-kaia-pay.md).
 
 - `NODE_ENV=production` (enables the boot guards: Postgres required, fake provider and dev bootstrap
   rejected, example KB rejected, explicit price source required, `DNS_RESOLVER=node` required).
-- HTTPS termination in front of the service; expose only `/mcp`, the webhook path and `/healthz`.
+- HTTPS termination in front of the service; expose only `/mcp`, the webhook paths, `/healthz` and (when the
+  portal is enabled) `/cuenta`. Set `TRUST_PROXY=true` only behind a proxy that appends `X-Forwarded-For`.
 - Rotate agent tokens (`deactivate-agent` + `create-agent`) and webhook secrets periodically.
 - Run `pnpm audit` and keep dependencies current.

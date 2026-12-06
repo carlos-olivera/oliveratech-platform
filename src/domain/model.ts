@@ -77,6 +77,8 @@ export const CASE_CATEGORIES = [
   'refund_request',
   'legal',
   'complaint',
+  /** A change of account data requested by the customer (contacts, legal data, domain): humans only. */
+  'account_change',
   'other',
 ] as const;
 export type CaseCategory = (typeof CASE_CATEGORIES)[number];
@@ -106,6 +108,8 @@ export const BOARD_TASK_KINDS = [
   'settlement_alert',
   'merchant_status',
   'channel_alert',
+  /** Customer accounts: billing data to complete, subscription conflicts, account change requests. */
+  'account_review',
 ] as const;
 export type BoardTaskKind = (typeof BOARD_TASK_KINDS)[number];
 
@@ -292,6 +296,10 @@ export interface OutboxMessage {
   createdAt: Date;
   decidedBy: string | null;
   decidedAt: Date | null;
+  /** Customer contact the message is addressed to (e-mail delivery); null = the lead's own handle. */
+  contactId?: string | null;
+  /** Subscription the message is about (renewal reminders; rendered from it at delivery). */
+  subscriptionId?: string | null;
 }
 
 // ---------------------------------------------------------------- WhatsApp channel
@@ -368,19 +376,30 @@ export interface WhatsAppUsageMonth {
 
 // ---------------------------------------------------------------- WhatsApp → web handoff, web conversations
 
-export const HANDOFF_REASONS = ['quote', 'purchase', 'long_support', 'voice_note', 'other'] as const;
+export const HANDOFF_REASONS = [
+  'quote',
+  'purchase',
+  'long_support',
+  'voice_note',
+  'other',
+  'account',
+] as const;
 export type HandoffReason = (typeof HANDOFF_REASONS)[number];
+/** Reasons a WhatsApp agent may give; `account` is only used by links minted from "Mi cuenta". */
+export const WHATSAPP_HANDOFF_REASONS = ['quote', 'purchase', 'long_support', 'voice_note', 'other'] as const;
 
 /**
- * Single-use link that moves a WhatsApp conversation to the web agent. Only sha256(token) is stored;
- * the token itself exists only in the URL handed to the customer.
+ * Single-use link that moves a WhatsApp conversation (or a signed-in "Mi cuenta" customer) to the web
+ * agent. Only sha256(token) is stored; the token itself exists only in the URL handed to the customer.
  */
 export interface HandoffLink {
   id: string;
   tokenHash: string;
   leadId: string;
-  /** The WhatsApp thread the customer came from. */
-  threadId: string;
+  /** The WhatsApp thread the customer came from; null for customer-scoped links. */
+  threadId: string | null;
+  /** Customer-scoped link (opened from "Mi cuenta"): the agent's customer tools act on it only. */
+  customerId?: string | null;
   reason: HandoffReason;
   createdBy: string;
   createdAt: Date;
@@ -395,6 +414,8 @@ export interface WebConversationLink {
   correlationId: string;
   leadId: string;
   handoffId: string | null;
+  /** Set when the conversation was opened with a customer-scoped handoff (binds customer tools). */
+  customerId?: string | null;
   firstSeenAt: Date;
 }
 

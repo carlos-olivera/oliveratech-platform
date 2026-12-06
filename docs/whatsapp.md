@@ -124,6 +124,10 @@ Templates (register them in WhatsApp Manager with these names, category **Utilit
 | `quote_reminder`    | quote id | valid until        |                 |             |          |
 | `payment_confirmed` | order id |                    |                 |             |          |
 | `purchase_details`  | order id | product × quantity | order state     |             |          |
+| renewal reminder¹   | domain   | expiry date        | Mi cuenta link  |             |          |
+
+¹ Name configured in `RENEWAL_REMINDER_WA_TEMPLATE` (utility), sent only by the reminder job at 1 day before
+expiry and, by default, only after board approval ([customer-accounts.md](customer-accounts.md)).
 
 Parameter values are customer-facing Spanish, never empty, and the rendered body reuses the same
 strings (only the displayed text changes; stored dates stay ISO / `timestamptz`):

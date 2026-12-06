@@ -15,8 +15,11 @@ import { MetaWhatsAppWebhookVerifier } from './adapters/whatsapp/webhook.js';
 import { NoopAnalyticsSink, PostHogAnalyticsSink } from './adapters/analytics/index.js';
 import { ElevenLabsAccountClient } from './adapters/elevenlabs/account.js';
 import { ElevenLabsWebhookVerifier } from './adapters/elevenlabs/webhook.js';
+import { ResendEmailSender, UnconfiguredEmailSender } from './adapters/email/index.js';
+import { GoogleOidcHttpClient } from './adapters/google/oidc.js';
+import { NotConfiguredDocumentStorage } from './adapters/storage/index.js';
 import { AnalyticsEmitter } from './application/analytics.js';
-import type { AppContext, WebAgentSettings } from './application/context.js';
+import type { AccountSettings, AppContext, WebAgentSettings } from './application/context.js';
 import { KbService } from './application/kb-service.js';
 import { createServices, type Services } from './application/services.js';
 import { analyticsMode, type Config } from './config/env.js';
@@ -193,6 +196,53 @@ export async function buildApp(config: Config, opts: { logger?: Logger } = {}): 
     },
   };
 
+  const accounts: AccountSettings = {
+    portalEnabled: config.ACCOUNT_PORTAL_ENABLED,
+    portalOrigin: config.ACCOUNT_PORTAL_ORIGIN ?? config.PUBLIC_WEB_BASE_URL,
+    pepper: config.AUTH_CODE_PEPPER ?? null,
+    otp: {
+      directSend: config.AUTH_OTP_DIRECT_SEND,
+      ttlMinutes: config.AUTH_OTP_TTL_MINUTES,
+      maxAttempts: config.AUTH_OTP_MAX_ATTEMPTS,
+      perEmail15m: config.AUTH_OTP_PER_EMAIL_15MIN,
+      perEmailDay: config.AUTH_OTP_PER_EMAIL_DAY,
+      perIp15m: config.AUTH_OTP_PER_IP_15MIN,
+      perIpDay: config.AUTH_OTP_PER_IP_DAY,
+    },
+    session: { absoluteHours: config.SESSION_ABSOLUTE_HOURS, idleMinutes: config.SESSION_IDLE_MINUTES },
+    google: {
+      enabled: config.AUTH_GOOGLE_ENABLED,
+      client:
+        config.AUTH_GOOGLE_ENABLED && config.GOOGLE_OAUTH_CLIENT_ID && config.GOOGLE_OAUTH_CLIENT_SECRET
+          ? new GoogleOidcHttpClient({
+              clientId: config.GOOGLE_OAUTH_CLIENT_ID,
+              clientSecret: config.GOOGLE_OAUTH_CLIENT_SECRET,
+              logger,
+            })
+          : null,
+      redirectUrl: config.AUTH_GOOGLE_REDIRECT_URL ?? null,
+    },
+    handoffTtlMinutes: config.ACCOUNT_HANDOFF_TTL_MINUTES,
+    agentBindingHours: config.ACCOUNT_AGENT_BINDING_HOURS,
+    reminders: {
+      requireApproval: config.RENEWAL_REMINDERS_REQUIRE_APPROVAL,
+      whatsappTemplate: config.RENEWAL_REMINDER_WA_TEMPLATE ?? null,
+    },
+    email:
+      config.RESEND_API_KEY && config.AUTH_EMAIL_FROM
+        ? new ResendEmailSender({
+            apiKey: config.RESEND_API_KEY,
+            authFrom: config.AUTH_EMAIL_FROM,
+            noticesFrom: config.NOTICES_EMAIL_FROM ?? config.AUTH_EMAIL_FROM,
+            logger,
+          })
+        : new UnconfiguredEmailSender(),
+    // No document storage backend yet: invoice PDFs show as "not available" (port ready for an adapter).
+    storage: new NotConfiguredDocumentStorage(),
+    trustProxy: config.TRUST_PROXY,
+    otpMinResponseMs: 400,
+  };
+
   const ctx: AppContext = {
     repos,
     tx,
@@ -215,6 +265,7 @@ export async function buildApp(config: Config, opts: { logger?: Logger } = {}): 
     whatsapp,
     analytics,
     web,
+    accounts,
   };
   const services = createServices(ctx, verifier);
   const executor = new ToolExecutor(services, new RateLimiter(config.RATE_LIMIT_PER_MINUTE, clock));
