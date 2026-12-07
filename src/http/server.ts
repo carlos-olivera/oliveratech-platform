@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { WEB_SID_RE } from '../application/web-conversation-service.js';
 import type { Services } from '../application/services.js';
+import { RateLimiter } from '../domain/rate-limit.js';
 import type { Authenticator } from '../mcp/auth.js';
 import type { ToolExecutor } from '../mcp/executor.js';
 import { createMcpServerForAgent } from '../mcp/server.js';
@@ -13,7 +15,20 @@ export interface HttpOptions {
   webhookPath: string;
   /** WhatsApp Cloud API webhook; null/absent = channel disabled (route does not exist → 404). */
   whatsapp?: { path: string; maxBodyBytes: number } | null;
+  /** ElevenLabs post-call webhook (POST ELEVENLABS_WEBHOOK_ROUTE); null/absent = route does not exist. */
+  elevenlabs?: { maxBodyBytes: number } | null;
+  /** Public widget status (GET PUBLIC_STATUS_ROUTE); null/absent = route does not exist. */
+  publicStatus?: {
+    allowedOrigins: readonly string[];
+    originPattern: RegExp | null;
+    ratePerMinute: number;
+    /** Take the client IP from the last X-Forwarded-For entry (set by our trusted proxy). */
+    trustProxy: boolean;
+  } | null;
 }
+
+export const ELEVENLABS_WEBHOOK_ROUTE = '/webhooks/elevenlabs/post-call';
+export const PUBLIC_STATUS_ROUTE = '/public/web-agent/status';
 
 class BodyTooLarge extends Error {}
 
@@ -61,6 +76,9 @@ export function createHttpServer(deps: {
   options: HttpOptions;
 }): Server {
   const { services, executor, authenticator, logger, options } = deps;
+  const statusLimiter = options.publicStatus
+    ? new RateLimiter(options.publicStatus.ratePerMinute, services.ctx.clock)
+    : null;
 
   async function handleMcp(req: IncomingMessage, res: ServerResponse) {
     const identity = await authenticator.authenticate(req.headers.authorization);
@@ -83,9 +101,10 @@ export function createHttpServer(deps: {
       return;
     }
     const headerCid = req.headers['x-correlation-id'];
-    const base = typeof headerCid === 'string' && CORRELATION_RE.test(headerCid) ? headerCid : randomUUID();
+    const clientCid = typeof headerCid === 'string' && CORRELATION_RE.test(headerCid) ? headerCid : null;
+    const base = clientCid ?? randomUUID();
     let n = 0;
-    const server = createMcpServerForAgent(identity, executor, () => `${base}:${++n}`);
+    const server = createMcpServerForAgent(identity, executor, () => `${base}:${++n}`, clientCid);
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
       enableJsonResponse: true,
@@ -165,6 +184,61 @@ export function createHttpServer(deps: {
     if (!r.duplicate) wa.gateway.kick();
   }
 
+  async function handleElevenLabs(req: IncomingMessage, res: ServerResponse) {
+    if (req.method !== 'POST') return json(res, 405, { error: 'method_not_allowed' }, { allow: 'POST' });
+    let raw: Buffer;
+    try {
+      raw = await readRawBody(req, options.elevenlabs?.maxBodyBytes ?? options.webhookMaxBodyBytes);
+    } catch (e) {
+      return json(res, e instanceof BodyTooLarge ? 413 : 400, { error: 'bad_request' });
+    }
+    // HMAC over the raw bytes first; the body is parsed only after it verifies. No detail on failure.
+    const r = await services.webConversations.ingestPostCall({
+      rawBody: raw,
+      signature: req.headers['elevenlabs-signature'],
+    });
+    if (r.status !== 200) return json(res, r.status, { ok: false });
+    json(res, 200, { ok: true });
+  }
+
+  function clientIp(req: IncomingMessage): string {
+    if (options.publicStatus?.trustProxy) {
+      const xff = req.headers['x-forwarded-for'];
+      // The rightmost entry is the one our trusted proxy appended; earlier ones are client-supplied.
+      const last = (Array.isArray(xff) ? xff.at(-1) : xff)?.split(',').at(-1)?.trim();
+      if (last && last.length <= 64) return last;
+    }
+    return req.socket.remoteAddress ?? 'unknown';
+  }
+
+  async function handlePublicStatus(req: IncomingMessage, res: ServerResponse, url: URL) {
+    const cfg = options.publicStatus;
+    if (!cfg || !statusLimiter) return json(res, 404, { error: 'not_found' });
+    const origin = typeof req.headers.origin === 'string' ? req.headers.origin : null;
+    const allowed =
+      origin !== null && (cfg.allowedOrigins.includes(origin) || (cfg.originPattern?.test(origin) ?? false));
+    if (origin !== null && !allowed) return json(res, 403, { error: 'forbidden' }, { vary: 'Origin' });
+    const cors: Record<string, string> = allowed
+      ? { 'access-control-allow-origin': origin as string, vary: 'Origin' }
+      : { vary: 'Origin' };
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, {
+        ...cors,
+        'access-control-allow-methods': 'GET, OPTIONS',
+        'access-control-max-age': '600',
+        'cache-control': 'no-store',
+      });
+      res.end();
+      return;
+    }
+    if (req.method !== 'GET')
+      return json(res, 405, { error: 'method_not_allowed' }, { ...cors, allow: 'GET, OPTIONS' });
+    if (!statusLimiter.take(clientIp(req))) return json(res, 429, { error: 'rate_limited' }, cors);
+    const sid = url.searchParams.get('sid');
+    if (!sid || !WEB_SID_RE.test(sid)) return json(res, 400, { error: 'invalid_sid' }, cors);
+    json(res, 200, await services.webConversations.status(sid), cors);
+  }
+
   return createServer((req, res) => {
     const url = new URL(req.url ?? '/', 'http://localhost');
     const route = url.pathname;
@@ -173,6 +247,8 @@ export function createHttpServer(deps: {
       if (route === '/mcp') return handleMcp(req, res);
       if (route === options.webhookPath) return handleWebhook(req, res);
       if (options.whatsapp && route === options.whatsapp.path) return handleWhatsApp(req, res, url);
+      if (options.elevenlabs && route === ELEVENLABS_WEBHOOK_ROUTE) return handleElevenLabs(req, res);
+      if (options.publicStatus && route === PUBLIC_STATUS_ROUTE) return handlePublicStatus(req, res, url);
       return json(res, 404, { error: 'not_found' });
     };
     run().catch((err: unknown) => {

@@ -26,13 +26,16 @@ import { parseCreateAgentArgs } from './create-agent-args.js';
  *   pnpm board erase-subject <leadId>
  *   pnpm board kaia-pay-webhook-help          # how ops registers the webhook (no network call)
  *   pnpm board whatsapp-usage [YYYY-MM]       # service/template messages this month (UTC) vs free tier
+ *   pnpm board channel-usage [YYYY-MM]        # web voice/chat, handoffs, WhatsApp, credits + alarms (La Paz month)
  *   pnpm board kb-gaps [--status open|added_to_kb|dismissed|all]
  *   pnpm board kb-gap-resolve <questionId> --status added_to_kb|dismissed   # human-only, never via MCP
  */
 const HELP = `Usage: pnpm board <command> [args]
 Commands: approve-draft, reject-draft, list-drafts, list-tasks, resolve-task, resolve-case, release-order, cancel-order,
           create-agent, deactivate-agent, load-prices, ledger-reverse, export-subject, erase-subject,
-          kb-gaps, kb-gap-resolve, kaia-pay-webhook-help, whatsapp-usage`;
+          kb-gaps, kb-gap-resolve, kaia-pay-webhook-help, whatsapp-usage, channel-usage
+Roles for create-agent: attention, web_attention (ElevenLabs web agent), sales, support, marketing,
+          finance_supervisor, ceo, qa, channel_gateway`;
 
 const WEBHOOK_HELP = `Kaia Pay webhook registration (ops/owner only, never agents) — contract provisional, TODO-sync-with-kaia-pay.
 
@@ -141,6 +144,13 @@ runCli(async () => {
           status:
             u.serviceSent >= u.freeServiceMonthly ? 'EXCEEDED' : u.serviceSent >= u.warnAt ? 'WARNING' : 'ok',
         });
+      }
+      case 'channel-usage': {
+        const month = args[0];
+        if (month !== undefined && !/^\d{4}-(0[1-9]|1[0-2])$/.test(month))
+          throw new Error('month must be YYYY-MM');
+        // Same report as the get_channel_usage MCP tool (La Paz calendar month, default current).
+        return print(await s.channelUsage.report(month ?? null));
       }
       case 'erase-subject':
         return print(await s.privacy.eraseSubject(arg(0, 'leadId')));

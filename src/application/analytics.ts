@@ -12,6 +12,14 @@ export function pseudonymousId(key: string, leadId: string): string {
   return `u_${createHmac('sha256', key).update(leadId, 'utf8').digest('hex').slice(0, 24)}`;
 }
 
+/**
+ * Pseudonym for a web visitor that is not (yet) a lead: `s_` + 24 hex of HMAC(key, subject key), where
+ * the subject key is itself an HMAC of the opaque browser id. Unlinkable to the lead pseudonym.
+ */
+export function subjectPseudonymousId(key: string, subjectKey: string): string {
+  return `s_${createHmac('sha256', key).update(`subject:${subjectKey}`, 'utf8').digest('hex').slice(0, 24)}`;
+}
+
 /** An event computed inside a transaction and emitted only after it committed. */
 export interface PendingAnalyticsEvent<N extends AnalyticsEventName = AnalyticsEventName> {
   name: N;
@@ -39,7 +47,16 @@ export class AnalyticsEmitter {
     return !!this.sink?.enabled && !!this.pseudonymKey;
   }
 
-  emit<N extends AnalyticsEventName>(name: N, leadId: string | null, props: AnalyticsProps<N>): void {
+  /**
+   * `opts.subjectKey` pseudonymizes events about an anonymous web visitor when no lead is known;
+   * `opts.timestamp` sets the event time (e.g. when the conversation started).
+   */
+  emit<N extends AnalyticsEventName>(
+    name: N,
+    leadId: string | null,
+    props: AnalyticsProps<N>,
+    opts: { subjectKey?: string | null; timestamp?: Date } = {},
+  ): void {
     if (!this.enabled || !this.sink || !this.pseudonymKey) return;
     try {
       const r = sanitizeAnalyticsEvent(name, props);
@@ -50,9 +67,13 @@ export class AnalyticsEmitter {
       }
       this.sink.capture({
         event: name,
-        distinctId: leadId ? pseudonymousId(this.pseudonymKey, leadId) : NON_PERSON_DISTINCT_ID,
+        distinctId: leadId
+          ? pseudonymousId(this.pseudonymKey, leadId)
+          : opts.subjectKey
+            ? subjectPseudonymousId(this.pseudonymKey, opts.subjectKey)
+            : NON_PERSON_DISTINCT_ID,
         properties: r.properties,
-        timestamp: this.clock.now(),
+        timestamp: opts.timestamp ?? this.clock.now(),
       });
     } catch {
       this.dropped.sink_error += 1;

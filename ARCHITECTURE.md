@@ -25,22 +25,27 @@ src/
     pricing/price-table.ts   price-table schema + computePrice()
     send-policy.ts           outbound bands: auto / draft_for_approval / never
     whatsapp.ts              24 h service window, inbound classification, status ordering
+    web-agent.ts             handoff tokens, voice availability under the monthly cap, channel alarms
+    time.ts                  America/La_Paz display, calendar days/months, business hours
+    rate-limit.ts            token bucket (per agent / per IP)
     ledger.ts                hash-chain function
     kb/                      document format, chunking, content hash, price linter
     products/                ProductTypePlugin contract + registry
   ports/           Interfaces: repositories, PaymentProvider, PaymentEventVerifier, embeddings, channels, DNS,
-                   WhatsAppClient + WhatsAppWebhookVerifier
+                   WhatsAppClient + WhatsAppWebhookVerifier, PostCallWebhookVerifier + ElevenLabsAccount
   application/     Use cases: quote, charge, payment events, fulfillment, messaging, CRM, KB, KB sync,
                    privacy, finance, board, channel gateway (WhatsApp inbound) + WhatsApp outbound,
-                   analytics (metrics, KB gaps, abandonment sweep)
+                   analytics (metrics, KB gaps, abandonment sweep), WhatsApp → web handoff,
+                   web conversations (post-call webhook, public status), channel usage
   adapters/        postgres/ (pg + pgvector), memory/, payments/fake-provider.ts,
                    payments/kaia-pay/{rest-provider,webhook-verifier}.ts, embeddings/, file price table,
                    recording channel gateway, whatsapp/{graph-client,webhook,fake-client}.ts,
-                   analytics/ (no-op and PostHog sinks)
+                   analytics/ (no-op and PostHog sinks), elevenlabs/{webhook,account}.ts
   products/        workspace plugin + stub plugins (virtual-card, mobile-topup, software-subscription)
   mcp/             tools.ts (catalogue), roles.ts (allow-lists), capabilities.ts (forbidden list),
                    executor.ts (authz → rate limit → validation → handler → audit), auth.ts, rate-limit.ts
-  http/            node:http server: POST /mcp, POST <WEBHOOK_PATH>, GET+POST <WHATSAPP_WEBHOOK_PATH>, GET /healthz
+  http/            node:http server: POST /mcp, POST <WEBHOOK_PATH>, GET+POST <WHATSAPP_WEBHOOK_PATH>,
+                   POST /webhooks/elevenlabs/post-call, GET /public/web-agent/status, GET /healthz
   cli/             board, migrate, kb-sync, kb-lint, privacy-purge, stdio (dev MCP)
   config/env.ts    zod-validated environment, boot rules
   observability/   JSON logger with mandatory redaction
@@ -303,6 +308,17 @@ creates/associates the lead by WhatsApp id, records verified inbound interaction
 attention agent (MCP). Outbound WhatsApp messages pass the send policy with channel rules (free text only
 inside the window, no marketing) and are delivered by `WhatsAppOutbound` over the Graph API, which records
 delivery statuses and counts service messages per month. Details: [docs/whatsapp.md](docs/whatsapp.md).
+
+### Web agent (ElevenLabs) and WhatsApp → web handoff
+
+The ElevenLabs web agent (chat + voice) is an MCP client with role `web_attention`. A WhatsApp agent issues a
+single-use link (`create_handoff_link`, token stored as sha256 only); the web agent redeems it once
+(`resume_handoff`, atomic conditional update) and gets the lead context. `POST /webhooks/elevenlabs/post-call`
+verifies the `ElevenLabs-Signature` HMAC over the raw body and stores one usage row per conversation (no
+transcript, no audio); a conversation linked to a lead (via the agent's `X-Correlation-Id`) gets the redacted
+summary as a CRM note. Voice availability under the monthly cap is a pure domain rule exposed to the widget
+by `GET /public/web-agent/status`; `get_channel_usage` reports usage and alarms. Details:
+[docs/channels/elevenlabs.md](docs/channels/elevenlabs.md).
 
 ## 12. Alternatives considered
 

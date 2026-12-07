@@ -15,6 +15,8 @@ export function createMcpServerForAgent(
   identity: AgentIdentity,
   executor: ToolExecutor,
   correlationId: () => string,
+  /** Client-supplied X-Correlation-Id (validated), or null when the server generated one. */
+  clientCorrelationId: string | null = null,
 ): McpServer {
   const server = new McpServer(SERVER_INFO, {
     instructions:
@@ -34,7 +36,7 @@ export function createMcpServerForAgent(
         _meta: { capabilities: [...def.capabilities] },
       },
       async (args: unknown) => {
-        const result = await executor.execute(identity, def.name, args, correlationId());
+        const result = await executor.execute(identity, def.name, args, correlationId(), clientCorrelationId);
         return {
           content: [{ type: 'text' as const, text: JSON.stringify(result) }],
           structuredContent: result as unknown as Record<string, unknown>,

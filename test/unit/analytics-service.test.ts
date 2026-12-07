@@ -417,8 +417,8 @@ describe('analytics MCP tools: roles (deny by default) and strict inputs', () =>
     list_abandoned_quotes: ['ceo', 'finance_supervisor', 'sales'],
     list_unanswered_questions: ['ceo', 'marketing', 'qa', 'support'],
     get_conversation_stats: ['ceo', 'marketing', 'qa', 'support'],
-    record_conversation_outcome: ['attention', 'sales', 'support'],
-    report_unanswered_question: ['attention', 'sales', 'support'],
+    record_conversation_outcome: ['attention', 'sales', 'support', 'web_attention'],
+    report_unanswered_question: ['attention', 'sales', 'support', 'web_attention'],
   };
 
   it('grants each tool exactly to the approved roles; channel_gateway gets nothing new', () => {
@@ -508,7 +508,12 @@ describe('privacy: erasure, export and retention of analytics data', () => {
     const dry = await h.services.privacy.purge({ dryRun: true });
     expect(dry.analytics).toBeNull();
     const mid = await h.services.privacy.purge({ dryRun: false });
-    expect(mid.analytics).toEqual({ insightsDeleted: 0, questionsDeleted: 0, emittedDeleted: 1 });
+    expect(mid.analytics).toEqual({
+      insightsDeleted: 0,
+      questionsDeleted: 0,
+      webConversationsDeleted: 0,
+      emittedDeleted: 1,
+    });
     expect(await h.repos.analytics.markEmitted('quote_abandoned', 'quo_old', h.clock.now())).toBe(true);
 
     h.clock.advanceHours(24 * 300); // > 365 days after the first rows, < 365 after `recent`

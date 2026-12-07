@@ -412,3 +412,97 @@ describe('money path: payment confirmation', () => {
     expect(h.wholesaler.calls).toHaveLength(1);
   });
 });
+
+describe('money path: web_attention', () => {
+  const facts = { domain: 'example-customer.test' };
+  const confirm = {
+    values: { domain: 'example-customer.test', adminEmail: 'admin@example-customer.test' },
+    read_back_values: { domain: 'example-customer.test', adminEmail: 'admin@example-customer.test' },
+  };
+
+  it('quotes, accepts terms, confirms provisioning data in writing and issues a QR (amounts from code only)', async () => {
+    const h = await createHarness();
+    const lead = await h.call('web_attention', 'upsert_lead', { channel: 'web_chat' });
+    expect(lead.ok).toBe(true);
+    const base = {
+      lead_id: lead.data.lead_id,
+      product_type: 'workspace',
+      sku: 'ws-starter',
+      quantity: 2,
+      term_months: 1,
+      facts,
+    };
+    const smuggled = await h.call('web_attention', 'create_quote', { ...base, amount_minor: 1 });
+    expect(smuggled.ok).toBe(false);
+    expect(smuggled.error.code).toBe('invalid_input');
+
+    const q = await h.call('web_attention', 'create_quote', base);
+    expect(q.ok).toBe(true);
+    expect(q.data.quote.amount_minor).toBe(1593);
+    expect(q.data.quote.currency).toBe('BOB');
+
+    const early = await h.call('web_attention', 'issue_charge', { quote_id: q.data.quote.quote_id });
+    expect(early.error.code).toBe('terms_not_accepted');
+
+    const acc = await h.call('web_attention', 'accept_quote_terms', {
+      order_id: q.data.order_id,
+      quote_id: q.data.quote.quote_id,
+      accepted_policies: q.data.quote.policies_to_disclose,
+    });
+    expect(acc.ok).toBe(true);
+
+    const mismatch = await h.call('web_attention', 'confirm_provisioning_data', {
+      order_id: q.data.order_id,
+      values: confirm.values,
+      read_back_values: { domain: 'example-customer.test', adminEmail: 'other@example-customer.test' },
+    });
+    expect(mismatch.error.code).toBe('confirmation_mismatch');
+
+    const conf = await h.call('web_attention', 'confirm_provisioning_data', {
+      order_id: q.data.order_id,
+      ...confirm,
+    });
+    expect(conf.ok).toBe(true);
+
+    const charge = await h.call('web_attention', 'issue_charge', { quote_id: q.data.quote.quote_id });
+    expect(charge.ok).toBe(true);
+    expect(charge.data.status).toBe('charge_issued');
+    expect(charge.data.charge.qr_page_url).toBe('https://example.invalid/fake-qr/1');
+    expect(charge.data.charge.qr_image_url).toBe('https://example.invalid/fake-qr/1.png');
+    expect(charge.data.charge.amount_minor).toBe(1593);
+
+    const status = await h.call('web_attention', 'get_order_status', { order_id: q.data.order_id });
+    expect(status.ok).toBe(true);
+    expect(status.data.state).toBe('charge_issued');
+    expect(status.data.state).not.toBe('paid');
+
+    // Payment is still only confirmed by the signed provider webhook, not by the agent.
+    await h.services.paymentEvents.ingest(
+      kaiaWebhook({
+        eventId: 'evt_web_paid',
+        type: 'charge.paid',
+        data: await paidData(h, q.data.quote.quote_id),
+        at: h.clock.now(),
+      }),
+    );
+    await h.services.paymentEvents.processPending();
+    expect((await h.repos.orders.get(q.data.order_id))?.state).toBe('active');
+  });
+
+  it('WhatsApp attention still cannot quote or issue a QR', async () => {
+    const h = await createHarness();
+    const lead = await h.call('attention', 'upsert_lead', { channel: 'whatsapp' });
+    const q = await h.call('attention', 'create_quote', {
+      lead_id: lead.data.lead_id,
+      product_type: 'workspace',
+      sku: 'ws-starter',
+      quantity: 1,
+      term_months: 1,
+      facts,
+    });
+    expect(q.error.code).toBe('forbidden');
+    expect((await h.call('attention', 'issue_charge', { quote_id: 'quo_000001' })).error.code).toBe(
+      'forbidden',
+    );
+  });
+});
