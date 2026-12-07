@@ -3,7 +3,8 @@ import { decimalToMinor } from '../domain/money.js';
 import type { NormalizedEventData, PaymentEventVerifier, WebhookRequest } from '../ports/payments.js';
 import type { Repos } from '../ports/repositories.js';
 import type { PendingAnalyticsEvent } from './analytics.js';
-import { analyticsOf, type AppContext, createBoardTask } from './context.js';
+import { newInvoiceJob } from '../domain/invoicing.js';
+import { analyticsOf, type AppContext, createBoardTask, invoicingActive } from './context.js';
 import type { FulfillmentService } from './fulfillment-service.js';
 import type { MessagingService } from './messaging-service.js';
 import { loadOrder, transitionOrder } from './orders.js';
@@ -21,6 +22,8 @@ interface ProcessOutcome {
   accountOrderId?: string;
   /** Analytics events emitted only after the transaction committed. */
   analytics?: PendingAnalyticsEvent[];
+  /** An invoice job was written in the payment transaction: kick the invoicing worker after commit. */
+  invoiceJob?: boolean;
 }
 
 /**
@@ -38,6 +41,8 @@ export class PaymentEventService {
     private readonly messaging: MessagingService,
     /** Customer accounts (customer + subscription from the paid order); absent in older wiring. */
     private readonly accounts: { applyPaidOrder(orderId: string): Promise<unknown> } | null = null,
+    /** SIAT invoicing worker (kicked after the commit that wrote an invoice job). */
+    private readonly invoicing: { kick(): void } | null = null,
   ) {}
 
   async ingest(req: WebhookRequest): Promise<IngestResult> {
@@ -121,6 +126,8 @@ export class PaymentEventService {
         processed++;
         analyticsOf(this.ctx).emitAll(result.analytics);
         if (result.accountOrderId) await this.applyToAccount(result.accountOrderId);
+        // After the customer exists (the invoice row belongs to it); the job is durable either way.
+        if (result.invoiceJob) this.invoicing?.kick();
         if (result.paidOrderId) await this.afterPaid(result.paidOrderId);
       }
     }
@@ -306,10 +313,27 @@ export class PaymentEventService {
     await tx.charges.update(charge.id, { status: 'paid', updatedAt: now });
 
     const order = await loadOrder(tx, charge.orderId);
-    await this.task(tx, 'invoice_due', 'payment_received_issue_tax_invoice', order.id, {
-      chargeId: charge.id,
-      eventId: ev.eventId,
-    });
+    // Tax invoice: with automatic invoicing, an invoice job in THIS transaction (outbox, exactly one per
+    // charge); otherwise (disabled / not configured) a task for a human, as before.
+    const invoiceJob = invoicingActive(this.ctx);
+    if (invoiceJob) {
+      await tx.invoiceJobs.insertIfNew(
+        newInvoiceJob({
+          id: this.ctx.ids.next('ivj'),
+          chargeId: charge.id,
+          orderId: order.id,
+          seq: 0,
+          paidAt: now,
+          createdBy: 'system:payment-events',
+          now,
+        }),
+      );
+    } else {
+      await this.task(tx, 'invoice_due', 'payment_received_issue_tax_invoice', order.id, {
+        chargeId: charge.id,
+        eventId: ev.eventId,
+      });
+    }
 
     // Same expiry rule as everywhere else (`now >= validUntil`). The quote is the window in which the
     // price/FX and conditions hold, so ANY payment after it (late flag or not, order expired or still
@@ -339,6 +363,7 @@ export class PaymentEventService {
           outcome: 'paid_held_for_review',
           analytics: confirmed(true),
           accountOrderId: order.id,
+          invoiceJob,
         };
       }
       return {
@@ -347,6 +372,7 @@ export class PaymentEventService {
         paidOrderId: order.id,
         accountOrderId: order.id,
         analytics: confirmed(false),
+        invoiceJob,
       };
     }
     await this.task(tx, 'payment_review', `payment_received_in_state_${order.state}`, order.id, {
@@ -357,6 +383,7 @@ export class PaymentEventService {
       outcome: 'paid_in_unexpected_state',
       analytics: confirmed(true),
       accountOrderId: order.id,
+      invoiceJob,
     };
   }
 

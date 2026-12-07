@@ -44,7 +44,7 @@ Core design answers:
   messages name variables, never values.
 - Secrets in scope: `KAIA_PAY_API_KEY`, `KAIA_PAY_WEBHOOK_SECRET`, `KAIA_PAY_WEBHOOK_SECRET_PREVIOUS`,
   `EMBEDDINGS_API_KEY`, `DATABASE_URL` credentials, agent bearer tokens, `BOARD_TOKEN`, `AUTH_CODE_PEPPER`,
-  `RESEND_API_KEY`, `GOOGLE_OAUTH_CLIENT_SECRET`. Keep them in a
+  `RESEND_API_KEY`, `GOOGLE_OAUTH_CLIENT_SECRET`, `INVOICING_API_KEY`. Keep them in a
   secret manager; never commit `.env`, real price tables or the private KB (all git-ignored).
 - Agent tokens are 256-bit random values shown once by `pnpm board create-agent`; only their SHA-256 is
   stored. The board credential is checked by comparing SHA-256(`BOARD_TOKEN`) with `BOARD_TOKEN_SHA256` in
@@ -77,6 +77,17 @@ Details: [docs/payments-kaia-pay.md](docs/payments-kaia-pay.md).
 - Sign-in codes are the single documented exception to "outbound needs approval" (owner decision, 6 Dec 2026).
 - Details and threats: [docs/customer-accounts.md](docs/customer-accounts.md), threat model §19.
 
+## Tax invoicing (SIAT)
+
+- Fiscal documents are issued only by the invoicing worker after a verified payment, exactly once per charge
+  (transactional outbox, provider idempotency key = charge id, status query before any retry, `SKIP LOCKED`
+  leases). No MCP tool can issue or void invoices (`invoice:issue`, `invoice:void` forbidden); voids and re-issues
+  are board CLI commands that require an open case.
+- Amounts come only from the charge/quote; the draft is refused if they disagree. Issuer data is runtime
+  configuration; buyer data and the API key are never logged; documents are stored with their sha256 in an
+  append-only table. The sandbox (`mock`) provider is refused in production.
+- Details: [docs/siat-invoicing.md](docs/siat-invoicing.md), threat model §20.
+
 ## Least privilege
 
 - **Agents:** per-role tool allow-lists, deny by default; the tool list itself is filtered per role; every
@@ -90,8 +101,8 @@ Details: [docs/payments-kaia-pay.md](docs/payments-kaia-pay.md).
 
 ## Hardening checklist for operators
 
-- `NODE_ENV=production` (enables the boot guards: Postgres required, fake provider and dev bootstrap
-  rejected, example KB rejected, explicit price source required, `DNS_RESOLVER=node` required).
+- `NODE_ENV=production` (enables the boot guards: Postgres required, fake payment provider, mock invoicing
+  provider and dev bootstrap rejected, example KB rejected, explicit price source required, `DNS_RESOLVER=node` required).
 - HTTPS termination in front of the service; expose only `/mcp`, the webhook paths, `/healthz` and (when the
   portal is enabled) `/cuenta`. Set `TRUST_PROXY=true` only behind a proxy that appends `X-Forwarded-For`.
 - Rotate agent tokens (`deactivate-agent` + `create-agent`) and webhook secrets periodically.

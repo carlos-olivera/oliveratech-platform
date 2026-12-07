@@ -17,7 +17,7 @@ import {
 } from '../domain/send-policy.js';
 import { formatBoliviaDateTime } from '../domain/time.js';
 import { presentCharge } from './charge-service.js';
-import { accountsOf, type AppContext, createBoardTask } from './context.js';
+import { accountsOf, type AppContext, createBoardTask, invoicingOf } from './context.js';
 import type { CrmService } from './crm-service.js';
 import { isOrderPaid } from './orders.js';
 import type { WhatsAppOutbound } from './whatsapp-outbound.js';
@@ -305,6 +305,113 @@ export class MessagingService {
     return { status: 'sent' };
   }
 
+  /**
+   * Where an invoice e-mail goes: the billing identity's invoice e-mail, else the customer's verified
+   * billing contact, else its verified admin contact, else the lead's own e-mail handle.
+   */
+  private async invoiceRecipient(orderId: string): Promise<string | null> {
+    const { repos } = this.ctx;
+    const b = await repos.billingIdentities.get(orderId);
+    if (b?.invoiceEmail) return b.invoiceEmail;
+    const order = await repos.orders.get(orderId);
+    if (!order) return null;
+    const customer = await repos.customers.getByLead(order.leadId);
+    if (customer && !customer.erasedAt) {
+      const emails = (await repos.contacts.listForCustomer(customer.id)).filter(
+        (c) => c.kind === 'email' && c.verifiedAt !== null,
+      );
+      const pick = emails.find((c) => c.role === 'billing') ?? emails.find((c) => c.role === 'admin');
+      if (pick) return pick.value;
+    }
+    const lead = await repos.leads.get(order.leadId);
+    return lead && !lead.erasedAt && lead.contactChannel === 'email' && lead.contactHandle
+      ? lead.contactHandle
+      : null;
+  }
+
+  /**
+   * Invoice e-mails (fiscal documents attached / void notice) through the EmailSender port. A delivery
+   * e-mail is never sent twice (job.emailedAt); failures are retried by the invoicing worker.
+   */
+  private async deliverInvoiceEmail(msg: OutboxMessage, by: string): Promise<DeliveryOutcome> {
+    const { repos, clock } = this.ctx;
+    const delivery = msg.templateId === 'invoice_delivery';
+    const job = msg.invoiceJobId ? await repos.invoiceJobs.get(msg.invoiceJobId) : null;
+    const failed = async (failure: string): Promise<DeliveryOutcome> => {
+      await repos.outbox.decide(msg.id, 'failed', by, clock.now());
+      if (job && delivery) {
+        const attempts = job.emailAttempts + 1;
+        await repos.invoiceJobs.update(job.id, { emailAttempts: attempts, updatedAt: clock.now() });
+        if (failure === 'no_invoice_email' || attempts >= 5) {
+          const open = (await repos.boardTasks.listOpen()).some(
+            (t) =>
+              t.kind === 'invoice_due' &&
+              t.refs.jobId === job.id &&
+              t.reason.startsWith('invoice_delivery_failed'),
+          );
+          if (!open)
+            await createBoardTask(repos, this.ctx, {
+              kind: 'invoice_due',
+              reason: `invoice_delivery_failed:${failure}`,
+              orderId: job.orderId,
+              leadId: msg.leadId,
+              refs: { jobId: job.id, messageId: msg.id },
+              createdBy: 'system:invoicing',
+            });
+        }
+      }
+      return { status: 'failed', failure };
+    };
+    if (!job || !job.invoiceNumber || !job.cuf) return failed('invoice_job_missing');
+    if (delivery && job.emailedAt) return failed('already_delivered');
+    const to = await this.invoiceRecipient(job.orderId);
+    if (!to) return failed('no_invoice_email');
+    const issuer = invoicingOf(this.ctx).issuer;
+    const brand = issuer?.tradeName ?? issuer?.legalName ?? 'nuestra empresa';
+    const attachments: Array<{ filename: string; contentType: string; content: Buffer }> = [];
+    if (delivery) {
+      const storage = accountsOf(this.ctx).storage;
+      const pdf = job.pdfRef ? await storage.get(job.pdfRef) : null;
+      if (!pdf) return failed('document_unavailable');
+      attachments.push({
+        filename: `factura-${job.invoiceNumber}.pdf`,
+        contentType: 'application/pdf',
+        content: pdf.body,
+      });
+      const xml = job.xmlRef ? await storage.get(job.xmlRef) : null;
+      if (xml)
+        attachments.push({
+          filename: `factura-${job.invoiceNumber}.xml`,
+          contentType: 'application/xml',
+          content: xml.body,
+        });
+    }
+    const r = await accountsOf(this.ctx).email.send({
+      to,
+      from: 'notices',
+      tag: delivery ? 'invoice' : 'invoice_void',
+      subject: delivery
+        ? `Tu factura de ${brand} N° ${job.invoiceNumber}`
+        : `Anulación de tu factura de ${brand} N° ${job.invoiceNumber}`,
+      text: msg.body,
+      ...(attachments.length ? { attachments } : {}),
+    });
+    if (!r.ok) return failed(r.reason);
+    await repos.outbox.decide(msg.id, 'sent', by, clock.now());
+    if (delivery)
+      await repos.invoiceJobs.update(job.id, {
+        emailedAt: clock.now(),
+        emailAttempts: job.emailAttempts + 1,
+        updatedAt: clock.now(),
+      });
+    this.ctx.logger.info('invoice e-mail delivered', {
+      jobId: job.id,
+      messageId: msg.id,
+      tag: delivery ? 'invoice' : 'invoice_void',
+    });
+    return { status: 'sent' };
+  }
+
   private async deliver(
     msg: OutboxMessage,
     lead: Lead,
@@ -312,6 +419,8 @@ export class MessagingService {
     purpose: string | null = null,
   ): Promise<DeliveryOutcome> {
     if (msg.templateId === 'renewal_reminder') return this.deliverReminder(msg, lead, by);
+    if (msg.templateId === 'invoice_delivery' || msg.templateId === 'invoice_void_notice')
+      return this.deliverInvoiceEmail(msg, by);
     if (msg.channel === 'whatsapp' && this.whatsapp) {
       const { repos } = this.ctx;
       const thread = msg.threadId ? await repos.threads.get(msg.threadId) : null;

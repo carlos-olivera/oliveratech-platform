@@ -17,12 +17,22 @@ import { ElevenLabsAccountClient } from './adapters/elevenlabs/account.js';
 import { ElevenLabsWebhookVerifier } from './adapters/elevenlabs/webhook.js';
 import { ResendEmailSender, UnconfiguredEmailSender } from './adapters/email/index.js';
 import { GoogleOidcHttpClient } from './adapters/google/oidc.js';
-import { NotConfiguredDocumentStorage } from './adapters/storage/index.js';
+import { MemoryDocumentStorage } from './adapters/storage/index.js';
+import { PgFiscalDocumentStorage } from './adapters/postgres/fiscal-documents.js';
+import { NotConfiguredInvoicingProvider } from './adapters/invoicing/not-configured.js';
+import { MockInvoicingProvider } from './adapters/invoicing/mock.js';
+import { HttpJsonInvoicingProvider } from './adapters/invoicing/http-json.js';
+import type { InvoicingProvider } from './ports/invoicing.js';
 import { AnalyticsEmitter } from './application/analytics.js';
-import type { AccountSettings, AppContext, WebAgentSettings } from './application/context.js';
+import type {
+  AccountSettings,
+  AppContext,
+  InvoicingSettings,
+  WebAgentSettings,
+} from './application/context.js';
 import { KbService } from './application/kb-service.js';
 import { createServices, type Services } from './application/services.js';
-import { analyticsMode, type Config } from './config/env.js';
+import { analyticsMode, type Config, issuerConfigFromJson } from './config/env.js';
 import { systemClock, uuidIds } from './domain/clock.js';
 import { ProductRegistry } from './domain/products/registry.js';
 import {
@@ -237,10 +247,41 @@ export async function buildApp(config: Config, opts: { logger?: Logger } = {}): 
             logger,
           })
         : new UnconfiguredEmailSender(),
-    // No document storage backend yet: invoice PDFs show as "not available" (port ready for an adapter).
-    storage: new NotConfiguredDocumentStorage(),
+    // Fiscal documents (invoice PDF/XML) in the platform database (`fiscal_documents`); in-memory in dev.
+    storage: pool ? new PgFiscalDocumentStorage(pool, () => clock.now()) : new MemoryDocumentStorage(),
     trustProxy: config.TRUST_PROXY,
     otpMinResponseMs: 400,
+  };
+
+  // SIAT invoicing: provider adapter + issuer data (validated by loadConfig; never logged).
+  const provider: InvoicingProvider =
+    config.INVOICING_PROVIDER === 'mock'
+      ? new MockInvoicingProvider()
+      : config.INVOICING_PROVIDER === 'http'
+        ? new HttpJsonInvoicingProvider({
+            baseUrl: config.INVOICING_API_BASE_URL as string,
+            apiKey: config.INVOICING_API_KEY as string,
+            logger,
+          })
+        : new NotConfiguredInvoicingProvider();
+  if (config.INVOICING_PROVIDER === 'mock')
+    logger.warn('INVOICING_PROVIDER=mock: sandbox documents WITHOUT fiscal validity');
+  const issuer = config.INVOICE_ISSUER_CONFIG_JSON
+    ? issuerConfigFromJson(config.INVOICE_ISSUER_CONFIG_JSON)
+    : null;
+  const invoicing: InvoicingSettings = {
+    enabled: config.INVOICING_ENABLED,
+    provider,
+    taxModel: config.INVOICE_TAX_MODEL,
+    issuer: issuer?.ok ? issuer.value : null,
+    requireBillingIdentity: config.INVOICE_REQUIRE_BILLING_IDENTITY,
+    emailDirectSend: config.INVOICE_EMAIL_DIRECT_SEND,
+    slaMinutes: config.INVOICE_SLA_MINUTES,
+    cutoffHour: config.INVOICE_SAME_DAY_CUTOFF_HOUR,
+    maxAttempts: config.INVOICE_MAX_ATTEMPTS,
+    leaseSeconds: 120,
+    contingencyPollMinutes: 15,
+    contingencyMaxHours: 72,
   };
 
   const ctx: AppContext = {
@@ -266,6 +307,7 @@ export async function buildApp(config: Config, opts: { logger?: Logger } = {}): 
     analytics,
     web,
     accounts,
+    invoicing,
   };
   const services = createServices(ctx, verifier);
   const executor = new ToolExecutor(services, new RateLimiter(config.RATE_LIMIT_PER_MINUTE, clock));

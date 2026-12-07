@@ -5,6 +5,8 @@ import type { PriceTable } from '../domain/pricing/price-table.js';
 import type { ProductRegistry } from '../domain/products/registry.js';
 import type { Logger } from '../observability/logger.js';
 import type { DocumentStorage, EmailSender, GoogleOidcClient } from '../ports/accounts.js';
+import type { IssuerConfig, InvoiceTaxModel } from '../domain/invoicing.js';
+import type { InvoicingProvider } from '../ports/invoicing.js';
 import type { ChannelGateway } from '../ports/misc.js';
 import type { PaymentProvider } from '../ports/payments.js';
 import type { Repos, TransactionRunner } from '../ports/repositories.js';
@@ -113,6 +115,56 @@ export const DEFAULT_ACCOUNT_SETTINGS: AccountSettings = {
   otpMinResponseMs: 400,
 };
 
+/** Automatic SIAT invoicing (docs/siat-invoicing.md). */
+export interface InvoicingSettings {
+  /** INVOICING_ENABLED and a configured provider: payments create invoice jobs instead of a human task. */
+  enabled: boolean;
+  provider: InvoicingProvider;
+  taxModel: InvoiceTaxModel;
+  /** Issuer data (runtime configuration); required when enabled. */
+  issuer: IssuerConfig | null;
+  /** INVOICE_REQUIRE_BILLING_IDENTITY: issue_charge refuses without NIT/CI + razón social (or anonymous ≤ Bs 1.000). */
+  requireBillingIdentity: boolean;
+  /** INVOICE_EMAIL_DIRECT_SEND: false = delivery e-mail waits for board approval like other outbound. */
+  emailDirectSend: boolean;
+  slaMinutes: number;
+  /** La Paz hour (0–23) by which a payment's invoice must be validated or handed to a human. */
+  cutoffHour: number;
+  maxAttempts: number;
+  /** Worker lease on a claimed job. */
+  leaseSeconds: number;
+  /** Status polls of contingency documents, and the SIN package window after which a human is alerted. */
+  contingencyPollMinutes: number;
+  contingencyMaxHours: number;
+  /** Jitter source for backoff (tests pass a constant). */
+  random?: () => number;
+}
+
+const notConfiguredProvider: InvoicingProvider = {
+  name: 'none',
+  configured: false,
+  issue: async () => ({ status: 'rejected', reasonCode: 'invoicing_not_configured' }),
+  getStatus: async () => ({ status: 'rejected', reasonCode: 'invoicing_not_configured' }),
+  void: async () => ({ status: 'rejected', reasonCode: 'invoicing_not_configured' }),
+  health: async () => ({ ok: false, detail: 'not_configured' }),
+};
+
+/** Absent settings (older wiring, most tests): invoicing off, billing identity not required. */
+export const DEFAULT_INVOICING_SETTINGS: InvoicingSettings = {
+  enabled: false,
+  provider: notConfiguredProvider,
+  taxModel: 'v2_included',
+  issuer: null,
+  requireBillingIdentity: false,
+  emailDirectSend: false,
+  slaMinutes: 60,
+  cutoffHour: 20,
+  maxAttempts: 8,
+  leaseSeconds: 120,
+  contingencyPollMinutes: 15,
+  contingencyMaxHours: 72,
+};
+
 /** Everything application services need. Built once by the composition root (src/app.ts). */
 export interface AppContext {
   repos: Repos;
@@ -134,6 +186,18 @@ export interface AppContext {
   web?: WebAgentSettings;
   /** Customer accounts; absent = defaults (portal disabled, e-mail and storage not configured). */
   accounts?: AccountSettings;
+  /** SIAT invoicing; absent = defaults (off: invoice_due tasks for humans, as before). */
+  invoicing?: InvoicingSettings;
+}
+
+export function invoicingOf(ctx: AppContext): InvoicingSettings {
+  return ctx.invoicing ?? DEFAULT_INVOICING_SETTINGS;
+}
+
+/** Jobs are created only when invoicing is enabled with a configured provider and issuer data. */
+export function invoicingActive(ctx: AppContext): boolean {
+  const s = invoicingOf(ctx);
+  return s.enabled && s.provider.configured && s.issuer !== null;
 }
 
 export function accountsOf(ctx: AppContext): AccountSettings {

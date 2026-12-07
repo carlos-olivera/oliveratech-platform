@@ -23,7 +23,13 @@ export type DomainErrorCode =
   | 'kb_lint_failed'
   | 'send_blocked'
   | 'not_implemented'
-  | 'unauthenticated';
+  | 'unauthenticated'
+  /** Billing identity (SIAT invoice) missing before the QR; Spanish codes, relayed to the customer. */
+  | 'datos_facturacion_faltantes'
+  | 'datos_facturacion_invalidos'
+  | 'datos_facturacion_nit_invalido'
+  /** Anulación outside the SIN window (5th business day of the following month). */
+  | 'invoice_void_window_closed';
 
 export class DomainError extends Error {
   constructor(

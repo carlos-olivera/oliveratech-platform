@@ -17,6 +17,10 @@ export class FinanceService {
         display: formatMoney({ amountMinor: t.sumMinor, currency: t.currency }),
       })),
       entries: totals.reduce((n, t) => n + t.count, 0),
+      // SIAT invoice jobs (counts only): issued, in contingency, waiting for a human.
+      invoicing: Object.fromEntries(
+        (await this.ctx.repos.invoiceJobs.countByStatus()).map((x) => [x.status, x.count]),
+      ),
       notice:
         'payment_received = gross of verified payments; settlement_reported amount = provider-reported net (commission only from settlements).',
     };
