@@ -325,6 +325,13 @@ describe('privacy', () => {
     expect(exp.lead.contactHandle).toBe('+59100000000');
     expect(exp.orders).toHaveLength(1);
 
+    // The paid order created a customer with a (pending) subscription: erasure waits for the human
+    // cancellation at the vendor, then completes.
+    expect(await h.services.privacy.eraseSubject(leadId)).toMatchObject({ deferred: true });
+    expect((await h.repos.leads.get(leadId))?.contactHandle).toBe('+59100000000');
+    const customer = (await h.repos.customers.getByLead(leadId))!;
+    for (const sub of await h.repos.subscriptions.listForCustomer(customer.id))
+      await h.services.accounts.cancelSubscription(sub.id, 'board:t');
     const r = await h.services.privacy.eraseSubject(leadId);
     expect(r).toMatchObject({ deleted: false, ordersRedacted: 1 });
     const lead = await h.repos.leads.get(leadId);

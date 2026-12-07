@@ -757,8 +757,9 @@ export const TOOLS: readonly ToolDefinition[] = [
     name: 'request_account_change',
     description:
       'Ask a person to change account data of the bound customer (admin e-mail, contacts, roles, legal name/NIT, ' +
-      'domain transfer, extra seats before expiry). Nothing changes automatically: it opens a case and the team ' +
-      'verifies and performs it. Tell the customer the request was sent; do not promise a time.',
+      'domain transfer, extra seats before expiry, or `erasure` to close the account and delete their data). Nothing ' +
+      'changes automatically: it opens a case and the team verifies and performs it (for erasure, the service is ' +
+      'first cancelled with the vendor). Tell the customer the request was sent; do not promise a time.',
     capabilities: ['account:request'],
     readOnly: false,
     input: z.strictObject({ change: z.enum(ACCOUNT_CHANGE_KINDS), details: text(500).optional() }),

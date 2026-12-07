@@ -20,6 +20,8 @@ export const ACCOUNT_AUDIT_EVENTS = [
   'invoice_recorded',
   'subscription_applied',
   'subscription_activated',
+  'subscription_cancelled',
+  'erasure_deferred',
   'agent_handoff_created',
   'renewal_quote_created',
   'renewal_terms_accepted',

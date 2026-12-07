@@ -251,7 +251,8 @@ _New public surface `/cuenta` and passwordless sign-in. Details: [customer-accou
   the e-mail is sent without awaiting the provider and "send me a code" has a 400 ms response-time floor.
 - **Session theft:** 256-bit token in a `__Host-` cookie (HttpOnly, Secure, SameSite=Lax, Path=/); only sha256
   stored; 12 h absolute, 30 min idle; rotated at login and account switch; logout revokes; every request
-  re-checks the contact/customer/domain entitlement (a removed contact is out on its next request).
+  re-checks the contact/customer entitlement (a removed contact is out on its next request); every session is
+  bound to a contact (a contact-less session is revoked; DB check on new rows, migration 006).
 - **CSRF:** POST only; Origin (or Referer) must be `ACCOUNT_PORTAL_ORIGIN`; synchronizer token bound to the
   session or the pre-login nonce; SameSite=Lax. Login CSRF covered by the nonce token. No JavaScript, strict CSP,
   `frame-ancestors 'none'` (clickjacking).
@@ -267,19 +268,23 @@ _New public surface `/cuenta` and passwordless sign-in. Details: [customer-accou
   support runtimes may reuse correlation ids) and is never rebound to another customer. Residual: it relies on
   the ElevenLabs conversation id (sent as `X-Correlation-Id` by the platform, not by the model) being unguessable.
 - **Google `hd` spoofing / stale addresses:** `hd` is trusted only inside a signature-verified Google ID token
-  (iss, aud, exp, nonce, `email_verified`); consumer accounts have no `hd`; the domain must belong to an
-  **active** subscription of exactly one customer, and such sessions are read-only (contacts masked). A contact
-  e-mail is accepted from Google only where Google is authoritative (`@gmail.com` or the token's own `hd`).
-  Residual (open question): any user of that Workspace can view the account.
+  (iss, aud, exp, nonce, `email_verified`); consumer accounts have no `hd`. The `hd` claim alone never entitles
+  anyone (owner decision, 6 Dec 2026: no domain-wide or read-only access): Google sign-in requires a **verified**
+  contact e-mail of a customer with an active subscription, accepted only where Google is authoritative
+  (`@gmail.com` or the token's own `hd`), and the session is bound to that contact.
 - **Renewal exemption abuse:** the "existing tenant" hold is dropped only for renewals created by
   `AccountService` for the customer's active subscription with the same SKU/domain and not fewer seats; paid
   renewals that change the plan or reduce seats are held for the board.
 - **E-mail account takeover:** whoever controls a contact mailbox controls the portal for that customer, but can
-  only renew (paying) or read; changing admin e-mail, contacts, roles, legal data or domain only opens a case
-  for a human who verifies out of band.
+  only renew (paying) or read; changing admin e-mail, contacts, roles, legal data or domain, and closing the
+  account / erasing data, only opens a case for a human who verifies out of band. Erasure itself never runs
+  while a subscription is not cancelled (the human cancels at ResellerClub first), so a takeover cannot cut a
+  running service. The admin e-mail confirmed in writing at purchase (double confirmation) counts as verified;
+  the lead's own handle does not.
 - **Money path:** renewals use the same quote/terms/charge services; no amount, price or state is accepted from
   the browser or tools; acceptance is refused if a policy changed after the quote.
-- **Outbound:** sign-in codes are the only direct sends (user-initiated, documented); reminders are outbox items
+- **Outbound:** sign-in codes are the only direct sends (user-initiated, security-only, no marketing; approved by
+  the owner on 6 Dec 2026 as the single documented exception, `AUTH_OTP_DIRECT_SEND`); reminders are outbox items
   approved by the board by default and re-checked as stale at delivery.
 
 ## Residual risks and open items
@@ -294,7 +299,8 @@ _New public surface `/cuenta` and passwordless sign-in. Details: [customer-accou
 | An agent fully compromised by prompt injection can still send drafts, open cases and create quotes within its role                                                                         | Accepted; board reviews drafts and exceptions                                                                                                                                                                                                                                                                                                                              |
 | A compromised agent tries to unlock `auto` sends (forge inbound messages, grant consent, close money/legal cases)                                                                          | Mitigated (review 2026-12-01, M2): only the non-LLM `channel_gateway` identity creates verified inbound messages (customer threads, reply windows); consent grants by LLM agents need a verified inbound message as evidence; money/legal cases are closed only via `pnpm board resolve-case`. Residual: the channel bridge itself must be trusted and its token protected |
 | Free-text fields (escalation reasons, board task reasons, case notes) may contain PII written by agents                                                                                    | Mitigated on erasure (cases deleted, escalation reasons redacted); minimise PII in free text                                                                                                                                                                                                                                                                               |
-| OTP e-mail is sent without board approval (single exception to the outbound rule)                                                                                                          | Open question for the owner (`AUTH_OTP_DIRECT_SEND`)                                                                                                                                                                                                                                                                                                                       |
+| OTP e-mail is sent without board approval (single exception to the outbound rule)                                                                                                          | Accepted: approved by the owner (6 Dec 2026) as the single documented exception (user-initiated, security-only, no marketing); `AUTH_OTP_DIRECT_SEND=false` turns it off and disables e-mail sign-in                                                                                                                                                                       |
+| Invoice/receipt rows keep razón social and NIT after subject erasure                                                                                                                       | Accepted: tax records, about 5 years from `issued_on` (`TAX_INVOICE_RETENTION_YEARS`), to be confirmed with a lawyer; no automatic deletion yet (follow-up after legal confirmation)                                                                                                                                                                                       |
 | Per-IP limits of the portal are in-process (several replicas multiply them); per-e-mail limits are in the database                                                                         | Accepted; WAF/proxy rate limiting in front                                                                                                                                                                                                                                                                                                                                 |
 | `/healthz` is a liveness check only (does not test the DB)                                                                                                                                 | Accepted                                                                                                                                                                                                                                                                                                                                                                   |
 | KB-gap question text may still contain a customer name or an unusual identifier format after automatic redaction                                                                           | Accepted; not linked to a person, purged by retention, agents instructed not to include names                                                                                                                                                                                                                                                                              |

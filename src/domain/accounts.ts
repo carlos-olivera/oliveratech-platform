@@ -83,9 +83,24 @@ export interface Invoice {
   issuedOn: string;
   /** Opaque storage key of the PDF (DocumentStorage port); null for receipts rendered from charge data. */
   pdfRef: string | null;
+  /**
+   * Billing identity snapshot (razón social, NIT) taken when the row is created — receipts at the first
+   * verified payment, SIAT invoices when recorded — or backfilled once the board records it (never
+   * overwritten once set). Kept on subject erasure for about TAX_INVOICE_RETENTION_YEARS.
+   */
+  legalName: string | null;
+  nit: string | null;
   createdBy: string;
   createdAt: Date;
 }
+
+/**
+ * Intended retention of invoice/receipt rows and stored PDFs that carry NIT and razón social, counted
+ * from `issued_on`. An operating assumption still to be confirmed with a lawyer (por confirmar con un
+ * abogado); no statute is cited. Nothing deletes them automatically: a purge of invoice identity after
+ * this period is a follow-up that waits for that confirmation. They are outside the RETENTION_DAYS purge.
+ */
+export const TAX_INVOICE_RETENTION_YEARS = 5;
 
 export type OrderApplicationEffect =
   'customer_only' | 'subscription_created' | 'subscription_extended' | 'held_for_review';
@@ -118,7 +133,10 @@ export interface CustomerSession {
   id: string;
   tokenHash: string;
   customerId: string;
-  /** The contact that authenticated; null only for a Google sign-in matched by hosted domain. */
+  /**
+   * The contact that authenticated. Always set for sessions created by this code (there is no domain-wide
+   * Google sign-in); null only on legacy rows, which `authenticate` revokes as invalid.
+   */
   contactId: string | null;
   method: SessionMethod;
   googleHd: string | null;
@@ -156,6 +174,7 @@ export const ACCOUNT_CHANGE_KINDS = [
   'legal_data',
   'domain_transfer',
   'seats_now',
+  'erasure',
   'other',
 ] as const;
 export type AccountChangeKind = (typeof ACCOUNT_CHANGE_KINDS)[number];
@@ -168,6 +187,7 @@ export const ACCOUNT_CHANGE_LABELS_ES: Readonly<Record<AccountChangeKind, string
   legal_data: 'Corregir razón social o NIT',
   domain_transfer: 'Transferir un dominio',
   seats_now: 'Sumar usuarios antes del vencimiento',
+  erasure: 'Dar de baja la cuenta y borrar mis datos',
   other: 'Otro cambio de la cuenta',
 };
 

@@ -4,7 +4,6 @@ import type { PortalPrincipal } from '../application/customer-auth-service.js';
 import { OTP_INVALID_MESSAGE_ES, OTP_SENT_MESSAGE_ES } from '../application/customer-auth-service.js';
 import { accountsOf, webSettingsOf } from '../application/context.js';
 import type { Services } from '../application/services.js';
-import { presentContactMasked } from '../application/account-views.js';
 import { ACCOUNT_CHANGE_KINDS, type AccountChangeKind } from '../domain/accounts.js';
 import { isDomainError } from '../domain/errors.js';
 import type { Logger } from '../observability/logger.js';
@@ -247,9 +246,7 @@ export function createPortalHandler(deps: { services: Services; logger: Logger }
             terms: accounts.allowedTerms(s.productType, s.productSku),
           })),
         invoices: ov.invoices,
-        contacts: p.readOnly ? [] : ov.contacts,
-        readOnly: p.readOnly,
-        maskedContacts: p.readOnly ? ov.contacts.map((c) => presentContactMasked(c)) : [],
+        contacts: ov.contacts,
         cases: ov.cases.map((c) => ({
           id: c.id,
           category: c.category,
@@ -314,19 +311,7 @@ export function createPortalHandler(deps: { services: Services; logger: Logger }
     req: IncomingMessage,
     res: ServerResponse,
     p: PortalPrincipal,
-    opts: { allowReadOnly?: boolean } = {},
   ): Promise<URLSearchParams | null> {
-    if (p.readOnly && !opts.allowReadOnly) {
-      html(
-        res,
-        403,
-        messagePage(
-          'Solo lectura',
-          'Ingresaste con la cuenta de Google de tu dominio: puedes ver la cuenta, pero para renovar o pedir cambios ingresa con el código enviado a un correo de contacto.',
-        ),
-      );
-      return null;
-    }
     if (!sameOrigin(req)) {
       html(res, 403, messagePage('Solicitud rechazada', 'La solicitud no vino de esta página.'));
       return null;
@@ -438,7 +423,7 @@ export function createPortalHandler(deps: { services: Services; logger: Logger }
         return renderLogin(res, cookies, 403, {
           extraCookies: [cookie(OIDC_COOKIE, '', 0)],
           error:
-            'No pudimos ingresar con Google. Usa la cuenta de Google Workspace de tu dominio o un correo de contacto verificado (si nunca ingresaste, entra primero con código por correo).',
+            'No pudimos ingresar con Google. Solo funciona con un correo de contacto verificado de la cuenta (si nunca ingresaste, entra primero con código por correo).',
         });
       }
       return redirect(res, PORTAL_BASE, [
@@ -482,7 +467,7 @@ export function createPortalHandler(deps: { services: Services; logger: Logger }
 
     if (path === `${PORTAL_BASE}/salir`) {
       if (method !== 'POST') return redirect(res, PORTAL_BASE);
-      if (!(await guardedForm(req, res, p, { allowReadOnly: true }))) return;
+      if (!(await guardedForm(req, res, p))) return;
       await auth.logout(cookies.get(SESSION_COOKIE) ?? null);
       return redirect(res, PORTAL_BASE, [clearSession()]);
     }

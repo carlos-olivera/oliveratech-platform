@@ -23,7 +23,7 @@ import { parseCreateAgentArgs } from './create-agent-args.js';
  *   pnpm board load-prices <file.json>        # validates and activates a price table version
  *   pnpm board ledger-reverse <entryId> <reason…>
  *   pnpm board export-subject <leadId>
- *   pnpm board erase-subject <leadId>
+ *   pnpm board erase-subject <leadId>         # customers: only after every subscription is cancelled (see below)
  *   pnpm board kaia-pay-webhook-help          # how ops registers the webhook (no network call)
  *   pnpm board whatsapp-usage [YYYY-MM]       # service/template messages this month (UTC) vs free tier
  *   pnpm board channel-usage [YYYY-MM]        # web voice/chat, handoffs, WhatsApp, credits + alarms (La Paz month)
@@ -39,13 +39,23 @@ import { parseCreateAgentArgs } from './create-agent-args.js';
  *   pnpm board customer-contact-remove <contactId>
  *   pnpm board subscription-apply-order <orderId>           # after reviewing a payment held for review
  *   pnpm board subscription-activate <subscriptionId> [--vendor-ref <ResellerClub order id>]
+ *   pnpm board subscription-cancel <subscriptionId>          # AFTER cancelling it at ResellerClub (no vendor call)
+ *
+ * Erasure of a customer (request from Mi cuenta / web agent, or erase-subject directly) is a human case:
+ *   1. cancel the service at ResellerClub (vendor order refs are on the erasure board task),
+ *   2. pnpm board subscription-cancel <subscriptionId> for each subscription,
+ *   3. pnpm board erase-subject <leadId>. While any subscription is not cancelled it returns
+ *      { deferred: true, reason: 'vendor_subscription_active', caseId, … } and erases nothing.
+ *   Invoice/receipt rows keep the razón social/NIT snapshot (~5 years, to be confirmed with a lawyer).
  */
 const HELP = `Usage: pnpm board <command> [args]
 Commands: approve-draft, reject-draft, list-drafts, list-tasks, resolve-task, resolve-case, release-order, cancel-order,
           create-agent, deactivate-agent, load-prices, ledger-reverse, export-subject, erase-subject,
           kb-gaps, kb-gap-resolve, kaia-pay-webhook-help, whatsapp-usage, channel-usage,
           renewal-reminders, accounts-sync, record-invoice, customer-set-billing, customer-contact-add,
-          customer-contact-remove, subscription-apply-order, subscription-activate
+          customer-contact-remove, subscription-apply-order, subscription-activate, subscription-cancel
+Erasure of a customer: cancel at ResellerClub first, then subscription-cancel each subscription, then
+          erase-subject (it defers and opens/reuses the erasure case while any subscription is not cancelled).
 Roles for create-agent: attention, web_attention (ElevenLabs web agent), sales, support, marketing,
           finance_supervisor, ceo, qa, channel_gateway`;
 
@@ -165,7 +175,7 @@ runCli(async () => {
         return print(await s.channelUsage.report(month ?? null));
       }
       case 'erase-subject':
-        return print(await s.privacy.eraseSubject(arg(0, 'leadId')));
+        return print(await s.privacy.eraseSubject(arg(0, 'leadId'), actor));
       case 'kb-gaps': {
         const status = flag('status') ?? 'open';
         if (status !== 'all' && !UNANSWERED_STATUSES.includes(status as UnansweredStatus))
@@ -230,6 +240,9 @@ runCli(async () => {
             actor,
           ),
         );
+      case 'subscription-cancel':
+        // Records a cancellation already done at the vendor (ResellerClub); it calls no vendor API.
+        return print(await s.accounts.cancelSubscription(arg(0, 'subscriptionId'), actor));
       default:
         throw new Error(`Unknown command ${cmd}\n${HELP}`);
     }

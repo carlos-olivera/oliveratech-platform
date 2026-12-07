@@ -312,32 +312,62 @@ describe('Google sign-in (OIDC + PKCE, local JWKS)', () => {
     return c;
   }
 
-  it('accepts the hosted domain of an active subscription and a verified contact; refuses an unverified one', async () => {
+  it('only a verified contact e-mail signs in; the hosted domain alone never does (no read-only access)', async () => {
     const { h, attempt } = await setup();
     const c = await activeCustomer(h);
+    // Any other user of the customer's Workspace: not entitled (owner decision, 6 Dec 2026).
     const byHd = await attempt((nonce) => ({
       email: 'someone@example-customer.test',
       hd: 'example-customer.test',
       nonce,
     }));
-    expect(byHd).toMatchObject({ ok: true, customerId: c.customer.id });
-    // Hosted-domain sessions are read-only (M3).
-    if (byHd.ok) expect((await h.services.customerAuth.authenticate(byHd.token))!.readOnly).toBe(true);
+    expect(byHd).toEqual({ ok: false, reason: 'invalid' });
+    expect(
+      h.memory!.auditRecords.some(
+        (a) => a.tool === 'account:login_google_failed' && a.errorCode === 'not_entitled',
+      ),
+    ).toBe(true);
     // A verified contact whose address Google is not authoritative for (not gmail.com, not the token's hd):
     // refused even after an OTP verified it (M2).
     await login(h);
     expect((await attempt((nonce) => ({ email: 'cliente@example.com', nonce }))).ok).toBe(false);
-    // Workspace address under its own hd and verified: full (not read-only) session bound to the contact.
+    // The admin e-mail confirmed at purchase is verified: under its own hd it is a full session bound to it.
     const admin = (await h.repos.contacts.listForCustomer(c.customer.id)).find(
       (x) => x.value === 'admin@example-customer.test',
     )!;
-    const unverified = await attempt((nonce) => ({ email: admin.value, hd: 'example-customer.test', nonce }));
-    if (unverified.ok)
-      expect((await h.services.customerAuth.authenticate(unverified.token))!.readOnly).toBe(true);
-    await h.repos.contacts.markVerified(admin.id, h.clock.now());
+    expect(admin.verifiedAt).not.toBeNull();
     const full = await attempt((nonce) => ({ email: admin.value, hd: 'example-customer.test', nonce }));
     expect(full.ok).toBe(true);
-    if (full.ok) expect((await h.services.customerAuth.authenticate(full.token))!.readOnly).toBe(false);
+    if (full.ok) {
+      const p = (await h.services.customerAuth.authenticate(full.token))!;
+      expect(p.contact.id).toBe(admin.id);
+      expect(p).not.toHaveProperty('readOnly');
+      expect(p.session.contactId).toBe(admin.id);
+    }
+    // A Workspace contact added by the board but never verified: refused, until verified.
+    const added = await h.services.accounts.addContact(
+      c.customer.id,
+      'email',
+      'billing@example-customer.test',
+      'billing',
+      'board:t',
+    );
+    const unverified = await attempt((nonce) => ({
+      email: 'billing@example-customer.test',
+      hd: 'example-customer.test',
+      nonce,
+    }));
+    expect(unverified.ok).toBe(false);
+    await h.repos.contacts.markVerified(added.contactId, h.clock.now());
+    expect(
+      (
+        await attempt((nonce) => ({
+          email: 'billing@example-customer.test',
+          hd: 'example-customer.test',
+          nonce,
+        }))
+      ).ok,
+    ).toBe(true);
     // gmail.com addresses are authoritative.
     await h.services.accounts.addContact(
       c.customer.id,
@@ -356,8 +386,9 @@ describe('Google sign-in (OIDC + PKCE, local JWKS)', () => {
   it('refuses wrong audience, issuer, key, nonce, state, unverified e-mail, foreign or inactive hd', async () => {
     const { h, attempt, otherKey } = await setup();
     await activeCustomer(h);
+    // The admin e-mail confirmed at purchase (verified) under its own Workspace domain.
     const good = (nonce: string) => ({
-      email: 'x@example-customer.test',
+      email: 'admin@example-customer.test',
       hd: 'example-customer.test',
       nonce,
     });
@@ -367,7 +398,7 @@ describe('Google sign-in (OIDC + PKCE, local JWKS)', () => {
     expect(
       (
         await attempt(() => ({
-          email: 'x@example-customer.test',
+          email: 'admin@example-customer.test',
           hd: 'example-customer.test',
           nonce: 'other',
         }))
@@ -381,9 +412,20 @@ describe('Google sign-in (OIDC + PKCE, local JWKS)', () => {
     expect((await attempt(good)).ok).toBe(true);
   });
 
-  it('a pending (not provisioned) subscription domain is not enough; the state cookie expires', async () => {
+  it('a pending (not provisioned) subscription is not enough; the state cookie expires', async () => {
     const { h, attempt } = await setup();
-    await paidCustomer(h); // pending only
+    const c = await paidCustomer(h); // pending only
+    await h.services.accounts.addContact(
+      c.customer.id,
+      'email',
+      'x@example-customer.test',
+      'admin',
+      'board:t',
+    );
+    const x = (await h.repos.contacts.listForCustomer(c.customer.id)).find(
+      (k) => k.value === 'x@example-customer.test',
+    )!;
+    await h.repos.contacts.markVerified(x.id, h.clock.now());
     expect(
       (await attempt((nonce) => ({ email: 'x@example-customer.test', hd: 'example-customer.test', nonce })))
         .ok,

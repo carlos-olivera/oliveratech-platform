@@ -145,6 +145,8 @@ describe('customer at the first paid order', () => {
       ['phone', '+000000000'],
       ['email', 'admin@example-customer.test'],
     ]);
+    // The admin e-mail confirmed at purchase counts as verified; the lead's phone does not.
+    expect(contacts.map((c) => c.verifiedAt !== null)).toEqual([false, true]);
   });
 
   it('a payment held for review creates the customer only; the board applies it explicitly', async () => {
@@ -451,15 +453,34 @@ describe('customer-scoped web agent (Mi cuenta → handoff → scoped tools)', (
 });
 
 describe('privacy: erasure and retention cover the account tables', () => {
-  it('erasure removes contacts, sessions and challenges; keeps invoices and a pseudonymous customer', async () => {
+  it('erasure defers while a subscription is not cancelled, then removes contacts, sessions and challenges; keeps invoices with NIT', async () => {
     const h = await createHarness();
     const r = await paidCustomer(h);
+    await h.services.accounts.setBillingData(
+      r.customer.id,
+      { legalName: 'Cliente Ficticio SRL', nit: '0000000' },
+      'board:t',
+    );
     await h.services.customerAuth.requestOtp({ email: 'cliente@example.com', ip: '192.0.2.1' });
     await h.services.customerAuth.flush();
     const exp = await h.services.privacy.exportSubject(r.leadId);
     expect(exp.account?.customer.id).toBe(r.customer.id);
     expect(JSON.stringify(exp.account?.sessions ?? [])).not.toContain('tokenHash');
-    await h.services.privacy.eraseSubject(r.leadId);
+    // Pending subscription: nothing erased, the human case opened instead.
+    const first = await h.services.privacy.eraseSubject(r.leadId);
+    expect(first).toMatchObject({
+      deferred: true,
+      reason: 'vendor_subscription_active',
+      subscriptionIds: [r.subscription!.id],
+    });
+    expect(await h.repos.contacts.listForCustomer(r.customer.id)).toHaveLength(1);
+    expect(await h.repos.customers.get(r.customer.id)).toMatchObject({ status: 'active', erasedAt: null });
+    // A human cancelled at ResellerClub and records it; erasure then completes.
+    await h.services.accounts.cancelSubscription(r.subscription!.id, 'board:t');
+    expect(await h.services.privacy.eraseSubject(r.leadId)).toMatchObject({
+      deleted: false,
+      ordersRedacted: 1,
+    });
     const snap = h.memory!.snapshot() as Record<string, unknown[]>;
     expect(snap.contacts).toEqual([]);
     expect(snap.sessions).toEqual([]);
@@ -470,6 +491,11 @@ describe('privacy: erasure and retention cover the account tables', () => {
       nit: null,
       primaryDomain: null,
       status: 'closed',
+    });
+    expect((await h.repos.invoices.listForCustomer(r.customer.id))[0]).toMatchObject({
+      kind: 'receipt',
+      legalName: 'Cliente Ficticio SRL',
+      nit: '0000000',
     });
     expect(await h.repos.subscriptions.get(r.subscription!.id)).toMatchObject({
       domain: null,
@@ -487,6 +513,30 @@ describe('privacy: erasure and retention cover the account tables', () => {
     const res = await h.services.privacy.purge({ dryRun: false });
     expect(res.leadIds).not.toContain(r.leadId);
     expect(res.accounts?.otpChallengesDeleted).toBe(1);
+  });
+
+  it('purge: an inactive customer whose subscription is not cancelled is deferred (case opened), not erased', async () => {
+    const h = await createHarness({ rules: { retentionDays: 30 } });
+    const r = await paidCustomer(h, { termMonths: 1 });
+    // Provisioned (order active, subscription active) and then left to expire without renewal.
+    await h.call('sales', 'confirm_provisioning_data', {
+      order_id: r.orderId,
+      values: { domain: 'example-customer.test', adminEmail: 'admin@example-customer.test' },
+      read_back_values: { domain: 'example-customer.test', adminEmail: 'admin@example-customer.test' },
+    });
+    h.clock.advanceHours(24 * 120);
+    const dry = await h.services.privacy.purge({ dryRun: true });
+    expect(dry.deferredLeadIds).toContain(r.leadId);
+    expect(dry.leadIds).not.toContain(r.leadId);
+    const res = await h.services.privacy.purge({ dryRun: false });
+    expect(res.deferredLeadIds).toContain(r.leadId);
+    expect(res.leadIds).not.toContain(r.leadId);
+    expect(await h.repos.contacts.listForCustomer(r.customer.id)).toHaveLength(2);
+    // Run again: the open erasure case is reused, not duplicated.
+    await h.services.privacy.purge({ dryRun: false });
+    expect(
+      (await h.repos.boardTasks.listOpen()).filter((t) => t.reason === 'account_change:erasure'),
+    ).toHaveLength(1);
   });
 });
 
@@ -573,5 +623,159 @@ describe('security review regressions', () => {
       data: { customer_id: string };
     };
     expect(acc.data.customer_id).toBe(a.customer.id);
+  });
+});
+
+describe('owner decisions of 6 Dec 2026', () => {
+  async function confirmAdmin(h: Harness, orderId: string, adminEmail: string) {
+    const conf = await h.call('sales', 'confirm_provisioning_data', {
+      order_id: orderId,
+      values: { domain: 'example-customer.test', adminEmail },
+      read_back_values: { domain: 'example-customer.test', adminEmail: adminEmail.toLowerCase() },
+    });
+    expect(conf.ok).toBe(true);
+  }
+
+  it('5: the admin e-mail confirmed at purchase is verified; a lead handle that is not it stays unverified', async () => {
+    const h = await createHarness();
+    const r = await paidCustomer(h, { handle: 'cliente@example.com' });
+    await confirmAdmin(h, r.orderId, 'Admin@example-customer.test');
+    const contacts = await h.repos.contacts.listForCustomer(r.customer.id);
+    expect(contacts.map((c) => [c.value, c.verifiedAt !== null])).toEqual([
+      ['cliente@example.com', false],
+      ['admin@example-customer.test', true],
+    ]);
+  });
+
+  it('5: a contact seeded unverified from the lead handle is marked verified when it is the confirmed admin e-mail', async () => {
+    const h = await createHarness();
+    const r = await paidCustomer(h, { handle: 'admin@example-customer.test' });
+    expect((await h.repos.contacts.listForCustomer(r.customer.id))[0]!.verifiedAt).toBeNull();
+    await confirmAdmin(h, r.orderId, 'admin@example-customer.test');
+    const contacts = await h.repos.contacts.listForCustomer(r.customer.id);
+    expect(contacts).toHaveLength(1);
+    expect(contacts[0]!.verifiedAt).not.toBeNull();
+  });
+
+  it('3: receipts and invoices snapshot razón social/NIT; later billing data backfills only missing snapshots', async () => {
+    const h = await createHarness();
+    const r = await paidCustomer(h);
+    const [receipt] = await h.repos.invoices.listForCustomer(r.customer.id);
+    expect(receipt).toMatchObject({ kind: 'receipt', legalName: null, nit: null });
+    const set = await h.services.accounts.setBillingData(
+      r.customer.id,
+      { legalName: 'Cliente Ficticio SRL', nit: '000-0000' },
+      'board:t',
+    );
+    expect(set.documentsBackfilled).toBe(1);
+    expect(await h.repos.invoices.get(receipt!.id)).toMatchObject({
+      legalName: 'Cliente Ficticio SRL',
+      nit: '0000000',
+    });
+    const inv = await h.services.accounts.recordInvoice({
+      orderId: r.orderId,
+      siatNumber: '1',
+      cuf: 'ABCDEF0123456789',
+      pdfRef: null,
+      boardActor: 'board:t',
+    });
+    expect(await h.repos.invoices.get(inv.invoiceId)).toMatchObject({
+      kind: 'invoice',
+      legalName: 'Cliente Ficticio SRL',
+      nit: '0000000',
+    });
+    // A later correction of the customer's data does not rewrite documents already issued.
+    const again = await h.services.accounts.setBillingData(
+      r.customer.id,
+      { legalName: 'Otra Razón Ficticia SRL', nit: '00000000' },
+      'board:t',
+    );
+    expect(again.documentsBackfilled).toBe(0);
+    for (const d of await h.repos.invoices.listForCustomer(r.customer.id))
+      expect(d).toMatchObject({ legalName: 'Cliente Ficticio SRL', nit: '0000000' });
+    const view = await h.services.accounts.receiptView(r.customer.id, receipt!.id);
+    expect(view).toMatchObject({ legalName: 'Cliente Ficticio SRL', nit: '0000000' });
+  });
+
+  it('6: an erasure request opens a human case with vendor refs and cancels nothing; an open one is reused', async () => {
+    const h = await createHarness();
+    const r = await paidCustomer(h);
+    await h.services.accounts.activateSubscription(r.subscription!.id, 'rc-fixture-9', 'board:t');
+    const a = await h.services.accounts.requestChange({
+      customerId: r.customer.id,
+      kind: 'erasure',
+      details: null,
+      actor: `customer:${r.customer.id}`,
+      source: 'portal',
+    });
+    expect(await h.repos.cases.get(a.caseId)).toMatchObject({
+      category: 'account_change',
+      status: 'open',
+      involvesMoneyOrLegal: true,
+    });
+    expect(await h.repos.subscriptions.get(r.subscription!.id)).toMatchObject({
+      status: 'active',
+      domain: 'example-customer.test',
+    });
+    expect(await h.repos.contacts.listForCustomer(r.customer.id)).toHaveLength(1);
+    const tasks = (await h.repos.boardTasks.listOpen()).filter((t) => t.reason === 'account_change:erasure');
+    expect(tasks).toHaveLength(1);
+    expect(tasks[0]!.refs).toMatchObject({
+      caseId: a.caseId,
+      customerId: r.customer.id,
+      subscriptionIds: r.subscription!.id,
+      vendorOrderRefs: 'rc-fixture-9',
+    });
+    // The web agent asks again: same case. erase-subject also reuses it while deferring.
+    const b = await h.services.accounts.requestChange({
+      customerId: r.customer.id,
+      kind: 'erasure',
+      details: 'otra vez',
+      actor: 'agent_web',
+      source: 'agent',
+    });
+    expect(b).toEqual({ caseId: a.caseId, reused: true });
+    const d = await h.services.privacy.eraseSubject(r.leadId);
+    expect(d).toEqual({
+      leadId: r.leadId,
+      deferred: true,
+      reason: 'vendor_subscription_active',
+      caseId: a.caseId,
+      subscriptionIds: [r.subscription!.id],
+      vendorOrderRefs: ['rc-fixture-9'],
+    });
+    expect(
+      (await h.repos.boardTasks.listOpen()).filter((t) => t.reason === 'account_change:erasure'),
+    ).toHaveLength(1);
+    // Board: cancelled at the vendor → recorded (audited) → erase completes.
+    expect(await h.services.accounts.cancelSubscription(r.subscription!.id, 'board:t')).toMatchObject({
+      status: 'cancelled',
+      alreadyCancelled: false,
+    });
+    expect(
+      h.memory!.auditRecords.some(
+        (x) => x.tool === 'account:subscription_cancelled' && x.agentId === 'board:t',
+      ),
+    ).toBe(true);
+    expect((await h.services.privacy.eraseSubject(r.leadId)).deferred).toBeFalsy();
+    expect(await h.repos.customers.get(r.customer.id)).toMatchObject({ status: 'closed' });
+    expect(await h.repos.contacts.listForCustomer(r.customer.id)).toEqual([]);
+  });
+
+  it('2: extra seats before expiry are a human case (no proration, not self-service)', async () => {
+    const h = await createHarness();
+    const r = await paidCustomer(h, { quantity: 2 });
+    const before = JSON.stringify(await h.repos.subscriptions.get(r.subscription!.id));
+    await h.services.accounts.requestChange({
+      customerId: r.customer.id,
+      kind: 'seats_now',
+      details: '3 usuarios más',
+      actor: `customer:${r.customer.id}`,
+      source: 'portal',
+    });
+    expect(JSON.stringify(await h.repos.subscriptions.get(r.subscription!.id))).toBe(before);
+    expect((await h.repos.boardTasks.listOpen()).some((t) => t.reason === 'account_change:seats_now')).toBe(
+      true,
+    );
   });
 });

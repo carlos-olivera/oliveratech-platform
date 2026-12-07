@@ -6,15 +6,17 @@ import type pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createPool, migrate, MIGRATIONS_DIR } from '../../src/adapters/postgres/db.js';
 import { createPgRepos, pgTx } from '../../src/adapters/postgres/repos.js';
+import { sessionTokenHash } from '../../src/domain/accounts.js';
 import { ManualClock } from '../../src/domain/clock.js';
 import { addBoliviaDays, boliviaDay, boliviaDayStart } from '../../src/domain/time.js';
 import { createHarness, paidCustomer, payQuote, quoteAndCharge, type Harness } from '../helpers/harness.js';
 
 /**
- * Migration 005 and the customer-account repositories on Postgres: additive on top of 001–004,
- * re-runnable, constraints, atomic OTP verification under concurrency, exactly-once order application,
- * parity with the in-memory adapter, and erasure order with foreign keys. Runs only with DATABASE_URL,
- * in a fresh schema dropped afterwards.
+ * Migrations 005/006 and the customer-account repositories on Postgres: additive on top of 001–004 (and
+ * 006 on top of 005), re-runnable, constraints, atomic OTP verification under concurrency, exactly-once
+ * order application, parity with the in-memory adapter (invoice billing-identity snapshots included), and
+ * erasure order with foreign keys (deferred while a subscription is not cancelled; invoices keep NIT and
+ * razón social). Runs only with DATABASE_URL, in a fresh schema dropped afterwards.
  */
 const DATABASE_URL = process.env.DATABASE_URL;
 
@@ -70,8 +72,9 @@ describe.skipIf(!DATABASE_URL)('customer accounts on Postgres (integration)', ()
        VALUES ('msg_pre5', 'lead_pre5', 'whatsapp', 'reply', 'hola', 'auto', '[]', 'sent', 'a', $1)`,
       [at],
     );
-    expect(await migrate(pool)).toEqual(['005_customer_accounts.sql']);
-    expect(await migrate(pool)).toEqual([]);
+    await copyFile(join(MIGRATIONS_DIR, '005_customer_accounts.sql'), join(tmp, '005_customer_accounts.sql'));
+    expect(await migrate(pool, tmp)).toEqual(['005_customer_accounts.sql']);
+    expect(await migrate(pool, tmp)).toEqual([]);
     // Re-runnable as plain SQL too.
     await pool.query(await readFile(join(MIGRATIONS_DIR, '005_customer_accounts.sql'), 'utf8'));
     expect(
@@ -89,6 +92,73 @@ describe.skipIf(!DATABASE_URL)('customer accounts on Postgres (integration)', ()
         ['e'.repeat(64), at, new Date(at.getTime() + 60_000)],
       ),
     ).rejects.toThrow(/handoff_links_scope_check/);
+  });
+
+  it('006 applies on top of 001–005 (existing invoice and session rows untouched) and is re-runnable', async () => {
+    const at = new Date('2033-06-02T12:00:00Z');
+    await pool.query(
+      `INSERT INTO orders (id, lead_id, product_type, sku, operation, quantity, term_months, facts, state, created_by, created_at, updated_at)
+       VALUES ('ord_pre6', 'lead_pre5', 'workspace', 'ws-starter', 'new', 1, 12, '{}', 'active', 'a', $1, $1)`,
+      [at],
+    );
+    await pool.query(
+      `INSERT INTO quotes (id, order_id, product_type, sku, quantity, term_months, billable_units, list_unit_price_minor,
+         list_currency, amount_minor, currency, price_table_version, policy_refs, valid_until, created_at)
+       VALUES ('quo_pre6', 'ord_pre6', 'workspace', 'ws-starter', 1, 12, 12, 100, 'BOB', 1200, 'BOB', 'v', '[]', $1, $1)`,
+      [at],
+    );
+    await pool.query(
+      `INSERT INTO charges (id, quote_id, order_id, provider, idempotency_key, amount_minor, currency, status, created_at, updated_at)
+       VALUES ('chg_pre6', 'quo_pre6', 'ord_pre6', 'kaia-pay', 'idem_pre6_${run}', 1200, 'BOB', 'paid', $1, $1)`,
+      [at],
+    );
+    await pool.query(
+      `INSERT INTO customers (id, lead_id, created_from_order_id, status, created_at, updated_at)
+       VALUES ('cus_pre6', 'lead_pre5', 'ord_pre6', 'active', $1, $1)`,
+      [at],
+    );
+    await pool.query(
+      `INSERT INTO invoices (id, customer_id, order_id, charge_id, kind, issued_on, created_by, created_at)
+       VALUES ('inv_pre6', 'cus_pre6', 'ord_pre6', 'chg_pre6', 'receipt', '2033-06-02', 'system:accounts', $1)`,
+      [at],
+    );
+    // A legacy hosted-domain session (no contact), as 005 allowed.
+    const legacyToken = 'L'.repeat(43);
+    await pool.query(
+      `INSERT INTO customer_sessions (id, token_hash, customer_id, contact_id, method, google_hd, created_at, last_seen_at, expires_at)
+       VALUES ('ses_pre6', $1, 'cus_pre6', NULL, 'google', 'example-customer.test', $2, $2, $3)`,
+      [sessionTokenHash(legacyToken), at, new Date('2099-01-01T00:00:00Z')],
+    );
+    expect(await migrate(pool)).toEqual(['006_invoice_billing_identity.sql']);
+    expect(await migrate(pool)).toEqual([]);
+    await pool.query(await readFile(join(MIGRATIONS_DIR, '006_invoice_billing_identity.sql'), 'utf8'));
+    expect(
+      (
+        await pool.query(
+          `SELECT kind, issued_on::text AS issued_on, legal_name, nit FROM invoices WHERE id = 'inv_pre6'`,
+        )
+      ).rows,
+    ).toEqual([{ kind: 'receipt', issued_on: '2033-06-02', legal_name: null, nit: null }]);
+    expect(
+      (await pool.query(`SELECT contact_id, revoked_at FROM customer_sessions WHERE id = 'ses_pre6'`)).rows,
+    ).toEqual([{ contact_id: null, revoked_at: null }]);
+    // New constraints: NIT digits on invoices; a new session must name its contact.
+    await expect(pool.query(`UPDATE invoices SET nit = '12-34' WHERE id = 'inv_pre6'`)).rejects.toThrow(
+      /invoices_nit_check/,
+    );
+    await expect(
+      pool.query(
+        `INSERT INTO customer_sessions (id, token_hash, customer_id, contact_id, method, google_hd, created_at, last_seen_at, expires_at)
+         VALUES ('ses_bad6', $1, 'cus_pre6', NULL, 'google', 'example-customer.test', $2, $2, $3)`,
+        ['f'.repeat(64), at, new Date('2099-01-01T00:00:00Z')],
+      ),
+    ).rejects.toThrow(/customer_sessions_contact_required/);
+    // The application revokes the legacy contact-less session on its next use (the revoke passes the check).
+    const h = await pgHarness(new ManualClock(new Date('2033-06-02T12:00:30Z')));
+    expect(await h.services.customerAuth.authenticate(legacyToken)).toBeNull();
+    expect(
+      (await pool.query(`SELECT revoked_reason FROM customer_sessions WHERE id = 'ses_pre6'`)).rows,
+    ).toEqual([{ revoked_reason: 'no_contact' }]);
   });
 
   it('constraints: never auto-renew, NIT digits only, unique (NIT, domain), one receipt per charge', async () => {
@@ -174,6 +244,12 @@ describe.skipIf(!DATABASE_URL)('customer accounts on Postgres (integration)', ()
       const c = await paidCustomer(h, { handle: email, termMonths: 1, quantity: 2 });
       const contact = (await h.repos.contacts.listForCustomer(c.customer.id))[0]!;
       await h.repos.contacts.markVerified(contact.id, h.clock.now());
+      // Billing identity recorded after the first receipt: backfilled there, snapshotted on the renewal's.
+      const billing = await h.services.accounts.setBillingData(
+        c.customer.id,
+        { legalName: 'Empresa Ficticia S.R.L.', nit: '0000000' },
+        'board:t',
+      );
       const q = await h.services.accounts.createRenewalQuote({
         customerId: c.customer.id,
         subscriptionId: c.subscription!.id,
@@ -202,7 +278,8 @@ describe.skipIf(!DATABASE_URL)('customer accounts on Postgres (integration)', ()
           span: s.expiresAt.getTime() - s.startsAt.getTime(),
           renewed: s.lastRenewalOrderId === q.order.id,
         })),
-        docs: ov.invoices.map((i) => [i.kind, i.issuedOn]),
+        docs: ov.invoices.map((i) => [i.kind, i.issuedOn, i.legalName, i.nit]),
+        backfilled: billing.documentsBackfilled,
         contacts: ov.contacts.map((x) => [x.kind, x.role, x.verifiedAt !== null]),
         links: (await Promise.all([c.orderId, q.order.id].map((id) => h.repos.orderLinks.get(id)))).map(
           (l) => l?.effect,
@@ -223,6 +300,11 @@ describe.skipIf(!DATABASE_URL)('customer accounts on Postgres (integration)', ()
     expect(pgr).toEqual(mem);
     expect(mem.subs[0]!.seats).toBe(4);
     expect(mem.links).toEqual(['subscription_created', 'subscription_extended']);
+    expect(mem.backfilled).toBe(1);
+    expect(mem.docs.map((d) => d.slice(2))).toEqual([
+      ['Empresa Ficticia S.R.L.', '0000000'],
+      ['Empresa Ficticia S.R.L.', '0000000'],
+    ]);
   });
 
   it('erasure respects foreign keys: sessions, reminders, outbox, contacts, links go; invoices stay', async () => {
@@ -250,7 +332,19 @@ describe.skipIf(!DATABASE_URL)('customer accounts on Postgres (integration)', ()
       ),
     );
     expect((await h.services.renewalReminders.run({ dryRun: false })).items).toHaveLength(1);
-    await h.services.privacy.eraseSubject(c.leadId);
+    await h.services.accounts.setBillingData(
+      c.customer.id,
+      { legalName: 'Empresa Ficticia Dos S.R.L.', nit: '00000002' },
+      'board:t',
+    );
+    // Not cancelled at the vendor yet: deferred, nothing deleted, erasure case opened.
+    const deferred = await h.services.privacy.eraseSubject(c.leadId);
+    expect(deferred).toMatchObject({ deferred: true, subscriptionIds: [c.subscription!.id] });
+    const live = async (sql: string) => Number((await pool.query(sql, [c.customer.id])).rows[0].n);
+    expect(await live('SELECT COUNT(*) AS n FROM customer_contacts WHERE customer_id = $1')).toBe(1);
+    expect(await live('SELECT COUNT(*) AS n FROM customer_sessions WHERE customer_id = $1')).toBe(1);
+    await h.services.accounts.cancelSubscription(c.subscription!.id, 'board:t');
+    expect((await h.services.privacy.eraseSubject(c.leadId)).deferred).toBeFalsy();
     const count = async (sql: string) => Number((await pool.query(sql, [c.customer.id])).rows[0].n);
     expect(await count('SELECT COUNT(*) AS n FROM customer_contacts WHERE customer_id = $1')).toBe(0);
     expect(await count('SELECT COUNT(*) AS n FROM customer_sessions WHERE customer_id = $1')).toBe(0);
@@ -262,6 +356,11 @@ describe.skipIf(!DATABASE_URL)('customer accounts on Postgres (integration)', ()
       ),
     ).toBe(0);
     expect(await count('SELECT COUNT(*) AS n FROM invoices WHERE customer_id = $1')).toBe(1);
+    // The tax-document snapshot survives erasure (about 5 years, to be confirmed with a lawyer).
+    expect(
+      (await pool.query('SELECT legal_name, nit FROM invoices WHERE customer_id = $1', [c.customer.id])).rows,
+    ).toEqual([{ legal_name: 'Empresa Ficticia Dos S.R.L.', nit: '00000002' }]);
+    expect(await h.repos.customers.get(c.customer.id)).toMatchObject({ legalName: null, nit: null });
     expect(await h.repos.customers.get(c.customer.id)).toMatchObject({
       status: 'closed',
       primaryDomain: null,
