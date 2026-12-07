@@ -3,7 +3,12 @@ import type { Order, PolicyRef, Quote } from '../domain/model.js';
 import { formatMoney } from '../domain/money.js';
 import { computePrice } from '../domain/pricing/price-table.js';
 import { analyticsOf, type AppContext, createBoardTask } from './context.js';
+
+/** Workspace plugin reason for a domain that already has a suite tenant (transfer flow → human). */
+export const EXISTING_TENANT_REASON = 'existing_tenant_detected_transfer_required';
 import { loadOrder, transitionOrder } from './orders.js';
+
+export type CreateQuoteResult = Awaited<ReturnType<QuoteService['createQuote']>>;
 
 export interface CreateQuoteInput {
   leadId: string;
@@ -16,6 +21,12 @@ export interface CreateQuoteInput {
   facts: Record<string, unknown>;
   locale: string | null;
   agentId: string;
+  /**
+   * Internal only (AccountService, never an MCP argument): the subscription this renewal continues. With it,
+   * the "existing tenant" hold is dropped if the quote keeps the plan, does not reduce seats and the
+   * subscription is the lead's own active one for the same domain.
+   */
+  renewalOf?: string | null;
 }
 
 /**
@@ -95,7 +106,19 @@ export class QuoteService {
     const sku = this.ctx.products.sku(input.productType, input.sku);
 
     // 1. Eligibility is checked by code BEFORE any quote exists.
-    const eligibility = await plugin.checkEligibility(facts);
+    let eligibility = await plugin.checkEligibility(facts);
+    // A renewal of the customer's own active subscription (same domain, same plan, not fewer seats): the
+    // "existing tenant" we detect is ours, so it is not a transfer (other holds, caps and policies apply).
+    if (
+      input.operation === 'renewal' &&
+      input.renewalOf &&
+      eligibility.requiresHuman &&
+      eligibility.reasons.length > 0 &&
+      eligibility.reasons.every((r) => r === EXISTING_TENANT_REASON) &&
+      (await this.isOwnRenewal(input.renewalOf, lead.id, plugin.type, input.sku, input.quantity, facts))
+    ) {
+      eligibility = { eligible: true, reasons: ['renewal_of_own_subscription'], requiresHuman: false };
+    }
     if (!eligibility.eligible) {
       throw new DomainError('not_eligible', 'Customer/product is not eligible', {
         reasons: eligibility.reasons,
@@ -195,6 +218,33 @@ export class QuoteService {
       held: order.state === 'awaiting_human',
     });
     return { order, quote, eligibility };
+  }
+
+  /** The subscription is the lead's customer's active one for this product, domain and SKU, not fewer seats. */
+  private async isOwnRenewal(
+    subscriptionId: string,
+    leadId: string,
+    productType: string,
+    sku: string,
+    quantity: number,
+    facts: Record<string, unknown>,
+  ) {
+    const domain = typeof facts.domain === 'string' ? facts.domain : null;
+    const customer = await this.ctx.repos.customers.getByLead(leadId);
+    const sub = await this.ctx.repos.subscriptions.get(subscriptionId);
+    return (
+      !!domain &&
+      !!customer &&
+      !customer.erasedAt &&
+      customer.status !== 'closed' &&
+      !!sub &&
+      sub.customerId === customer.id &&
+      sub.status === 'active' &&
+      sub.productType === productType &&
+      sub.productSku === sku &&
+      sub.domain === domain &&
+      quantity >= sub.seats
+    );
   }
 
   async getQuote(quoteId: string) {

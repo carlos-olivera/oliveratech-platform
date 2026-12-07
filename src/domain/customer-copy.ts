@@ -59,3 +59,31 @@ export function policyLabelEs(ref: Pick<PolicyRef, 'docId' | 'version'>, kbTitle
 /** Charge QR template fallbacks: Meta rejects empty template parameters. */
 export const CHARGE_REFERENCE_MISSING_ES = 'sin referencia';
 export const CHARGE_EXPIRY_MISSING_ES = 'la fecha indicada en el QR';
+
+// ---------------------------------------------------------------- renewal reminders
+
+/**
+ * Renewal reminder copy (Spanish), rendered by code from the subscription. Only absolute dates (the
+ * text stays true between board approval and delivery), no amounts (the quote is made in Mi cuenta from
+ * the price table), no "paid"/"active" claims and no token in the link. WhatsApp utility template
+ * parameters, in order: {{1}} domain, {{2}} expiry date, {{3}} Mi cuenta link.
+ */
+export function renewalReminderCopy(r: {
+  plan: string;
+  seats: number;
+  domain: string | null;
+  expiresOn: string;
+  portalUrl: string;
+}): { subject: string; text: string; whatsappParams: string[] } {
+  const what = r.domain ?? 'tu cuenta';
+  return {
+    subject: `Tu suscripción para ${what} vence el ${r.expiresOn}`,
+    text:
+      `Hola:\n\nTu suscripción ${r.plan} (${r.seats} ${r.seats === 1 ? 'usuario' : 'usuarios'}) para ${what} ` +
+      `vence el ${r.expiresOn}. No se renueva automáticamente.\n\n` +
+      `Para renovarla entra a Mi cuenta: ${r.portalUrl}\n` +
+      'Ahí verás la cotización, las condiciones y el QR para pagar.\n\n' +
+      'Si ya la renovaste, ignora este mensaje.',
+    whatsappParams: [what, r.expiresOn, r.portalUrl],
+  };
+}

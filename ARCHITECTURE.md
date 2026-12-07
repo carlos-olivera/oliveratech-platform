@@ -26,26 +26,32 @@ src/
     send-policy.ts           outbound bands: auto / draft_for_approval / never
     whatsapp.ts              24 h service window, inbound classification, status ordering
     web-agent.ts             handoff tokens, voice availability under the monthly cap, channel alarms
+    accounts.ts              customers, contacts, subscriptions (never auto-renew), terms in La Paz months,
+                             reminder milestones, OTP/session/CSRF hashing helpers
     time.ts                  America/La_Paz display, calendar days/months, business hours
     rate-limit.ts            token bucket (per agent / per IP)
     ledger.ts                hash-chain function
     kb/                      document format, chunking, content hash, price linter
     products/                ProductTypePlugin contract + registry
   ports/           Interfaces: repositories, PaymentProvider, PaymentEventVerifier, embeddings, channels, DNS,
-                   WhatsAppClient + WhatsAppWebhookVerifier, PostCallWebhookVerifier + ElevenLabsAccount
+                   WhatsAppClient + WhatsAppWebhookVerifier, PostCallWebhookVerifier + ElevenLabsAccount,
+                   EmailSender, DocumentStorage, GoogleOidcClient (accounts.ts)
   application/     Use cases: quote, charge, payment events, fulfillment, messaging, CRM, KB, KB sync,
                    privacy, finance, board, channel gateway (WhatsApp inbound) + WhatsApp outbound,
                    analytics (metrics, KB gaps, abandonment sweep), WhatsApp → web handoff,
-                   web conversations (post-call webhook, public status), channel usage
+                   web conversations (post-call webhook, public status), channel usage,
+                   customer accounts (account, customer auth, renewal reminders)
   adapters/        postgres/ (pg + pgvector), memory/, payments/fake-provider.ts,
                    payments/kaia-pay/{rest-provider,webhook-verifier}.ts, embeddings/, file price table,
                    recording channel gateway, whatsapp/{graph-client,webhook,fake-client}.ts,
-                   analytics/ (no-op and PostHog sinks), elevenlabs/{webhook,account}.ts
+                   analytics/ (no-op and PostHog sinks), elevenlabs/{webhook,account}.ts,
+                   email/ (Resend + fakes), storage/ (not configured + memory), google/oidc.ts
   products/        workspace plugin + stub plugins (virtual-card, mobile-topup, software-subscription)
   mcp/             tools.ts (catalogue), roles.ts (allow-lists), capabilities.ts (forbidden list),
                    executor.ts (authz → rate limit → validation → handler → audit), auth.ts, rate-limit.ts
   http/            node:http server: POST /mcp, POST <WEBHOOK_PATH>, GET+POST <WHATSAPP_WEBHOOK_PATH>,
-                   POST /webhooks/elevenlabs/post-call, GET /public/web-agent/status, GET /healthz
+                   POST /webhooks/elevenlabs/post-call, GET /public/web-agent/status, GET /healthz,
+                   /cuenta/* ("Mi cuenta" portal, server-rendered, portal.ts + portal-views.ts)
   cli/             board, migrate, kb-sync, kb-lint, privacy-purge, stdio (dev MCP)
   config/env.ts    zod-validated environment, boot rules
   observability/   JSON logger with mandatory redaction
@@ -319,6 +325,15 @@ transcript, no audio); a conversation linked to a lead (via the agent's `X-Corre
 summary as a CRM note. Voice availability under the monthly cap is a pure domain rule exposed to the widget
 by `GET /public/web-agent/status`; `get_channel_usage` reports usage and alarms. Details:
 [docs/channels/elevenlabs.md](docs/channels/elevenlabs.md).
+
+### Customer accounts ("Mi cuenta")
+
+A customer and its subscriptions are created by code from verified payments (post-commit, exactly once per
+order, plus a sweep); nothing renews automatically. Customers sign in without passwords (e-mail one-time code
+via Resend, optional Google OIDC) at `/cuenta`, renew through the existing quote/terms/charge path, and open the
+web agent with a customer-scoped single-use link whose tools act on that customer only. Sensitive changes are
+cases for humans. Renewal reminders (30/15/7/1 days) are outbox items waiting for board approval by default.
+Details: [docs/customer-accounts.md](docs/customer-accounts.md).
 
 ## 12. Alternatives considered
 

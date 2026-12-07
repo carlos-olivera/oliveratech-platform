@@ -4,6 +4,7 @@ import { DEFAULT_VOICE_LIMITS, type VoiceLimits } from '../domain/web-agent.js';
 import type { PriceTable } from '../domain/pricing/price-table.js';
 import type { ProductRegistry } from '../domain/products/registry.js';
 import type { Logger } from '../observability/logger.js';
+import type { DocumentStorage, EmailSender, GoogleOidcClient } from '../ports/accounts.js';
 import type { ChannelGateway } from '../ports/misc.js';
 import type { PaymentProvider } from '../ports/payments.js';
 import type { Repos, TransactionRunner } from '../ports/repositories.js';
@@ -50,6 +51,68 @@ export const DEFAULT_WEB_SETTINGS: WebAgentSettings = {
   elevenlabs: { enabled: false, agentIds: [], verifier: null, account: null },
 };
 
+/** Customer accounts: "Mi cuenta" portal, passwordless auth and renewal reminders. */
+export interface AccountSettings {
+  /** Routes under /cuenta exist only when true. */
+  portalEnabled: boolean;
+  /** https origin that serves /cuenta (Origin checks, links in reminders), no trailing slash. */
+  portalOrigin: string;
+  /** AUTH_CODE_PEPPER: HMAC key for OTP codes, e-mail/IP pseudonyms, CSRF and OIDC state cookies. */
+  pepper: string | null;
+  otp: {
+    /** AUTH_OTP_DIRECT_SEND: the single documented exception to "outbound needs approval". false = login off. */
+    directSend: boolean;
+    ttlMinutes: number;
+    maxAttempts: number;
+    perEmail15m: number;
+    perEmailDay: number;
+    perIp15m: number;
+    perIpDay: number;
+  };
+  session: { absoluteHours: number; idleMinutes: number };
+  google: { enabled: boolean; client: GoogleOidcClient | null; redirectUrl: string | null };
+  /** Customer-scoped web-agent links: validity, and how long a redeemed link binds the conversation. */
+  handoffTtlMinutes: number;
+  agentBindingHours: number;
+  reminders: {
+    /** RENEWAL_REMINDERS_REQUIRE_APPROVAL (default true): every reminder waits for board approval. */
+    requireApproval: boolean;
+    /** Approved WhatsApp utility template name for the 1-day reminder; null = WhatsApp skipped. */
+    whatsappTemplate: string | null;
+  };
+  email: EmailSender;
+  storage: DocumentStorage;
+  /** Client IP from the last X-Forwarded-For entry (set by our trusted proxy). */
+  trustProxy: boolean;
+  /** Minimum response time of "send me a code" (hides whether the e-mail has an account). */
+  otpMinResponseMs: number;
+}
+
+export const DEFAULT_ACCOUNT_SETTINGS: AccountSettings = {
+  portalEnabled: false,
+  portalOrigin: 'https://www.oliveratech.com',
+  pepper: null,
+  otp: {
+    directSend: true,
+    ttlMinutes: 10,
+    maxAttempts: 5,
+    perEmail15m: 3,
+    perEmailDay: 10,
+    perIp15m: 10,
+    perIpDay: 50,
+  },
+  session: { absoluteHours: 12, idleMinutes: 30 },
+  google: { enabled: false, client: null, redirectUrl: null },
+  handoffTtlMinutes: 15,
+  agentBindingHours: 2,
+  reminders: { requireApproval: true, whatsappTemplate: null },
+  // Not configured: sends fail and documents are unavailable (adapters are wired in app.ts).
+  email: { configured: false, send: async () => ({ ok: false, reason: 'email_not_configured' }) },
+  storage: { configured: false, get: async () => null },
+  trustProxy: false,
+  otpMinResponseMs: 400,
+};
+
 /** Everything application services need. Built once by the composition root (src/app.ts). */
 export interface AppContext {
   repos: Repos;
@@ -69,6 +132,12 @@ export interface AppContext {
   analytics?: AnalyticsEmitter;
   /** Web agent settings; absent = defaults (ElevenLabs webhook disabled). */
   web?: WebAgentSettings;
+  /** Customer accounts; absent = defaults (portal disabled, e-mail and storage not configured). */
+  accounts?: AccountSettings;
+}
+
+export function accountsOf(ctx: AppContext): AccountSettings {
+  return ctx.accounts ?? DEFAULT_ACCOUNT_SETTINGS;
 }
 
 export function webSettingsOf(ctx: AppContext): WebAgentSettings {

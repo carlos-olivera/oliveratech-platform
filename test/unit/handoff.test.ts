@@ -384,6 +384,11 @@ describe('role web_attention (deny by default)', () => {
       'accept_quote_terms',
       'issue_charge',
       'confirm_provisioning_data',
+      // Customer-scoped account tools (only work in a conversation opened from "Mi cuenta").
+      'get_customer_account',
+      'list_subscriptions',
+      'request_renewal_quote',
+      'request_account_change',
     ];
     expect([...ROLE_TOOLS.web_attention].sort()).toEqual([...new Set(expected)].sort());
     expect(ROLE_TOOLS.web_attention).toContain('resume_handoff');

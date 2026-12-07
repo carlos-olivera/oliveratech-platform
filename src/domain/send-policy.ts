@@ -24,9 +24,16 @@ export const TRANSACTIONAL_TEMPLATES = [
 ] as const;
 export type TransactionalTemplate = (typeof TRANSACTIONAL_TEMPLATES)[number];
 
+/**
+ * Templates used only by deterministic jobs (never by agents through send_message): the renewal
+ * reminder is rendered by code from the subscription and goes through this same policy.
+ */
+export const SYSTEM_TEMPLATES = ['renewal_reminder'] as const;
+export type SystemTemplate = (typeof SYSTEM_TEMPLATES)[number];
+
 export interface SendPolicyInput {
   kind: OutboundKind;
-  templateId: TransactionalTemplate | null;
+  templateId: TransactionalTemplate | SystemTemplate | null;
   body: string;
   thread: Thread | null;
   orderState: OrderState | null;

@@ -9,8 +9,8 @@ import {
   CASE_STATUSES,
   CHANNELS,
   CONSENT_PURPOSES,
-  HANDOFF_REASONS,
   LEAD_STAGES,
+  WHATSAPP_HANDOFF_REASONS,
   type AgentIdentity,
   type AgentRole,
 } from '../domain/model.js';
@@ -23,6 +23,14 @@ import {
 } from '../domain/analytics.js';
 import { presentQuestion } from '../application/analytics-service.js';
 import { HANDOFF_TOKEN_INPUT_MAX } from '../application/handoff-service.js';
+import {
+  customerAgentContext,
+  presentContactMasked,
+  presentInvoice,
+  presentSubscription,
+} from '../application/account-views.js';
+import { ACCOUNT_CHANGE_KINDS } from '../domain/accounts.js';
+import type { CreateQuoteResult } from '../application/quote-service.js';
 import type { Capability } from './capabilities.js';
 import { isToolAllowed } from './roles.js';
 
@@ -73,6 +81,32 @@ const facts = z
 
 function define<S extends z.ZodObject>(def: ToolDefinition<S>): ToolDefinition {
   return def as unknown as ToolDefinition;
+}
+
+/** create_quote / request_renewal_quote result: figures computed by code only. */
+function presentCreatedQuote(r: CreateQuoteResult) {
+  return {
+    order_id: r.order.id,
+    order_state: r.order.state,
+    hold_reason: r.order.holdReason,
+    quote: {
+      quote_id: r.quote.id,
+      amount_minor: r.quote.amountMinor,
+      currency: r.quote.currency,
+      display: formatMoney(r.quote),
+      valid_until: r.quote.validUntil.toISOString(),
+      policies_to_disclose: r.quote.policyRefs.map((p) => ({
+        doc_id: p.docId,
+        version: p.version,
+        content_hash: p.contentHash,
+      })),
+    },
+    eligibility_notes: r.eligibility.reasons,
+    next_step:
+      r.order.state === 'quoted'
+        ? 'Disclose the policies (get_policy) and record acceptance with accept_quote_terms before issue_charge.'
+        : 'Order held for human review; tell the customer a team member will follow up.',
+  };
 }
 
 export const TOOLS: readonly ToolDefinition[] = [
@@ -331,28 +365,7 @@ export const TOOLS: readonly ToolDefinition[] = [
         locale: i.locale ?? null,
         agentId: c.identity.agentId,
       });
-      return {
-        order_id: r.order.id,
-        order_state: r.order.state,
-        hold_reason: r.order.holdReason,
-        quote: {
-          quote_id: r.quote.id,
-          amount_minor: r.quote.amountMinor,
-          currency: r.quote.currency,
-          display: formatMoney(r.quote),
-          valid_until: r.quote.validUntil.toISOString(),
-          policies_to_disclose: r.quote.policyRefs.map((p) => ({
-            doc_id: p.docId,
-            version: p.version,
-            content_hash: p.contentHash,
-          })),
-        },
-        eligibility_notes: r.eligibility.reasons,
-        next_step:
-          r.order.state === 'quoted'
-            ? 'Disclose the policies (get_policy) and record acceptance with accept_quote_terms before issue_charge.'
-            : 'Order held for human review; tell the customer a team member will follow up.',
-      };
+      return presentCreatedQuote(r);
     },
   }),
   define({
@@ -650,7 +663,7 @@ export const TOOLS: readonly ToolDefinition[] = [
       'one; at most 5 per conversation per 24 h. Never read the url aloud or put it in notes.',
     capabilities: ['handoff:create'],
     readOnly: false,
-    input: z.strictObject({ thread_id: id('thr'), reason: z.enum(HANDOFF_REASONS) }),
+    input: z.strictObject({ thread_id: id('thr'), reason: z.enum(WHATSAPP_HANDOFF_REASONS) }),
     handler: async (i, c, s) =>
       s.handoffs.createLink({ threadId: i.thread_id, reason: i.reason, agentId: c.identity.agentId }),
   }),
@@ -672,6 +685,95 @@ export const TOOLS: readonly ToolDefinition[] = [
         identity: c.identity,
         clientCorrelationId: c.clientCorrelationId ?? null,
       }),
+  }),
+
+  // ------------------------------------------------------------------ Customer account (customer-scoped)
+  define({
+    name: 'get_customer_account',
+    description:
+      'Account of the customer who opened this conversation from "Mi cuenta" (only after resume_handoff with their ' +
+      'link): legal name, subscriptions with expiry and days left, open cases, invoices/receipts, contacts (masked). ' +
+      'Refuses in any other conversation. Never ask the customer for an id: the account is fixed by the link.',
+    capabilities: ['account:read'],
+    readOnly: true,
+    input: z.strictObject({}),
+    handler: async (_i, c, s) => {
+      const customer = await s.accounts.requireBoundCustomer(c.identity, c.clientCorrelationId ?? null);
+      const repos = s.ctx.repos;
+      return {
+        ...(await customerAgentContext(repos, customer, s.ctx.clock.now())),
+        invoices: (await repos.invoices.listForCustomer(customer.id)).slice(0, 20).map(presentInvoice),
+        contacts: (await repos.contacts.listForCustomer(customer.id)).map(presentContactMasked),
+        notice:
+          'Account data is changed only by a person: use request_account_change for contacts, legal data or domains.',
+      };
+    },
+  }),
+  define({
+    name: 'list_subscriptions',
+    description:
+      'Subscriptions of the customer bound to this conversation (customer-scoped handoff only): domain, plan, seats, ' +
+      'term, expiry, days left. Nothing renews automatically.',
+    capabilities: ['account:read'],
+    readOnly: true,
+    input: z.strictObject({}),
+    handler: async (_i, c, s) => {
+      const customer = await s.accounts.requireBoundCustomer(c.identity, c.clientCorrelationId ?? null);
+      const now = s.ctx.clock.now();
+      return {
+        subscriptions: (await s.ctx.repos.subscriptions.listForCustomer(customer.id)).map((x) =>
+          presentSubscription(x, now),
+        ),
+      };
+    },
+  }),
+  define({
+    name: 'request_renewal_quote',
+    description:
+      "Quote the renewal of one of the bound customer's subscriptions (same plan; optionally more seats or another " +
+      'allowed term) through the normal quote path: amount from the price table, policies to disclose, caps. Then ' +
+      'continue as with any quote (accept_quote_terms → issue_charge). Fewer seats or changes before expiry: ' +
+      'request_account_change.',
+    capabilities: ['quote:create'],
+    readOnly: false,
+    input: z.strictObject({
+      subscription_id: id('sub'),
+      seats: z.number().int().min(1).max(10_000).optional(),
+      term_months: z.number().int().min(1).max(60).optional(),
+    }),
+    handler: async (i, c, s) => {
+      const customer = await s.accounts.requireBoundCustomer(c.identity, c.clientCorrelationId ?? null);
+      const r = await s.accounts.createRenewalQuote({
+        customerId: customer.id,
+        subscriptionId: i.subscription_id,
+        seats: i.seats ?? null,
+        termMonths: i.term_months ?? null,
+        agentId: c.identity.agentId,
+      });
+      return presentCreatedQuote(r);
+    },
+  }),
+  define({
+    name: 'request_account_change',
+    description:
+      'Ask a person to change account data of the bound customer (admin e-mail, contacts, roles, legal name/NIT, ' +
+      'domain transfer, extra seats before expiry, or `erasure` to close the account and delete their data). Nothing ' +
+      'changes automatically: it opens a case and the team verifies and performs it (for erasure, the service is ' +
+      'first cancelled with the vendor). Tell the customer the request was sent; do not promise a time.',
+    capabilities: ['account:request'],
+    readOnly: false,
+    input: z.strictObject({ change: z.enum(ACCOUNT_CHANGE_KINDS), details: text(500).optional() }),
+    handler: async (i, c, s) => {
+      const customer = await s.accounts.requireBoundCustomer(c.identity, c.clientCorrelationId ?? null);
+      const r = await s.accounts.requestChange({
+        customerId: customer.id,
+        kind: i.change,
+        details: i.details ?? null,
+        actor: c.identity.agentId,
+        source: 'agent',
+      });
+      return { case_id: r.caseId, status: 'request_sent' };
+    },
   }),
 
   // ------------------------------------------------------------------ Finance (read-only)

@@ -32,6 +32,17 @@ import type {
   UnansweredStatus,
 } from '../domain/analytics.js';
 import type { OrderState } from '../domain/order/state-machine.js';
+import type {
+  ContactKind,
+  Customer,
+  CustomerContact,
+  CustomerOrderLink,
+  CustomerSession,
+  Invoice,
+  OtpChallenge,
+  RenewalReminder,
+  Subscription,
+} from '../domain/accounts.js';
 import type { KbCandidate, KbChunk, KbDocument, KbSearchFilter } from '../domain/kb/model.js';
 
 /**
@@ -203,6 +214,8 @@ export interface OutboxRepo {
   ): Promise<void>;
   listPendingApproval(): Promise<OutboxMessage[]>;
   deleteForLead(leadId: string): Promise<void>;
+  /** Erasure: deletes messages addressed to contacts of the customer or about its subscriptions. */
+  deleteForCustomer(customerId: string): Promise<void>;
   /**
    * Marketing messages that left (status `sent`, decided in [from, to)) without a board decision
    * (`decided_by` not starting with `board:`). Should always be 0: marketing is never `auto`.
@@ -281,6 +294,10 @@ export interface HandoffRepo {
   countCreatedForThreadSince(threadId: string, since: Date): Promise<number>;
   /** Revokes every unconsumed, unrevoked link of the thread; returns how many. */
   revokeOpenForThread(threadId: string, at: Date): Promise<number>;
+  /** Customer-scoped links created strictly after `since`. */
+  countCreatedForCustomerSince(customerId: string, since: Date): Promise<number>;
+  /** Revokes every unconsumed, unrevoked customer-scoped link of the customer; returns how many. */
+  revokeOpenForCustomer(customerId: string, at: Date): Promise<number>;
   /**
    * Atomic single use: marks the link consumed only if it is unconsumed, unrevoked and not expired at
    * `at` (Postgres: one conditional UPDATE … RETURNING). Null for anything else — callers must not
@@ -297,7 +314,8 @@ export interface HandoffRepo {
 export interface WebConversationRepo {
   /**
    * Idempotent: the first link for a correlation id wins, except that a link carrying a handoff id
-   * replaces one without (the handoff identifies the customer authoritatively).
+   * replaces one without (the handoff identifies the customer authoritatively), and a link carrying a
+   * customer id (customer-scoped handoff) replaces one without.
    */
   upsertLink(l: WebConversationLink): Promise<void>;
   getLink(correlationId: string): Promise<WebConversationLink | null>;
@@ -317,10 +335,147 @@ export interface WebConversationRepo {
     to: Date;
   }): Promise<number>;
   listForLead(leadId: string): Promise<WebConversationRecord[]>;
+  /** Erasure of a customer: deletes conversation links bound to it. */
+  deleteLinksForCustomer(customerId: string): Promise<void>;
   /** Erasure: usage rows stay (no PII) but lose their lead/handoff link; links are deleted. */
   unlinkLead(leadId: string): Promise<void>;
   /** Retention: deletes usage rows started before `before`; returns the count. */
   deleteStartedBefore(before: Date): Promise<number>;
+}
+
+// ---------------------------------------------------------------- customer accounts
+
+export interface CustomerRepo {
+  /** Fails with `conflict` when the lead already has a customer or (nit, domain) is taken. */
+  insert(c: Customer): Promise<void>;
+  get(id: string): Promise<Customer | null>;
+  getByLead(leadId: string): Promise<Customer | null>;
+  /** Inside a transaction: reads and locks the customer row (Postgres: FOR UPDATE). */
+  lockForUpdate(id: string): Promise<Customer | null>;
+  update(
+    id: string,
+    patch: Partial<Pick<Customer, 'legalName' | 'nit' | 'primaryDomain' | 'status' | 'updatedAt'>>,
+  ): Promise<void>;
+  /** Erasure: personal/business identifiers set to null, status closed, erased_at set. */
+  markErased(id: string, at: Date): Promise<void>;
+}
+
+export interface CustomerContactRepo {
+  /** Fails with `conflict` when an active contact with the same (customer, kind, value) exists. */
+  insert(c: CustomerContact): Promise<void>;
+  get(id: string): Promise<CustomerContact | null>;
+  /** Active contacts of the customer, oldest first. */
+  listForCustomer(customerId: string): Promise<CustomerContact[]>;
+  /** Active contacts with this normalized value (any customer), oldest first. */
+  findActiveByValue(kind: ContactKind, value: string): Promise<CustomerContact[]>;
+  markVerified(id: string, at: Date): Promise<void>;
+  markRemoved(id: string, at: Date): Promise<void>;
+  /** Erasure: deletes every contact of the customer (removed ones too). */
+  deleteForCustomer(customerId: string): Promise<void>;
+}
+
+export interface SubscriptionRepo {
+  /** Fails with `conflict` when a subscription was already created from the order. */
+  insert(s: Subscription): Promise<void>;
+  get(id: string): Promise<Subscription | null>;
+  /** Newest expiry first. */
+  listForCustomer(customerId: string): Promise<Subscription[]>;
+  /** Non-cancelled subscriptions for the domain (any customer). */
+  listByDomain(domain: string): Promise<Subscription[]>;
+  update(
+    id: string,
+    patch: Partial<
+      Pick<
+        Subscription,
+        | 'productSku'
+        | 'seats'
+        | 'termMonths'
+        | 'expiresAt'
+        | 'status'
+        | 'vendorOrderRef'
+        | 'lastRenewalOrderId'
+        | 'domain'
+        | 'updatedAt'
+      >
+    >,
+  ): Promise<void>;
+  /** Active/pending subscriptions expiring in [from, to), soonest first. */
+  listExpiringBetween(from: Date, to: Date, limit: number): Promise<Subscription[]>;
+  /** Pending subscriptions whose creating order is `active` (activation sweep). */
+  listPendingWithActiveOrder(limit: number): Promise<Subscription[]>;
+}
+
+export interface InvoiceRepo {
+  /** Fails with `conflict` when the charge already has a document of that kind. */
+  insert(i: Invoice): Promise<void>;
+  get(id: string): Promise<Invoice | null>;
+  getByChargeKind(chargeId: string, kind: Invoice['kind']): Promise<Invoice | null>;
+  /** Newest first. */
+  listForCustomer(customerId: string): Promise<Invoice[]>;
+  /**
+   * Backfills the billing-identity snapshot of the customer's documents: `legal_name` / `nit` are set only
+   * where still null (a snapshot already taken is never overwritten). Returns the rows changed.
+   */
+  fillMissingBillingIdentity(
+    customerId: string,
+    identity: { legalName: string | null; nit: string | null },
+  ): Promise<number>;
+}
+
+export interface CustomerOrderLinkRepo {
+  /** Returns false when the order was already applied (exactly once). */
+  insertIfNew(l: CustomerOrderLink): Promise<boolean>;
+  get(orderId: string): Promise<CustomerOrderLink | null>;
+  update(
+    orderId: string,
+    patch: Pick<CustomerOrderLink, 'subscriptionId' | 'effect' | 'appliedAt'>,
+  ): Promise<void>;
+  listForCustomer(customerId: string): Promise<CustomerOrderLink[]>;
+  /** Orders with a verified payment (charge `paid`), no application record yet and a non-erased lead, oldest first. */
+  listPaidOrdersWithoutLink(limit: number): Promise<string[]>;
+}
+
+export interface OtpChallengeRepo {
+  /** Invalidates every open challenge of the e-mail; returns how many. */
+  invalidateOpen(emailHash: string, at: Date): Promise<number>;
+  /** Fails with `conflict` if another open challenge exists for the e-mail (race). */
+  insert(c: OtpChallenge): Promise<void>;
+  /** Challenges for the e-mail created strictly after `since` (send rate limit). */
+  countCreatedSince(emailHash: string, since: Date): Promise<number>;
+  /** Verification attempts on the e-mail's challenges created after `since` (per-e-mail failure brake). */
+  sumAttemptsSince(emailHash: string, since: Date): Promise<number>;
+  /** The open (unconsumed, not invalidated) challenge of the e-mail, if any. */
+  findOpen(emailHash: string): Promise<OtpChallenge | null>;
+  /**
+   * Atomically counts one verification attempt: only while the challenge is open, unexpired at `at` and
+   * below its attempt limit (Postgres: one conditional UPDATE … RETURNING). Null otherwise.
+   */
+  registerAttempt(id: string, at: Date): Promise<OtpChallenge | null>;
+  /** Atomic single use: true only for the caller that consumed it (open + unexpired at `at`). */
+  consume(id: string, at: Date): Promise<boolean>;
+  /** Retention: deletes challenges created before `before`; returns the count. */
+  deleteCreatedBefore(before: Date): Promise<number>;
+  deleteForEmail(emailHash: string): Promise<void>;
+}
+
+export interface CustomerSessionRepo {
+  insert(s: CustomerSession): Promise<void>;
+  getByTokenHash(hash: string): Promise<CustomerSession | null>;
+  touch(id: string, at: Date): Promise<void>;
+  revoke(id: string, at: Date, reason: string): Promise<void>;
+  revokeForCustomer(customerId: string, at: Date, reason: string): Promise<number>;
+  /** Retention: deletes sessions that expired (or were revoked) before `before`; returns the count. */
+  deleteEndedBefore(before: Date): Promise<number>;
+  deleteForCustomer(customerId: string): Promise<void>;
+  listForCustomer(customerId: string): Promise<CustomerSession[]>;
+}
+
+export interface RenewalReminderRepo {
+  /** Returns false when the (subscription, cycle, milestone, channel, contact) row exists (idempotency). */
+  insertIfNew(r: RenewalReminder): Promise<boolean>;
+  setOutbox(id: string, outboxId: string): Promise<void>;
+  listForSubscription(subscriptionId: string): Promise<RenewalReminder[]>;
+  deleteForSubscription(subscriptionId: string): Promise<void>;
 }
 
 export interface AgentRepo {
@@ -460,6 +615,14 @@ export interface Repos {
   analytics: AnalyticsRepo;
   handoffs: HandoffRepo;
   webConversations: WebConversationRepo;
+  customers: CustomerRepo;
+  contacts: CustomerContactRepo;
+  subscriptions: SubscriptionRepo;
+  invoices: InvoiceRepo;
+  orderLinks: CustomerOrderLinkRepo;
+  otp: OtpChallengeRepo;
+  sessions: CustomerSessionRepo;
+  reminders: RenewalReminderRepo;
 }
 
 /** Runs `fn` atomically. The Postgres adapter binds all repos to one transaction. */

@@ -10,7 +10,11 @@ const CONFIRMABLE_STATES: readonly Order['state'][] = ['quoted', 'charge_issued'
  * after `paid` (verified webhook) AND confirmed data; failures escalate and are never auto-retried.
  */
 export class FulfillmentService {
-  constructor(private readonly ctx: AppContext) {}
+  constructor(
+    private readonly ctx: AppContext,
+    /** Post-commit hook when an order became active (customer account: subscription → active). */
+    private readonly onActive: ((orderId: string) => Promise<void>) | null = null,
+  ) {}
 
   /**
    * Records the customer's double confirmation: the values as first stated and the values the
@@ -127,6 +131,16 @@ export class FulfillmentService {
     analyticsOf(this.ctx).emit(final.state === 'active' ? 'order_active' : 'order_failed', final.leadId, {
       product_type: final.productType,
     });
+    if (final.state === 'active' && this.onActive) {
+      try {
+        await this.onActive(final.id);
+      } catch (err) {
+        this.ctx.logger.error('post-activation account update failed; the sweep will retry', {
+          orderId: final.id,
+          err,
+        });
+      }
+    }
     return final;
   }
 }

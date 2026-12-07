@@ -546,7 +546,7 @@ describe('privacy: erasure covers WhatsApp data', () => {
     expect(exported.whatsappMessages.length).toBeGreaterThan(0);
 
     const r = await h.services.privacy.eraseSubject(lead.id);
-    expect(r.deleted).toBe(true);
+    expect(r).toMatchObject({ deleted: true });
     expect(await h.repos.leads.get(lead.id)).toBeNull();
     expect(await h.repos.whatsappMessages.listForLead(lead.id)).toEqual([]);
     expect(await h.repos.workItems.listForLead(lead.id)).toEqual([]);

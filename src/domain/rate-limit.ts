@@ -46,3 +46,44 @@ export class RateLimiter {
     return this.buckets.keys().next().value;
   }
 }
+
+/**
+ * Fixed-count sliding window ("at most `limit` events per `windowMs` per key"). In-process, bounded
+ * number of keys (least recently used evicted). Used for per-IP limits of the customer portal.
+ */
+export class WindowLimiter {
+  private readonly hits = new Map<string, number[]>();
+  constructor(
+    private readonly limit: number,
+    private readonly windowMs: number,
+    private readonly clock: Clock,
+    private readonly maxKeys = 10_000,
+  ) {}
+
+  private recent(key: string, now: number): number[] {
+    return (this.hits.get(key) ?? []).filter((t) => now - t < this.windowMs);
+  }
+
+  /** True when one more event is allowed now; consumes nothing. */
+  peek(key: string): boolean {
+    return this.recent(key, this.clock.now().getTime()).length < this.limit;
+  }
+
+  /** Records one event if allowed; false (and nothing recorded) when the window is full. */
+  take(key: string): boolean {
+    const now = this.clock.now().getTime();
+    const arr = this.recent(key, now);
+    this.hits.delete(key);
+    if (arr.length >= this.limit) {
+      this.hits.set(key, arr);
+      return false;
+    }
+    if (this.hits.size >= this.maxKeys) {
+      const lru = this.hits.keys().next().value;
+      if (lru !== undefined) this.hits.delete(lru);
+    }
+    arr.push(now);
+    this.hits.set(key, arr);
+    return true;
+  }
+}

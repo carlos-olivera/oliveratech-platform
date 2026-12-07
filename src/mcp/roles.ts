@@ -12,6 +12,17 @@ const CUSTOMER_FACING_READ = [
   'get_order_status',
 ] as const;
 
+/**
+ * Account tools for the customer bound to the conversation by a customer-scoped handoff ("Mi cuenta" →
+ * web agent; web_attention only, whose conversation id is per visitor). Without that binding they refuse; they take no customer id, so they cannot reach others.
+ */
+const CUSTOMER_ACCOUNT = [
+  'get_customer_account',
+  'list_subscriptions',
+  'request_renewal_quote',
+  'request_account_change',
+] as const;
+
 /** Customer attention common to the WhatsApp (attention) and web (web_attention) agents. */
 const ATTENTION_CORE = [
   ...CUSTOMER_FACING_READ,
@@ -51,6 +62,7 @@ export const ROLE_TOOLS: Readonly<Record<AgentRole, readonly string[]>> = {
     'accept_quote_terms',
     'issue_charge',
     'confirm_provisioning_data',
+    ...CUSTOMER_ACCOUNT,
   ],
   sales: [
     ...CUSTOMER_FACING_READ,

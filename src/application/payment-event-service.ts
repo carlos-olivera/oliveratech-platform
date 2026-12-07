@@ -17,6 +17,8 @@ interface ProcessOutcome {
   outcome: string;
   /** Post-commit follow-ups (provisioning attempt, customer notification). */
   paidOrderId?: string;
+  /** Any order whose payment was recorded (held or not): applied to the customer account post-commit. */
+  accountOrderId?: string;
   /** Analytics events emitted only after the transaction committed. */
   analytics?: PendingAnalyticsEvent[];
 }
@@ -34,6 +36,8 @@ export class PaymentEventService {
     private readonly verifier: PaymentEventVerifier,
     private readonly fulfillment: FulfillmentService,
     private readonly messaging: MessagingService,
+    /** Customer accounts (customer + subscription from the paid order); absent in older wiring. */
+    private readonly accounts: { applyPaidOrder(orderId: string): Promise<unknown> } | null = null,
   ) {}
 
   async ingest(req: WebhookRequest): Promise<IngestResult> {
@@ -116,8 +120,22 @@ export class PaymentEventService {
         }
         processed++;
         analyticsOf(this.ctx).emitAll(result.analytics);
+        if (result.accountOrderId) await this.applyToAccount(result.accountOrderId);
         if (result.paidOrderId) await this.afterPaid(result.paidOrderId);
       }
+    }
+  }
+
+  /**
+   * Post-commit and idempotent: a failure here never affects the recorded payment; the periodic
+   * account sweep (`AccountService.sync`) retries orders that were not applied.
+   */
+  private async applyToAccount(orderId: string) {
+    if (!this.accounts) return;
+    try {
+      await this.accounts.applyPaidOrder(orderId);
+    } catch (err) {
+      this.ctx.logger.error('customer account application failed; the sweep will retry', { orderId, err });
     }
   }
 
@@ -316,19 +334,30 @@ export class PaymentEventService {
         const reason = late ? 'late_payment_on_expired_quote' : 'payment_after_quote_expired';
         await transitionOrder(tx, paid, 'awaiting_human', now, reason);
         await this.task(tx, 'payment_review', reason, order.id, { eventId: ev.eventId });
-        return { status: 'processed', outcome: 'paid_held_for_review', analytics: confirmed(true) };
+        return {
+          status: 'processed',
+          outcome: 'paid_held_for_review',
+          analytics: confirmed(true),
+          accountOrderId: order.id,
+        };
       }
       return {
         status: 'processed',
         outcome: late ? 'paid_late' : 'paid',
         paidOrderId: order.id,
+        accountOrderId: order.id,
         analytics: confirmed(false),
       };
     }
     await this.task(tx, 'payment_review', `payment_received_in_state_${order.state}`, order.id, {
       eventId: ev.eventId,
     });
-    return { status: 'processed', outcome: 'paid_in_unexpected_state', analytics: confirmed(true) };
+    return {
+      status: 'processed',
+      outcome: 'paid_in_unexpected_state',
+      analytics: confirmed(true),
+      accountOrderId: order.id,
+    };
   }
 
   private async onChargeEnded(
