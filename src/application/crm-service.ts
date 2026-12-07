@@ -251,6 +251,10 @@ export class CrmService {
       // Resolving would lift the "money/legal → draft_for_approval" send-policy guard.
       throw new DomainError('forbidden', 'Billing, refund and legal cases can only be resolved by the board');
     }
+    if (input.status === 'resolved' && c.category === 'account_change' && !input.byBoard) {
+      // Account changes are performed by humans; an agent closing the case could hide the request.
+      throw new DomainError('forbidden', 'Account change requests can only be resolved by the board');
+    }
     const now = this.ctx.clock.now();
     await this.ctx.repos.cases.update(c.id, {
       ...(input.status ? { status: input.status } : {}),

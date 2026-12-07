@@ -175,7 +175,7 @@ export const ANALYTICS_EVENT_SCHEMAS = {
   }),
   handoff_link_sent: z.strictObject({
     reason: z.enum(HANDOFF_REASONS),
-    source_channel: z.enum(['whatsapp']),
+    source_channel: z.enum(['whatsapp', 'account']),
   }),
   handoff_link_opened: z.strictObject({
     reason: z.enum(HANDOFF_REASONS),

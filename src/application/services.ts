@@ -1,3 +1,4 @@
+import { AccountService } from './account-service.js';
 import { AbandonmentSweep, AnalyticsService } from './analytics-service.js';
 import { BoardService } from './board-service.js';
 import { ChannelGatewayService } from './channel-gateway-service.js';
@@ -5,6 +6,7 @@ import { ChannelUsageService } from './channel-usage-service.js';
 import { ChargeService, type ChargeServiceOptions } from './charge-service.js';
 import type { AppContext } from './context.js';
 import { CrmService } from './crm-service.js';
+import { CustomerAuthService } from './customer-auth-service.js';
 import { FinanceService } from './finance-service.js';
 import { FulfillmentService } from './fulfillment-service.js';
 import { HandoffService } from './handoff-service.js';
@@ -13,6 +15,7 @@ import { MessagingService } from './messaging-service.js';
 import { PaymentEventService } from './payment-event-service.js';
 import { PrivacyService } from './privacy-service.js';
 import { QuoteService } from './quote-service.js';
+import { RenewalReminderService } from './renewal-reminder-service.js';
 import type { PaymentEventVerifier } from '../ports/payments.js';
 import { WebConversationService } from './web-conversation-service.js';
 import { WhatsAppOutbound } from './whatsapp-outbound.js';
@@ -36,6 +39,9 @@ export interface Services {
   handoffs: HandoffService;
   webConversations: WebConversationService;
   channelUsage: ChannelUsageService;
+  accounts: AccountService;
+  customerAuth: CustomerAuthService;
+  renewalReminders: RenewalReminderService;
 }
 
 export function createServices(
@@ -44,20 +50,28 @@ export function createServices(
   chargeOpts?: ChargeServiceOptions,
 ): Services {
   const crm = new CrmService(ctx);
-  const fulfillment = new FulfillmentService(ctx);
+  // The account service is built below; activation reaches it through this late-bound hook.
+  let accounts: AccountService | null = null;
+  const fulfillment = new FulfillmentService(ctx, async (orderId) => {
+    await accounts?.onOrderActive(orderId);
+  });
   const waOutbound = ctx.whatsapp ? new WhatsAppOutbound(ctx, ctx.whatsapp) : null;
   const messaging = new MessagingService(ctx, crm, waOutbound);
+  const quotes = new QuoteService(ctx);
+  const charges = new ChargeService(ctx, chargeOpts);
+  const handoffs = new HandoffService(ctx);
+  accounts = new AccountService(ctx, quotes, charges, handoffs);
   return {
     ctx,
     crm,
-    quotes: new QuoteService(ctx),
-    charges: new ChargeService(ctx, chargeOpts),
+    quotes,
+    charges,
     fulfillment,
     messaging,
-    paymentEvents: new PaymentEventService(ctx, verifier, fulfillment, messaging),
+    paymentEvents: new PaymentEventService(ctx, verifier, fulfillment, messaging, accounts),
     finance: new FinanceService(ctx),
     board: new BoardService(ctx),
-    privacy: new PrivacyService(ctx, crm),
+    privacy: new PrivacyService(ctx, crm, accounts),
     kb: ctx.kb,
     whatsapp:
       ctx.whatsapp && waOutbound
@@ -65,8 +79,11 @@ export function createServices(
         : null,
     analytics: new AnalyticsService(ctx, crm),
     abandonmentSweep: new AbandonmentSweep(ctx),
-    handoffs: new HandoffService(ctx),
+    handoffs,
     webConversations: new WebConversationService(ctx),
     channelUsage: new ChannelUsageService(ctx),
+    accounts,
+    customerAuth: new CustomerAuthService(ctx),
+    renewalReminders: new RenewalReminderService(ctx, crm, messaging),
   };
 }

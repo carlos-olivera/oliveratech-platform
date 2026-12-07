@@ -10,7 +10,8 @@ import {
   hashHandoffToken,
 } from '../domain/web-agent.js';
 import { redactString } from '../observability/logger.js';
-import { analyticsOf, type AppContext, webSettingsOf } from './context.js';
+import { customerAgentContext } from './account-views.js';
+import { accountsOf, analyticsOf, type AppContext, webSettingsOf } from './context.js';
 
 const DAY_MS = 86_400_000;
 /** Messages of the WhatsApp thread included in the summary, and the per-message length cap. */
@@ -23,6 +24,8 @@ const CORRELATION_RE = /^[A-Za-z0-9_-]{8,64}$/;
 export const AGENT_FAILURE_FACTOR = 30;
 /** Upper bound on what resume_handoff accepts as input; the format itself is checked by the service. */
 export const HANDOFF_TOKEN_INPUT_MAX = 200;
+/** Customer-scoped links ("Mi cuenta" → web agent) per customer per rolling 24 h. */
+export const ACCOUNT_HANDOFF_MAX_PER_DAY = 10;
 
 /** 32 random bytes, base64url (43 chars). Never stored, logged, audited or sent to analytics. */
 export function generateHandoffToken(): string {
@@ -108,6 +111,58 @@ export class HandoffService {
     };
   }
 
+  /**
+   * Customer-scoped link minted by the "Mi cuenta" portal for a signed-in customer (never by an agent).
+   * Short-lived (ACCOUNT_HANDOFF_TTL_MINUTES), single use; a new link revokes the previous unused one.
+   */
+  async createCustomerLink(input: { customerId: string; createdBy: string }) {
+    const { clock, ids } = this.ctx;
+    const settings = webSettingsOf(this.ctx);
+    const ttlMinutes = accountsOf(this.ctx).handoffTtlMinutes;
+    const token = generateHandoffToken();
+    const now = clock.now();
+    const link: HandoffLink = await this.ctx.tx.run(async (tx) => {
+      const customer = await tx.customers.lockForUpdate(input.customerId);
+      if (!customer || customer.erasedAt || customer.status === 'closed')
+        throw notFound('Customer', input.customerId);
+      const lead = await tx.leads.get(customer.leadId);
+      if (!lead || lead.erasedAt) throw notFound('Customer', input.customerId);
+      const recent = await tx.handoffs.countCreatedForCustomerSince(
+        customer.id,
+        new Date(now.getTime() - DAY_MS),
+      );
+      if (recent >= ACCOUNT_HANDOFF_MAX_PER_DAY) {
+        throw new DomainError('rate_limited', 'Too many assistant links today; try again later');
+      }
+      await tx.handoffs.revokeOpenForCustomer(customer.id, now);
+      const h: HandoffLink = {
+        id: ids.next('hof'),
+        tokenHash: hashHandoffToken(token),
+        leadId: lead.id,
+        threadId: null,
+        customerId: customer.id,
+        reason: 'account',
+        createdBy: input.createdBy,
+        createdAt: now,
+        expiresAt: new Date(now.getTime() + ttlMinutes * 60_000),
+        consumedAt: null,
+        consumedBy: null,
+        revokedAt: null,
+      };
+      await tx.handoffs.insert(h);
+      return h;
+    });
+    analyticsOf(this.ctx).emit('handoff_link_sent', link.leadId, {
+      reason: 'account',
+      source_channel: 'account',
+    });
+    this.ctx.logger.info('customer handoff link issued', {
+      handoffId: link.id,
+      customerId: input.customerId,
+    });
+    return { handoffId: link.id, url: `${settings.publicWebBaseUrl}/?h=${token}`, expiresAt: link.expiresAt };
+  }
+
   async resume(input: { token: string; identity: AgentIdentity; clientCorrelationId: string | null }) {
     const { repos, clock } = this.ctx;
     const agentId = input.identity.agentId;
@@ -132,8 +187,48 @@ export class HandoffService {
     const lead = await repos.leads.get(link.leadId);
     if (!lead || lead.erasedAt) throw fail();
 
+    if (link.customerId) {
+      // Customer-scoped ("Mi cuenta"): binds this web conversation to the customer; the agent's customer
+      // tools then act on this customer only.
+      const customer = await repos.customers.get(link.customerId);
+      if (!customer || customer.erasedAt || customer.status === 'closed') throw fail();
+      if (input.identity.role !== 'web_attention') throw fail();
+      // A conversation already bound to another customer is never rebound (and never told otherwise).
+      const prior = cid ? await repos.webConversations.getLink(cid) : null;
+      if (prior?.customerId && prior.customerId !== customer.id) throw fail();
+      await this.linkConversation(input.identity, input.clientCorrelationId, lead.id, link.id, customer.id);
+      const bound = cid ? (await repos.webConversations.getLink(cid))?.customerId === customer.id : false;
+      analyticsOf(this.ctx).emit('handoff_link_opened', lead.id, {
+        reason: link.reason,
+        minutes_since_sent: handoffOpenBucket((now.getTime() - link.createdAt.getTime()) / 60_000),
+      });
+      this.ctx.logger.info('customer handoff link redeemed', { handoffId: link.id, customerId: customer.id });
+      return {
+        status: 'ok' as const,
+        lead_id: lead.id,
+        display_name: lead.displayName,
+        locale: lead.locale,
+        source_channel: 'account' as const,
+        handoff_reason: link.reason,
+        expires_at: link.expiresAt.toISOString(),
+        customer_scope_bound: bound,
+        customer: await customerAgentContext(repos, customer, now),
+        summary: {
+          messages: [],
+          open_cases: (await repos.cases.listOpenForLead(lead.id)).map((c) => ({
+            case_id: c.id,
+            category: c.category,
+            status: c.status,
+          })),
+          order_ids: (await repos.orders.listForLead(lead.id)).map((o) => o.id),
+        },
+      };
+    }
+    if (!link.threadId) throw fail();
+    const threadId = link.threadId;
+
     const summary = {
-      messages: await this.threadSummary(link.threadId, link.leadId),
+      messages: await this.threadSummary(threadId, link.leadId),
       // Cases and orders are only ever returned through a valid token.
       open_cases: (await repos.cases.listOpenForLead(lead.id)).map((c) => ({
         case_id: c.id,
@@ -206,6 +301,7 @@ export class HandoffService {
     clientCorrelationId: string | null,
     leadId: string,
     handoffId: string | null = null,
+    customerId: string | null = null,
   ): Promise<void> {
     if (!clientCorrelationId || !CORRELATION_RE.test(clientCorrelationId)) return;
     if (!WEB_LINK_ROLES.includes(identity.role)) return;
@@ -214,6 +310,7 @@ export class HandoffService {
         correlationId: clientCorrelationId,
         leadId,
         handoffId,
+        customerId,
         firstSeenAt: this.ctx.clock.now(),
       });
     } catch (err) {

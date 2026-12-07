@@ -22,6 +22,16 @@ import type {
   WhatsAppMessageRecord,
   WhatsAppUsageMonth,
 } from '../../domain/model.js';
+import type {
+  Customer,
+  CustomerContact,
+  CustomerOrderLink,
+  CustomerSession,
+  Invoice,
+  OtpChallenge,
+  RenewalReminder,
+  Subscription,
+} from '../../domain/accounts.js';
 import type { Repos, TransactionRunner } from '../../ports/repositories.js';
 import type { Queryable } from './db.js';
 
@@ -63,13 +73,124 @@ const toHandoff = (r: Row): HandoffLink => ({
   consumedAt: dn(r.consumed_at),
   consumedBy: r.consumed_by,
   revokedAt: dn(r.revoked_at),
+  customerId: r.customer_id ?? null,
 });
 
 const toWebLink = (r: Row): WebConversationLink => ({
   correlationId: r.correlation_id,
   leadId: r.lead_id,
   handoffId: r.handoff_id,
+  customerId: r.customer_id ?? null,
   firstSeenAt: d(r.first_seen_at),
+});
+
+const toCustomer = (r: Row): Customer => ({
+  id: r.id,
+  legalName: r.legal_name,
+  nit: r.nit,
+  primaryDomain: r.primary_domain,
+  leadId: r.lead_id,
+  createdFromOrderId: r.created_from_order_id,
+  status: r.status,
+  createdAt: d(r.created_at),
+  updatedAt: d(r.updated_at),
+  erasedAt: dn(r.erased_at),
+});
+
+const toContact = (r: Row): CustomerContact => ({
+  id: r.id,
+  customerId: r.customer_id,
+  kind: r.kind,
+  value: r.value,
+  role: r.role,
+  verifiedAt: dn(r.verified_at),
+  createdAt: d(r.created_at),
+  removedAt: dn(r.removed_at),
+});
+
+const toSubscription = (r: Row): Subscription => ({
+  id: r.id,
+  customerId: r.customer_id,
+  domain: r.domain,
+  productType: r.product_type,
+  productSku: r.product_sku,
+  seats: num(r.seats),
+  termMonths: num(r.term_months),
+  startsAt: d(r.starts_at),
+  expiresAt: d(r.expires_at),
+  vendorOrderRef: r.vendor_order_ref,
+  autoRenew: false,
+  status: r.status,
+  createdFromOrderId: r.created_from_order_id,
+  lastRenewalOrderId: r.last_renewal_order_id,
+  createdAt: d(r.created_at),
+  updatedAt: d(r.updated_at),
+});
+
+/** `issued_on` is selected as text (`YYYY-MM-DD`): a pg `date` would be parsed at local midnight. */
+const INVOICE_COLS = `id, customer_id, order_id, charge_id, kind, siat_number, cuf, issued_on::text AS issued_on, pdf_ref, legal_name, nit, created_by, created_at`;
+const toInvoice = (r: Row): Invoice => ({
+  id: r.id,
+  customerId: r.customer_id,
+  orderId: r.order_id,
+  chargeId: r.charge_id,
+  kind: r.kind,
+  siatNumber: r.siat_number,
+  cuf: r.cuf,
+  issuedOn: String(r.issued_on),
+  pdfRef: r.pdf_ref,
+  legalName: r.legal_name,
+  nit: r.nit,
+  createdBy: r.created_by,
+  createdAt: d(r.created_at),
+});
+
+const toOrderLink = (r: Row): CustomerOrderLink => ({
+  orderId: r.order_id,
+  customerId: r.customer_id,
+  subscriptionId: r.subscription_id,
+  effect: r.effect,
+  appliedAt: d(r.applied_at),
+});
+
+const toOtp = (r: Row): OtpChallenge => ({
+  id: r.id,
+  emailHash: r.email_hash,
+  codeHash: r.code_hash,
+  ipHash: r.ip_hash,
+  createdAt: d(r.created_at),
+  expiresAt: d(r.expires_at),
+  attempts: num(r.attempts),
+  maxAttempts: num(r.max_attempts),
+  consumedAt: dn(r.consumed_at),
+  invalidatedAt: dn(r.invalidated_at),
+});
+
+const toSession = (r: Row): CustomerSession => ({
+  id: r.id,
+  tokenHash: r.token_hash,
+  customerId: r.customer_id,
+  contactId: r.contact_id,
+  method: r.method,
+  googleHd: r.google_hd,
+  createdAt: d(r.created_at),
+  lastSeenAt: d(r.last_seen_at),
+  expiresAt: d(r.expires_at),
+  revokedAt: dn(r.revoked_at),
+  revokedReason: r.revoked_reason,
+});
+
+const toReminder = (r: Row): RenewalReminder => ({
+  id: r.id,
+  subscriptionId: r.subscription_id,
+  cycleExpiresAt: d(r.cycle_expires_at),
+  milestoneDays: num(r.milestone_days) as RenewalReminder['milestoneDays'],
+  channel: r.channel,
+  contactId: r.contact_id,
+  outboxId: r.outbox_id,
+  status: r.status,
+  reason: r.reason,
+  createdAt: d(r.created_at),
 });
 
 const toWebConversation = (r: Row): WebConversationRecord => ({
@@ -265,6 +386,8 @@ const toOutbox = (r: Row): OutboxMessage => ({
   createdAt: d(r.created_at),
   decidedBy: r.decided_by,
   decidedAt: dn(r.decided_at),
+  contactId: r.contact_id ?? null,
+  subscriptionId: r.subscription_id ?? null,
 });
 
 const toEvent = (r: Row): PaymentEventRecord => ({
@@ -1061,8 +1184,8 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
     outbox: {
       async insert(m) {
         await q(
-          `INSERT INTO outbox (id, lead_id, thread_id, channel, kind, template_id, order_id, body, band, reasons, status, created_by, created_at, decided_by, decided_at)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
+          `INSERT INTO outbox (id, lead_id, thread_id, channel, kind, template_id, order_id, body, band, reasons, status, created_by, created_at, decided_by, decided_at, contact_id, subscription_id)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
           [
             m.id,
             m.leadId,
@@ -1079,6 +1202,8 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
             m.createdAt,
             m.decidedBy,
             m.decidedAt,
+            m.contactId ?? null,
+            m.subscriptionId ?? null,
           ],
         );
       },
@@ -1095,6 +1220,13 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
         many(`SELECT * FROM outbox WHERE status = 'pending_approval' ORDER BY created_at`, [], toOutbox),
       async deleteForLead(id) {
         await q('DELETE FROM outbox WHERE lead_id = $1', [id]);
+      },
+      async deleteForCustomer(customerId) {
+        await q(
+          `DELETE FROM outbox WHERE contact_id IN (SELECT id FROM customer_contacts WHERE customer_id = $1)
+              OR subscription_id IN (SELECT id FROM subscriptions WHERE customer_id = $1)`,
+          [customerId],
+        );
       },
       async countMarketingSentWithoutBoard(from, to) {
         const r = await q(
@@ -1468,8 +1600,8 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
     handoffs: {
       async insert(h) {
         await q(
-          `INSERT INTO handoff_links (id, token_hash, lead_id, thread_id, reason, created_by, created_at, expires_at, consumed_at, consumed_by, revoked_at)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+          `INSERT INTO handoff_links (id, token_hash, lead_id, thread_id, reason, created_by, created_at, expires_at, consumed_at, consumed_by, revoked_at, customer_id)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
           [
             h.id,
             h.tokenHash,
@@ -1482,6 +1614,7 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
             h.consumedAt,
             h.consumedBy,
             h.revokedAt,
+            h.customerId ?? null,
           ],
         );
       },
@@ -1498,6 +1631,21 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
           `UPDATE handoff_links SET revoked_at = $2
            WHERE thread_id = $1 AND consumed_at IS NULL AND revoked_at IS NULL`,
           [threadId, at],
+        );
+        return r.rowCount ?? 0;
+      },
+      async countCreatedForCustomerSince(customerId, since) {
+        const r = await q(
+          'SELECT COUNT(*) AS n FROM handoff_links WHERE customer_id = $1 AND created_at > $2',
+          [customerId, since],
+        );
+        return num(r.rows[0]?.n ?? 0);
+      },
+      async revokeOpenForCustomer(customerId, at) {
+        const r = await q(
+          `UPDATE handoff_links SET revoked_at = $2
+           WHERE customer_id = $1 AND consumed_at IS NULL AND revoked_at IS NULL`,
+          [customerId, at],
         );
         return r.rowCount ?? 0;
       },
@@ -1533,11 +1681,13 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
     webConversations: {
       async upsertLink(l) {
         await q(
-          `INSERT INTO web_conversation_links (correlation_id, lead_id, handoff_id, first_seen_at)
-           VALUES ($1,$2,$3,$4)
-           ON CONFLICT (correlation_id) DO UPDATE SET lead_id = EXCLUDED.lead_id, handoff_id = EXCLUDED.handoff_id
-           WHERE web_conversation_links.handoff_id IS NULL AND EXCLUDED.handoff_id IS NOT NULL`,
-          [l.correlationId, l.leadId, l.handoffId, l.firstSeenAt],
+          `INSERT INTO web_conversation_links (correlation_id, lead_id, handoff_id, first_seen_at, customer_id)
+           VALUES ($1,$2,$3,$4,$5)
+           ON CONFLICT (correlation_id) DO UPDATE SET lead_id = EXCLUDED.lead_id, handoff_id = EXCLUDED.handoff_id,
+             customer_id = EXCLUDED.customer_id, first_seen_at = EXCLUDED.first_seen_at
+           WHERE (web_conversation_links.handoff_id IS NULL AND EXCLUDED.handoff_id IS NOT NULL)
+              OR (web_conversation_links.customer_id IS NULL AND EXCLUDED.customer_id IS NOT NULL)`,
+          [l.correlationId, l.leadId, l.handoffId, l.firstSeenAt, l.customerId ?? null],
         );
       },
       getLink: (id) => one('SELECT * FROM web_conversation_links WHERE correlation_id = $1', [id], toWebLink),
@@ -1599,6 +1749,9 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
           [id],
           toWebConversation,
         ),
+      async deleteLinksForCustomer(customerId) {
+        await q('DELETE FROM web_conversation_links WHERE customer_id = $1', [customerId]);
+      },
       async unlinkLead(id) {
         await q('UPDATE web_conversations SET lead_id = NULL, handoff_id = NULL WHERE lead_id = $1', [id]);
         await q('DELETE FROM web_conversation_links WHERE lead_id = $1', [id]);
@@ -1652,6 +1805,414 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
       },
       async purgeEmittedBefore(before) {
         return (await q('DELETE FROM analytics_emitted WHERE emitted_at < $1', [before])).rowCount ?? 0;
+      },
+    },
+    customers: {
+      async insert(c) {
+        await q(
+          `INSERT INTO customers (id, legal_name, nit, primary_domain, lead_id, created_from_order_id, status, created_at, updated_at, erased_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+          [
+            c.id,
+            c.legalName,
+            c.nit,
+            c.primaryDomain,
+            c.leadId,
+            c.createdFromOrderId,
+            c.status,
+            c.createdAt,
+            c.updatedAt,
+            c.erasedAt,
+          ],
+        );
+      },
+      get: (id) => one('SELECT * FROM customers WHERE id = $1', [id], toCustomer),
+      getByLead: (leadId) => one('SELECT * FROM customers WHERE lead_id = $1', [leadId], toCustomer),
+      lockForUpdate: (id) => one('SELECT * FROM customers WHERE id = $1 FOR UPDATE', [id], toCustomer),
+      async update(id, p) {
+        await q(
+          `UPDATE customers SET
+             legal_name = CASE WHEN $2 THEN $3 ELSE legal_name END,
+             nit = CASE WHEN $4 THEN $5 ELSE nit END,
+             primary_domain = CASE WHEN $6 THEN $7 ELSE primary_domain END,
+             status = COALESCE($8, status),
+             updated_at = COALESCE($9, updated_at)
+           WHERE id = $1`,
+          [
+            id,
+            'legalName' in p,
+            p.legalName ?? null,
+            'nit' in p,
+            p.nit ?? null,
+            'primaryDomain' in p,
+            p.primaryDomain ?? null,
+            p.status ?? null,
+            p.updatedAt ?? null,
+          ],
+        );
+      },
+      async markErased(id, at) {
+        await q(
+          `UPDATE customers SET legal_name = NULL, nit = NULL, primary_domain = NULL, status = 'closed',
+             erased_at = $2, updated_at = $2 WHERE id = $1`,
+          [id, at],
+        );
+      },
+    },
+    contacts: {
+      async insert(c) {
+        await q(
+          `INSERT INTO customer_contacts (id, customer_id, kind, value, role, verified_at, created_at, removed_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+          [c.id, c.customerId, c.kind, c.value, c.role, c.verifiedAt, c.createdAt, c.removedAt],
+        );
+      },
+      get: (id) => one('SELECT * FROM customer_contacts WHERE id = $1', [id], toContact),
+      listForCustomer: (customerId) =>
+        many(
+          `SELECT * FROM customer_contacts WHERE customer_id = $1 AND removed_at IS NULL ORDER BY created_at, id`,
+          [customerId],
+          toContact,
+        ),
+      findActiveByValue: (kind, value) =>
+        many(
+          `SELECT * FROM customer_contacts WHERE kind = $1 AND value = $2 AND removed_at IS NULL ORDER BY created_at, id`,
+          [kind, value],
+          toContact,
+        ),
+      async markVerified(id, at) {
+        await q('UPDATE customer_contacts SET verified_at = $2 WHERE id = $1', [id, at]);
+      },
+      async markRemoved(id, at) {
+        await q('UPDATE customer_contacts SET removed_at = $2 WHERE id = $1 AND removed_at IS NULL', [
+          id,
+          at,
+        ]);
+      },
+      async deleteForCustomer(customerId) {
+        await q('DELETE FROM customer_contacts WHERE customer_id = $1', [customerId]);
+      },
+    },
+    subscriptions: {
+      async insert(x) {
+        await q(
+          `INSERT INTO subscriptions (id, customer_id, domain, product_type, product_sku, seats, term_months, starts_at, expires_at,
+             vendor_order_ref, auto_renew, status, created_from_order_id, last_renewal_order_id, created_at, updated_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,false,$11,$12,$13,$14,$15)`,
+          [
+            x.id,
+            x.customerId,
+            x.domain,
+            x.productType,
+            x.productSku,
+            x.seats,
+            x.termMonths,
+            x.startsAt,
+            x.expiresAt,
+            x.vendorOrderRef,
+            x.status,
+            x.createdFromOrderId,
+            x.lastRenewalOrderId,
+            x.createdAt,
+            x.updatedAt,
+          ],
+        );
+      },
+      get: (id) => one('SELECT * FROM subscriptions WHERE id = $1', [id], toSubscription),
+      listForCustomer: (customerId) =>
+        many(
+          'SELECT * FROM subscriptions WHERE customer_id = $1 ORDER BY expires_at DESC, id',
+          [customerId],
+          toSubscription,
+        ),
+      listByDomain: (domain) =>
+        many(
+          `SELECT * FROM subscriptions WHERE domain = $1 AND status <> 'cancelled' ORDER BY created_at, id`,
+          [domain],
+          toSubscription,
+        ),
+      async update(id, p) {
+        await q(
+          `UPDATE subscriptions SET
+             product_sku = COALESCE($2, product_sku), seats = COALESCE($3, seats),
+             term_months = COALESCE($4, term_months), expires_at = COALESCE($5, expires_at),
+             status = COALESCE($6, status),
+             vendor_order_ref = CASE WHEN $7 THEN $8 ELSE vendor_order_ref END,
+             last_renewal_order_id = COALESCE($9, last_renewal_order_id),
+             domain = CASE WHEN $10 THEN $11 ELSE domain END,
+             updated_at = COALESCE($12, updated_at)
+           WHERE id = $1`,
+          [
+            id,
+            p.productSku ?? null,
+            p.seats ?? null,
+            p.termMonths ?? null,
+            p.expiresAt ?? null,
+            p.status ?? null,
+            'vendorOrderRef' in p,
+            p.vendorOrderRef ?? null,
+            p.lastRenewalOrderId ?? null,
+            'domain' in p,
+            p.domain ?? null,
+            p.updatedAt ?? null,
+          ],
+        );
+      },
+      listExpiringBetween: (from, to, limit) =>
+        many(
+          `SELECT * FROM subscriptions WHERE status IN ('active','pending') AND expires_at >= $1 AND expires_at < $2
+           ORDER BY expires_at, id LIMIT $3`,
+          [from, to, limit],
+          toSubscription,
+        ),
+      listPendingWithActiveOrder: (limit) =>
+        many(
+          `SELECT s.* FROM subscriptions s JOIN orders o ON o.id = s.created_from_order_id
+           WHERE s.status = 'pending' AND o.state = 'active' ORDER BY s.created_at, s.id LIMIT $1`,
+          [limit],
+          toSubscription,
+        ),
+    },
+    invoices: {
+      async insert(i) {
+        await q(
+          `INSERT INTO invoices (id, customer_id, order_id, charge_id, kind, siat_number, cuf, issued_on, pdf_ref, legal_name, nit, created_by, created_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8::date,$9,$10,$11,$12,$13)`,
+          [
+            i.id,
+            i.customerId,
+            i.orderId,
+            i.chargeId,
+            i.kind,
+            i.siatNumber,
+            i.cuf,
+            i.issuedOn,
+            i.pdfRef,
+            i.legalName,
+            i.nit,
+            i.createdBy,
+            i.createdAt,
+          ],
+        );
+      },
+      get: (id) => one(`SELECT ${INVOICE_COLS} FROM invoices WHERE id = $1`, [id], toInvoice),
+      getByChargeKind: (chargeId, kind) =>
+        one(
+          `SELECT ${INVOICE_COLS} FROM invoices WHERE charge_id = $1 AND kind = $2`,
+          [chargeId, kind],
+          toInvoice,
+        ),
+      listForCustomer: (customerId) =>
+        many(
+          `SELECT ${INVOICE_COLS} FROM invoices WHERE customer_id = $1 ORDER BY issued_on DESC, created_at DESC`,
+          [customerId],
+          toInvoice,
+        ),
+      async fillMissingBillingIdentity(customerId, identity) {
+        const r = await q(
+          `UPDATE invoices SET legal_name = COALESCE(legal_name, $2), nit = COALESCE(nit, $3)
+            WHERE customer_id = $1
+              AND (($2::text IS NOT NULL AND legal_name IS NULL) OR ($3::text IS NOT NULL AND nit IS NULL))`,
+          [customerId, identity.legalName, identity.nit],
+        );
+        return r.rowCount ?? 0;
+      },
+    },
+    orderLinks: {
+      async insertIfNew(l) {
+        const r = await q(
+          `INSERT INTO customer_order_links (order_id, customer_id, subscription_id, effect, applied_at)
+           VALUES ($1,$2,$3,$4,$5) ON CONFLICT (order_id) DO NOTHING`,
+          [l.orderId, l.customerId, l.subscriptionId, l.effect, l.appliedAt],
+        );
+        return r.rowCount === 1;
+      },
+      get: (orderId) => one('SELECT * FROM customer_order_links WHERE order_id = $1', [orderId], toOrderLink),
+      async update(orderId, p) {
+        await q(
+          'UPDATE customer_order_links SET subscription_id = $2, effect = $3, applied_at = $4 WHERE order_id = $1',
+          [orderId, p.subscriptionId, p.effect, p.appliedAt],
+        );
+      },
+      listForCustomer: (customerId) =>
+        many('SELECT * FROM customer_order_links WHERE customer_id = $1', [customerId], toOrderLink),
+      async listPaidOrdersWithoutLink(limit) {
+        const r = await q(
+          `SELECT c.order_id, MIN(c.updated_at) AS paid_at FROM charges c
+           JOIN orders o ON o.id = c.order_id JOIN leads ld ON ld.id = o.lead_id
+           LEFT JOIN customer_order_links l ON l.order_id = c.order_id
+           WHERE c.status = 'paid' AND l.order_id IS NULL AND ld.erased_at IS NULL
+           GROUP BY c.order_id ORDER BY paid_at, c.order_id LIMIT $1`,
+          [limit],
+        );
+        return r.rows.map((x) => String(x.order_id));
+      },
+    },
+    otp: {
+      async invalidateOpen(emailHash, at) {
+        const r = await q(
+          `UPDATE auth_otp_challenges SET invalidated_at = $2
+           WHERE email_hash = $1 AND consumed_at IS NULL AND invalidated_at IS NULL`,
+          [emailHash, at],
+        );
+        return r.rowCount ?? 0;
+      },
+      async insert(c) {
+        await q(
+          `INSERT INTO auth_otp_challenges (id, email_hash, code_hash, ip_hash, created_at, expires_at, attempts, max_attempts, consumed_at, invalidated_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+          [
+            c.id,
+            c.emailHash,
+            c.codeHash,
+            c.ipHash,
+            c.createdAt,
+            c.expiresAt,
+            c.attempts,
+            c.maxAttempts,
+            c.consumedAt,
+            c.invalidatedAt,
+          ],
+        );
+      },
+      async countCreatedSince(emailHash, since) {
+        const r = await q(
+          'SELECT COUNT(*) AS n FROM auth_otp_challenges WHERE email_hash = $1 AND created_at > $2',
+          [emailHash, since],
+        );
+        return num(r.rows[0]?.n ?? 0);
+      },
+      async sumAttemptsSince(emailHash, since) {
+        const r = await q(
+          'SELECT COALESCE(SUM(attempts), 0) AS n FROM auth_otp_challenges WHERE email_hash = $1 AND created_at > $2',
+          [emailHash, since],
+        );
+        return num(r.rows[0]?.n ?? 0);
+      },
+      findOpen: (emailHash) =>
+        one(
+          `SELECT * FROM auth_otp_challenges WHERE email_hash = $1 AND consumed_at IS NULL AND invalidated_at IS NULL
+           ORDER BY created_at DESC LIMIT 1`,
+          [emailHash],
+          toOtp,
+        ),
+      // One conditional UPDATE: concurrent verifications each count, none can exceed max_attempts.
+      registerAttempt: (id, at) =>
+        one(
+          `UPDATE auth_otp_challenges SET attempts = attempts + 1
+           WHERE id = $1 AND consumed_at IS NULL AND invalidated_at IS NULL AND expires_at > $2
+             AND attempts < max_attempts
+           RETURNING *`,
+          [id, at],
+          toOtp,
+        ),
+      async consume(id, at) {
+        const r = await q(
+          `UPDATE auth_otp_challenges SET consumed_at = $2
+           WHERE id = $1 AND consumed_at IS NULL AND invalidated_at IS NULL AND expires_at > $2`,
+          [id, at],
+        );
+        return r.rowCount === 1;
+      },
+      async deleteCreatedBefore(before) {
+        return (await q('DELETE FROM auth_otp_challenges WHERE created_at < $1', [before])).rowCount ?? 0;
+      },
+      async deleteForEmail(emailHash) {
+        await q('DELETE FROM auth_otp_challenges WHERE email_hash = $1', [emailHash]);
+      },
+    },
+    sessions: {
+      async insert(x) {
+        await q(
+          `INSERT INTO customer_sessions (id, token_hash, customer_id, contact_id, method, google_hd, created_at, last_seen_at, expires_at, revoked_at, revoked_reason)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+          [
+            x.id,
+            x.tokenHash,
+            x.customerId,
+            x.contactId,
+            x.method,
+            x.googleHd,
+            x.createdAt,
+            x.lastSeenAt,
+            x.expiresAt,
+            x.revokedAt,
+            x.revokedReason,
+          ],
+        );
+      },
+      getByTokenHash: (h) => one('SELECT * FROM customer_sessions WHERE token_hash = $1', [h], toSession),
+      async touch(id, at) {
+        await q('UPDATE customer_sessions SET last_seen_at = GREATEST(last_seen_at, $2) WHERE id = $1', [
+          id,
+          at,
+        ]);
+      },
+      async revoke(id, at, reason) {
+        await q(
+          'UPDATE customer_sessions SET revoked_at = $2, revoked_reason = $3 WHERE id = $1 AND revoked_at IS NULL',
+          [id, at, reason],
+        );
+      },
+      async revokeForCustomer(customerId, at, reason) {
+        const r = await q(
+          `UPDATE customer_sessions SET revoked_at = $2, revoked_reason = $3
+           WHERE customer_id = $1 AND revoked_at IS NULL`,
+          [customerId, at, reason],
+        );
+        return r.rowCount ?? 0;
+      },
+      async deleteEndedBefore(before) {
+        return (
+          (
+            await q(
+              'DELETE FROM customer_sessions WHERE expires_at < $1 OR (revoked_at IS NOT NULL AND revoked_at < $1)',
+              [before],
+            )
+          ).rowCount ?? 0
+        );
+      },
+      async deleteForCustomer(customerId) {
+        await q('DELETE FROM customer_sessions WHERE customer_id = $1', [customerId]);
+      },
+      listForCustomer: (customerId) =>
+        many(
+          'SELECT * FROM customer_sessions WHERE customer_id = $1 ORDER BY created_at',
+          [customerId],
+          toSession,
+        ),
+    },
+    reminders: {
+      async insertIfNew(x) {
+        const r = await q(
+          `INSERT INTO renewal_reminders (id, subscription_id, cycle_expires_at, milestone_days, channel, contact_id, outbox_id, status, reason, created_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT DO NOTHING`,
+          [
+            x.id,
+            x.subscriptionId,
+            x.cycleExpiresAt,
+            x.milestoneDays,
+            x.channel,
+            x.contactId,
+            x.outboxId,
+            x.status,
+            x.reason,
+            x.createdAt,
+          ],
+        );
+        return r.rowCount === 1;
+      },
+      async setOutbox(id, outboxId) {
+        await q('UPDATE renewal_reminders SET outbox_id = $2 WHERE id = $1', [id, outboxId]);
+      },
+      listForSubscription: (id) =>
+        many(
+          'SELECT * FROM renewal_reminders WHERE subscription_id = $1 ORDER BY created_at, id',
+          [id],
+          toReminder,
+        ),
+      async deleteForSubscription(id) {
+        await q('DELETE FROM renewal_reminders WHERE subscription_id = $1', [id]);
       },
     },
   };

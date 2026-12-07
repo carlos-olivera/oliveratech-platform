@@ -17,6 +17,7 @@ import {
   paidData,
   quoteAndCharge,
   RecordingAnalyticsSink,
+  cancelSubscriptionsOfLead,
 } from '../helpers/harness.js';
 
 /**
@@ -314,6 +315,7 @@ describe.skipIf(!DATABASE_URL)('analytics on Postgres (integration)', () => {
       outcome: 'resolved',
     });
     expect(r.ok).toBe(true);
+    await cancelSubscriptionsOfLead(h, leadId);
     await h.services.privacy.eraseSubject(leadId);
     expect(await h.repos.insights.listForLead(leadId)).toEqual([]);
 

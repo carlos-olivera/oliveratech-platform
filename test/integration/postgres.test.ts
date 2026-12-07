@@ -14,6 +14,7 @@ import {
   waInbound,
   waStatus,
   type Harness,
+  cancelSubscriptionsOfLead,
 } from '../helpers/harness.js';
 
 /**
@@ -174,6 +175,7 @@ describe.skipIf(!DATABASE_URL)('Postgres adapters (integration)', () => {
   it('erasure keeps ledger references while removing PII', async () => {
     const h = await pgHarness();
     const { leadId, orderId } = await quoteAndCharge(h);
+    await cancelSubscriptionsOfLead(h, leadId);
     await h.services.privacy.eraseSubject(leadId);
     expect((await h.repos.leads.get(leadId))?.contactHandle).toBeNull();
     expect((await h.repos.orders.get(orderId))?.facts).toEqual({ redacted: true });
@@ -221,6 +223,7 @@ describe.skipIf(!DATABASE_URL)('Postgres adapters (integration)', () => {
     const h = await pgHarness();
     const { leadId, orderId } = await quoteAndCharge(h);
     await h.call('support', 'escalate_to_human', { order_id: orderId, reason: 'free text with a name' });
+    await cancelSubscriptionsOfLead(h, leadId);
     await h.services.privacy.eraseSubject(leadId);
     expect((await h.repos.leads.get(leadId))?.erasedAt).toBeInstanceOf(Date);
     const r = await pool.query(`SELECT reason FROM board_tasks WHERE order_id = $1 AND kind = 'escalation'`, [
@@ -327,6 +330,7 @@ describe.skipIf(!DATABASE_URL)('Postgres adapters (integration)', () => {
       resolvedAt: null,
       resolvedBy: null,
     });
+    await cancelSubscriptionsOfLead(h, leadId);
     await h.services.privacy.eraseSubject(leadId);
     expect((await h.repos.boardTasks.get(t.data.task_id))?.reason).toBe('[erased]');
     expect((await h.repos.boardTasks.get(legacyId))?.reason).toBe('[erased]');
