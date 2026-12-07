@@ -13,8 +13,10 @@ import { createPgRepos, pgTx } from './adapters/postgres/repos.js';
 import { GraphWhatsAppClient } from './adapters/whatsapp/graph-client.js';
 import { MetaWhatsAppWebhookVerifier } from './adapters/whatsapp/webhook.js';
 import { NoopAnalyticsSink, PostHogAnalyticsSink } from './adapters/analytics/index.js';
+import { ElevenLabsAccountClient } from './adapters/elevenlabs/account.js';
+import { ElevenLabsWebhookVerifier } from './adapters/elevenlabs/webhook.js';
 import { AnalyticsEmitter } from './application/analytics.js';
-import type { AppContext } from './application/context.js';
+import type { AppContext, WebAgentSettings } from './application/context.js';
 import { KbService } from './application/kb-service.js';
 import { createServices, type Services } from './application/services.js';
 import { analyticsMode, type Config } from './config/env.js';
@@ -160,6 +162,37 @@ export async function buildApp(config: Config, opts: { logger?: Logger } = {}): 
     logger,
   );
 
+  const web: WebAgentSettings = {
+    publicWebBaseUrl: config.PUBLIC_WEB_BASE_URL,
+    handoffTtlHours: config.HANDOFF_TTL_HOURS,
+    resumeFailuresPerMinute: config.HANDOFF_RESUME_FAILURES_PER_MINUTE,
+    voice: {
+      monthlyCapMinutes: config.VOICE_MONTHLY_CAP_MINUTES,
+      maxCallSeconds: config.VOICE_MAX_CALL_SECONDS,
+      warnAtSeconds: config.VOICE_WARN_AT_SECONDS,
+      chatMaxSessionSeconds: config.CHAT_MAX_SESSION_SECONDS,
+      voiceInactivitySeconds: config.VOICE_INACTIVITY_SECONDS,
+      chatInactivitySeconds: config.CHAT_INACTIVITY_SECONDS,
+      callsPerSubjectPerDay: config.VOICE_CALLS_PER_SUBJECT_PER_DAY,
+      forceOff: config.VOICE_FORCE_OFF,
+    },
+    subjectKey: config.WEB_SUBJECT_PEPPER ?? config.ANALYTICS_PSEUDONYM_KEY ?? null,
+    elevenlabs: {
+      enabled: config.ELEVENLABS_ENABLED,
+      agentIds: config.ELEVENLABS_AGENT_IDS,
+      // Missing secret → every webhook is rejected (fail closed); config validation requires it anyway.
+      verifier: config.ELEVENLABS_ENABLED
+        ? new ElevenLabsWebhookVerifier({
+            secret: config.ELEVENLABS_WEBHOOK_SECRET ?? null,
+            previousSecret: config.ELEVENLABS_WEBHOOK_SECRET_PREVIOUS ?? null,
+          })
+        : null,
+      account: config.ELEVENLABS_API_KEY
+        ? new ElevenLabsAccountClient({ apiKey: config.ELEVENLABS_API_KEY, logger })
+        : null,
+    },
+  };
+
   const ctx: AppContext = {
     repos,
     tx,
@@ -181,6 +214,7 @@ export async function buildApp(config: Config, opts: { logger?: Logger } = {}): 
     },
     whatsapp,
     analytics,
+    web,
   };
   const services = createServices(ctx, verifier);
   const executor = new ToolExecutor(services, new RateLimiter(config.RATE_LIMIT_PER_MINUTE, clock));

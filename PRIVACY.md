@@ -27,6 +27,16 @@ its jurisdiction.
 | Conversation insights    | `conversation_insights`                                      | linked to a lead: channel, locale, intent and outcome codes, KB-gap flag — no free text                                                         | service quality metrics                                    |
 | Unanswered questions     | `unanswered_questions`                                       | none intended: redacted question text (e-mails, phone/NIT-like numbers, URLs stripped), no lead/thread link; names cannot be fully excluded     | KB-gap list for improving the knowledge base               |
 | Analytics emission log   | `analytics_emitted`                                          | none (event kind + quote/charge id, timestamp)                                                                                                  | exactly-once server-side analytics events                  |
+| Handoff links            | `handoff_links`                                              | lead and WhatsApp thread link, reason code, timestamps; the token is kept only as a sha256 hash                                                 | WhatsApp → web handoff (single use)                        |
+| Web conversation links   | `web_conversation_links`                                     | web-agent conversation id → lead (and handoff), first seen                                                                                      | file the post-call summary on the right lead               |
+| Web conversations        | `web_conversations`                                          | usage only (id, channel, start, duration, success, lead link, HMAC subject key); no transcript, audio or summary                                | voice limits, usage reporting                              |
+
+**Web agent (ElevenLabs).** The post-call webhook never stores the transcript or audio (enable only the
+transcription event in ElevenLabs, never audio). The conversation summary produced by ElevenLabs is stored
+only when the conversation is linked to a known lead, as a redacted internal CRM note (≤ 2000 chars);
+otherwise only the usage row is kept. The browser id sent by the website (`ot_sid`) is never stored: only
+its HMAC with `WEB_SUBJECT_PEPPER` (subject key), used for the daily voice-call limit. The `handoff_token`
+dynamic variable is ignored.
 
 Logs: structured JSON with mandatory redaction of contact data, names, message bodies, tokens and
 secrets.
@@ -63,16 +73,17 @@ Typical mapping (to be confirmed by the controller for its jurisdiction):
 - Ledger entries and order/charge records are kept for accounting obligations without PII.
 - The same purge deletes `conversation_insights` recorded before the window (they are also deleted with
   their lead on erasure) and `unanswered_questions` whose last occurrence is older than the window
-  (whatever their status); `analytics_emitted` rows are kept 90 days.
+  (whatever their status); `analytics_emitted` rows are kept 90 days; `web_conversations` usage rows
+  started before the window are deleted too.
 
 ## Data-subject rights
 
 Performed by the board through the CLI (board credential required):
 
-| Right                | Command                              | Effect                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| -------------------- | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Access / portability | `pnpm board export-subject <leadId>` | JSON with lead, consents, threads, interactions, follow-ups, cases, orders, WhatsApp message records, work items and conversation insights                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| Erasure              | `pnpm board erase-subject <leadId>`  | deletes conversation insights, interactions, threads, follow-ups, outbox messages, cases, WhatsApp message records, work items and unprocessed WhatsApp webhook data mentioning the subject; redacts escalation reasons in board tasks (linked to the lead directly or via its orders); redacts order facts and confirmed provisioning values; deletes consents; if the lead has no orders the lead is deleted, otherwise a pseudonymous lead row (no name, no handle, `erased_at` set — skipped by later purges) is kept so order and ledger references stay valid |
+| Right                | Command                              | Effect                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| -------------------- | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Access / portability | `pnpm board export-subject <leadId>` | JSON with lead, consents, threads, interactions, follow-ups, cases, orders, WhatsApp message records, work items, conversation insights, handoff links (without the token hash) and web conversation usage rows                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| Erasure              | `pnpm board erase-subject <leadId>`  | deletes conversation insights, handoff links and web conversation links, unlinks web conversation usage rows from the lead, deletes interactions, threads, follow-ups, outbox messages, cases, WhatsApp message records, work items and unprocessed WhatsApp webhook data mentioning the subject; redacts escalation reasons in board tasks (linked to the lead directly or via its orders); redacts order facts and confirmed provisioning values; deletes consents; if the lead has no orders the lead is deleted, otherwise a pseudonymous lead row (no name, no handle, `erased_at` set — skipped by later purges) is kept so order and ledger references stay valid |
 
 The ledger keeps only non-PII references (ids, amounts, provider references). Rectification is done by
 the agent updating the lead (`upsert_lead`) or by the board.
@@ -88,7 +99,9 @@ Depending on configuration:
 - **Meta (WhatsApp Cloud API)** when `WHATSAPP_ENABLED=true`: carries the conversation; receives the
   customer's WhatsApp id and the outbound messages/template parameters.
 - **Channel providers** (web chat, ElevenLabs web voice): process the conversation
-  itself under their own terms; they act as MCP clients of this service.
+  itself under their own terms; they act as MCP clients of this service. ElevenLabs additionally sends a
+  signed post-call event (see above for what is kept). With `ELEVENLABS_API_KEY` set, the platform only
+  reads the account's subscription usage (no personal data).
 - **Product analytics (PostHog, EU host)** — only when `POSTHOG_API_KEY`, `POSTHOG_HOST` and
   `ANALYTICS_PSEUDONYM_KEY` are configured. Server-side events carry a pseudonymous id (HMAC-SHA256 of the
   lead id with a secret key; the lead id itself is never sent) and allow-listed, non-personal properties

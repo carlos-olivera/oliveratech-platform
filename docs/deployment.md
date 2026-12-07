@@ -198,7 +198,7 @@ Run commands in a one-off container with the deployment environment plus the ope
 
 ```bash
 BOARD_TOKEN="$TOKEN" BOARD_ACTOR=<operator-label> node dist/cli/board.js list-tasks
-BOARD_TOKEN="$TOKEN" node dist/cli/board.js create-agent web-voice attention
+BOARD_TOKEN="$TOKEN" node dist/cli/board.js create-agent elevenlabs-web web_attention --token-env ELEVENLABS_MCP_TOKEN
 ```
 
 `create-agent` prints the agent token once; store it in the agent runtime's secret store immediately.
@@ -209,11 +209,14 @@ Only the hash is stored, the command is idempotent for the same token and role, 
 
 ## 7. Network exposure
 
-| Path                  | Exposure                                                                         |
-| --------------------- | -------------------------------------------------------------------------------- |
-| `POST /mcp`           | to agent runtimes / channel clients (HTTPS, bearer token)                        |
-| `POST <WEBHOOK_PATH>` | public HTTPS, for the payment provider (signature-verified)                      |
-| `GET /healthz`        | to the host's health checker; returns `{"ok":true}` (liveness only, no DB check) |
+| Path                                  | Exposure                                                                                                                                                                    |
+| ------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `POST /mcp`                           | to agent runtimes / channel clients (HTTPS, bearer token)                                                                                                                   |
+| `POST <WEBHOOK_PATH>`                 | public HTTPS, for the payment provider (signature-verified)                                                                                                                 |
+| `GET /healthz`                        | to the host's health checker; returns `{"ok":true}` (liveness only, no DB check)                                                                                            |
+| `GET+POST <WHATSAPP_WEBHOOK_PATH>`    | public HTTPS for Meta, only with `WHATSAPP_ENABLED=true` (signature-verified)                                                                                               |
+| `POST /webhooks/elevenlabs/post-call` | public HTTPS for ElevenLabs, only with `ELEVENLABS_ENABLED=true` (HMAC-verified)                                                                                            |
+| `GET /public/web-agent/status`        | public, for the website widget, only with `ELEVENLABS_ENABLED=true` (CORS allow-list, per-IP rate limit; set `TRUST_PROXY=true` behind a proxy that sets `X-Forwarded-For`) |
 
 Everything else returns 404. Terminate TLS at the host or a reverse proxy; register the webhook URL as
 `https://<your-public-host>/webhooks/payments/kaia-pay` (see `pnpm board kaia-pay-webhook-help` and
@@ -223,7 +226,8 @@ Everything else returns 404. Terminate TLS at the host or a reverse proxy; regis
 
 - The MCP endpoint is stateless; any replica can serve any request.
 - The **rate limiter is in-process**: with N replicas the effective per-agent limit is N ×
-  `RATE_LIMIT_PER_MINUTE`. Put a shared limiter in front if that matters.
+  `RATE_LIMIT_PER_MINUTE` (same for `HANDOFF_RESUME_FAILURES_PER_MINUTE` and
+  `PUBLIC_STATUS_RATE_LIMIT_PER_MINUTE`). Put a shared limiter in front if that matters.
 - The **payment-event worker is in-process**. The `payment_events` table is the durable queue: events are
   persisted before `200` is returned and drained on arrival and every 30 s, so nothing is lost on restart.
   Each event is claimed inside its processing transaction with `SELECT … FOR UPDATE SKIP LOCKED`, so

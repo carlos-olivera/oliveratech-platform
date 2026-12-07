@@ -13,7 +13,15 @@ import {
   signKaiaPayPayload,
 } from '../../src/adapters/payments/kaia-pay/webhook-verifier.js';
 import { EXAMPLE_KB_DIR, EXAMPLE_PRICE_TABLE } from '../../src/app.js';
-import type { AppContext, BusinessRules } from '../../src/application/context.js';
+import {
+  type AppContext,
+  type BusinessRules,
+  DEFAULT_WEB_SETTINGS,
+  type WebAgentSettings,
+} from '../../src/application/context.js';
+import { ElevenLabsWebhookVerifier, signElevenLabsPayload } from '../../src/adapters/elevenlabs/webhook.js';
+import type { ElevenLabsAccount } from '../../src/ports/web-agent.js';
+import type { VoiceLimits } from '../../src/domain/web-agent.js';
 import { KbService } from '../../src/application/kb-service.js';
 import { syncKbDirectory } from '../../src/application/kb-sync.js';
 import { createServices, type Services } from '../../src/application/services.js';
@@ -46,6 +54,12 @@ export const TEST_WA_APP_SECRET = 'wa_app_secret_test_fixture_only';
 export const TEST_WA_VERIFY_TOKEN = 'wa_verify_token_test_fixture';
 export const TEST_WA_PHONE_NUMBER_ID = '100000000000001';
 export const TEST_WA_CUSTOMER = '15550001111';
+
+/** ElevenLabs fixtures (fictitious): webhook secrets, allow-listed agent id, subject pepper. */
+export const TEST_EL_SECRET = 'wsec_test_fixture_not_a_real_secret_0';
+export const TEST_EL_SECRET_PREVIOUS = 'wsec_test_fixture_previous_secret_00';
+export const TEST_EL_AGENT_ID = 'agent_test_fixture_web';
+export const TEST_SUBJECT_PEPPER = 'fixture-subject-pepper-not-a-real-secret-000';
 
 /** Fixture HMAC key for analytics pseudonyms — not a real secret. */
 export const TEST_PSEUDONYM_KEY = 'fixture-pseudonym-key-not-a-real-secret-000';
@@ -107,6 +121,12 @@ export async function createHarness(
     /** Enables analytics with this sink (and a fixture pseudonym key unless given). */
     analyticsSink?: AnalyticsSink;
     pseudonymKey?: string | null;
+    /** Web agent settings; `elevenlabs: true` enables the post-call webhook with fixture secrets. */
+    web?: Partial<Omit<WebAgentSettings, 'voice' | 'elevenlabs'>> & {
+      voice?: Partial<VoiceLimits>;
+      elevenlabs?: boolean;
+      account?: ElevenLabsAccount | null;
+    };
   } = {},
 ): Promise<Harness> {
   const clock = opts.clock ?? new ManualClock('2026-03-10T12:00:00.000Z');
@@ -163,6 +183,20 @@ export async function createHarness(
           },
         }
       : null,
+    web: {
+      ...DEFAULT_WEB_SETTINGS,
+      subjectKey: TEST_SUBJECT_PEPPER,
+      ...opts.web,
+      voice: { ...DEFAULT_WEB_SETTINGS.voice, ...opts.web?.voice },
+      elevenlabs: {
+        enabled: opts.web?.elevenlabs ?? false,
+        agentIds: [TEST_EL_AGENT_ID],
+        verifier: opts.web?.elevenlabs
+          ? new ElevenLabsWebhookVerifier({ secret: TEST_EL_SECRET, previousSecret: TEST_EL_SECRET_PREVIOUS })
+          : null,
+        account: opts.web?.account ?? null,
+      },
+    },
     ...(opts.analyticsSink
       ? {
           analytics: new AnalyticsEmitter(
@@ -236,6 +270,66 @@ export function kaiaWebhook(opts: {
       'content-type': 'application/json',
     },
     receivedAt: opts.at,
+  };
+}
+
+/** A `post_call_transcription` body as ElevenLabs sends it (transcript included, which we must drop). */
+export function elPostCall(o: {
+  conversationId: string;
+  startedAt: Date;
+  durationSecs: number;
+  mode?: 'voice' | 'chat' | null;
+  sid?: string | null;
+  summary?: string;
+  agentId?: string;
+  handoffToken?: string;
+  type?: string;
+}) {
+  return {
+    type: o.type ?? 'post_call_transcription',
+    event_timestamp: Math.floor(o.startedAt.getTime() / 1000) + o.durationSecs,
+    data: {
+      agent_id: o.agentId ?? TEST_EL_AGENT_ID,
+      conversation_id: o.conversationId,
+      status: 'done',
+      transcript: [
+        { role: 'agent', message: 'Hola, ¿en qué te ayudo?', time_in_call_secs: 0 },
+        {
+          role: 'user',
+          message: 'TRANSCRIPT-SECRET-LINE mi correo es cliente@example.com',
+          time_in_call_secs: 3,
+        },
+      ],
+      metadata: {
+        start_time_unix_secs: Math.floor(o.startedAt.getTime() / 1000),
+        call_duration_secs: o.durationSecs,
+      },
+      analysis: {
+        call_successful: 'success',
+        transcript_summary: o.summary ?? 'El cliente consultó por el plan de correo y pidió una cotización.',
+      },
+      conversation_initiation_client_data: {
+        dynamic_variables: {
+          ...(o.mode === null ? {} : { ot_mode: o.mode ?? 'voice' }),
+          ...(o.sid === null ? {} : { ot_sid: o.sid ?? 'sid_fixture_browser_0001' }),
+          ...(o.handoffToken ? { handoff_token: o.handoffToken } : {}),
+          system__conversation_id: o.conversationId,
+        },
+      },
+    },
+  };
+}
+
+/** Raw body + ElevenLabs-Signature header for a payload. */
+export function signedEl(
+  payload: unknown,
+  opts: { at: Date; secret?: string; t?: number; rawBody?: string },
+) {
+  const raw = opts.rawBody ?? JSON.stringify(payload);
+  const t = opts.t ?? Math.floor(opts.at.getTime() / 1000);
+  return {
+    rawBody: Buffer.from(raw, 'utf8'),
+    signature: `t=${t},v0=${signElevenLabsPayload(opts.secret ?? TEST_EL_SECRET, t, raw)}`,
   };
 }
 

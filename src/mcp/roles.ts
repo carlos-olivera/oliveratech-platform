@@ -12,23 +12,45 @@ const CUSTOMER_FACING_READ = [
   'get_order_status',
 ] as const;
 
+/** Customer attention common to the WhatsApp (attention) and web (web_attention) agents. */
+const ATTENTION_CORE = [
+  ...CUSTOMER_FACING_READ,
+  'upsert_lead',
+  'record_consent',
+  'log_interaction',
+  'schedule_follow_up',
+  'check_eligibility',
+  'open_case',
+  'escalate_to_human',
+  'send_message',
+  'record_conversation_outcome',
+  'report_unanswered_question',
+] as const;
+
 export const ROLE_TOOLS: Readonly<Record<AgentRole, readonly string[]>> = {
   attention: [
-    ...CUSTOMER_FACING_READ,
-    'upsert_lead',
-    'record_consent',
-    'log_interaction',
-    'schedule_follow_up',
-    'check_eligibility',
-    'open_case',
-    'escalate_to_human',
-    'send_message',
+    ...ATTENTION_CORE,
     // Channel work queue (WhatsApp): replies go through send_message (send policy).
     'list_pending_conversations',
     'read_conversation',
     'mark_conversation_handled',
-    'record_conversation_outcome',
-    'report_unanswered_question',
+    // WhatsApp → web handoff (issue a link in a WhatsApp thread / redeem one).
+    'create_handoff_link',
+    'resume_handoff',
+  ],
+  // Web agent (ElevenLabs chat + voice): attention without the WhatsApp work queue, plus redeeming
+  // handoff links and the purchase money path (binding quotes and QR charges). It cannot read or list
+  // WhatsApp conversations except through a valid handoff token. Amounts come only from tools; the QR
+  // is issued by code (issue_charge); payment is confirmed only by the signed provider webhook;
+  // critical provisioning data is confirmed in writing (confirm_provisioning_data).
+  web_attention: [
+    ...ATTENTION_CORE,
+    'resume_handoff',
+    'create_quote',
+    'get_quote',
+    'accept_quote_terms',
+    'issue_charge',
+    'confirm_provisioning_data',
   ],
   sales: [
     ...CUSTOMER_FACING_READ,
@@ -48,6 +70,7 @@ export const ROLE_TOOLS: Readonly<Record<AgentRole, readonly string[]>> = {
     'list_abandoned_quotes',
     'record_conversation_outcome',
     'report_unanswered_question',
+    'create_handoff_link',
   ],
   support: [
     ...CUSTOMER_FACING_READ,
@@ -63,6 +86,7 @@ export const ROLE_TOOLS: Readonly<Record<AgentRole, readonly string[]>> = {
     'get_conversation_stats',
     'record_conversation_outcome',
     'report_unanswered_question',
+    'create_handoff_link',
   ],
   marketing: [
     'get_lead',
@@ -87,6 +111,7 @@ export const ROLE_TOOLS: Readonly<Record<AgentRole, readonly string[]>> = {
     'escalate_to_human',
     'get_funnel_stats',
     'list_abandoned_quotes',
+    'get_channel_usage',
   ],
   ceo: [
     'get_order',
@@ -102,6 +127,7 @@ export const ROLE_TOOLS: Readonly<Record<AgentRole, readonly string[]>> = {
     'list_abandoned_quotes',
     'list_unanswered_questions',
     'get_conversation_stats',
+    'get_channel_usage',
   ],
   qa: [
     'search_knowledge',
@@ -111,6 +137,7 @@ export const ROLE_TOOLS: Readonly<Record<AgentRole, readonly string[]>> = {
     'get_order_status',
     'list_unanswered_questions',
     'get_conversation_stats',
+    'get_channel_usage',
   ],
   // Deterministic channel bridge (not an LLM): records verified inbound messages and opt-ins.
   channel_gateway: ['upsert_lead', 'log_interaction', 'record_consent'],

@@ -17,6 +17,7 @@ import type {
   Charge,
   Consent,
   FollowUp,
+  HandoffLink,
   Interaction,
   Lead,
   LedgerEntry,
@@ -27,11 +28,15 @@ import type {
   Quote,
   SupportCase,
   Thread,
+  WebConversationLink,
+  WebConversationRecord,
+  WebUsageDay,
   WhatsAppEventRecord,
   WhatsAppMessageRecord,
   WhatsAppUsageMonth,
 } from '../../domain/model.js';
 import type { OrderState } from '../../domain/order/state-machine.js';
+import { boliviaDay } from '../../domain/time.js';
 import type { Repos, TransactionRunner } from '../../ports/repositories.js';
 import { contentTokens, cosine } from '../embeddings/index.js';
 
@@ -262,6 +267,8 @@ export interface MemoryRepos extends Repos {
   ledgerReader: MemoryLedger;
   kb: MemoryKbStore;
   auditRecords: AuditRecord[];
+  /** Test/diagnostic helper: every stored row of every table (to assert what is never persisted). */
+  snapshot(): Record<string, unknown>;
 }
 
 export function createMemoryRepos(): MemoryRepos {
@@ -287,6 +294,9 @@ export function createMemoryRepos(): MemoryRepos {
   const insights = new Table<ConversationInsight>();
   const questions = new Table<UnansweredQuestion>();
   const emitted = new Map<string, Date>();
+  const handoffs = new Table<HandoffLink>();
+  const webLinks = new Table<WebConversationLink>();
+  const webConversations = new Table<WebConversationRecord>();
 
   /** Same join as the Postgres read model: quote ⋈ order ⋈ lead ⟕ charge. */
   const quoteFacts = (): QuoteFactRow[] => {
@@ -330,9 +340,36 @@ export function createMemoryRepos(): MemoryRepos {
 
   return {
     auditRecords,
+    snapshot: () => ({
+      leads: leads.all(),
+      consents: consents.all(),
+      threads: threads.all(),
+      interactions: interactions.all(),
+      followUps: followUps.all(),
+      cases: cases.all(),
+      tasks: tasks.all(),
+      orders: orders.all(),
+      quotes: quotes.all(),
+      charges: charges.all(),
+      paymentEvents: events.all(),
+      outbox: outbox.all(),
+      agents: agents.all(),
+      whatsappEvents: waEvents.all(),
+      whatsappMessages: waMessages.all(),
+      workItems: workItems.all(),
+      whatsappUsage: waUsage.all(),
+      audit: clone(auditRecords),
+      insights: insights.all(),
+      unansweredQuestions: questions.all(),
+      analyticsEmitted: [...emitted.keys()],
+      handoffs: handoffs.all(),
+      webConversationLinks: webLinks.all(),
+      webConversations: webConversations.all(),
+    }),
     leads: {
       insert: async (l) => leads.put(l.id, l),
       get: async (id) => leads.get(id),
+      lockForUpdate: async (id) => leads.get(id),
       findByContact: async (ch, h) =>
         leads.all().find((l) => l.contactChannel === ch && l.contactHandle === h) ?? null,
       update: async (id, p) => leads.patch(id, p),
@@ -479,6 +516,16 @@ export function createMemoryRepos(): MemoryRepos {
       decide: async (id, status, by, at) => outbox.patch(id, { status, decidedBy: by, decidedAt: at }),
       listPendingApproval: async () => outbox.all().filter((m) => m.status === 'pending_approval'),
       deleteForLead: async (id) => outbox.deleteWhere((m) => m.leadId === id),
+      countMarketingSentWithoutBoard: async (from, to) =>
+        outbox
+          .all()
+          .filter(
+            (m) =>
+              m.kind === 'marketing' &&
+              m.status === 'sent' &&
+              inRange(m.decidedAt, from, to) &&
+              !(m.decidedBy ?? '').startsWith('board:'),
+          ).length,
     },
     whatsappEvents: {
       insertIfNew: async (e) => {
@@ -529,6 +576,19 @@ export function createMemoryRepos(): MemoryRepos {
           .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())[0] ?? null,
       listForLead: async (id) => waMessages.all().filter((m) => m.leadId === id),
       deleteForLead: async (id) => waMessages.deleteWhere((m) => m.leadId === id),
+      countBilledAsMarketing: async (from, to) =>
+        waMessages
+          .all()
+          .filter(
+            (m) => m.direction === 'outbound' && m.pricingCategory === 'marketing' && inRange(m.at, from, to),
+          ).length,
+      countInboundThreads: async (from, to) =>
+        new Set(
+          waMessages
+            .all()
+            .filter((m) => m.direction === 'inbound' && m.threadId !== null && inRange(m.at, from, to))
+            .map((m) => m.threadId),
+        ).size,
     },
     workItems: {
       getOpenForThread: async (t) =>
@@ -757,6 +817,99 @@ export function createMemoryRepos(): MemoryRepos {
             n++;
           }
         }
+        return n;
+      },
+    },
+    handoffs: {
+      insert: async (h) => {
+        if (handoffs.all().some((x) => x.tokenHash === h.tokenHash))
+          throw new DomainError('conflict', 'Duplicate record (handoff_links_token_hash_key)');
+        handoffs.put(h.id, h);
+      },
+      get: async (id) => handoffs.get(id),
+      countCreatedForThreadSince: async (threadId, since) =>
+        handoffs.all().filter((h) => h.threadId === threadId && h.createdAt > since).length,
+      revokeOpenForThread: async (threadId, at) => {
+        const open = handoffs
+          .all()
+          .filter((h) => h.threadId === threadId && h.consumedAt === null && h.revokedAt === null);
+        for (const h of open) handoffs.patch(h.id, { revokedAt: at });
+        return open.length;
+      },
+      // Synchronous check-and-set (no await in between): atomic within the single JS thread.
+      consume: async (tokenHash, agentId, at) => {
+        const h = [...handoffs.rows.values()].find((x) => x.tokenHash === tokenHash);
+        if (!h || h.consumedAt !== null || h.revokedAt !== null || h.expiresAt.getTime() <= at.getTime())
+          return null;
+        handoffs.patch(h.id, { consumedAt: at, consumedBy: agentId });
+        return handoffs.get(h.id);
+      },
+      countCreated: async (from, to) => handoffs.all().filter((h) => inRange(h.createdAt, from, to)).length,
+      countConsumed: async (from, to) => handoffs.all().filter((h) => inRange(h.consumedAt, from, to)).length,
+      listForLead: async (id) => handoffs.all().filter((h) => h.leadId === id),
+      deleteForLead: async (id) => handoffs.deleteWhere((h) => h.leadId === id),
+    },
+    webConversations: {
+      upsertLink: async (l) => {
+        const existing = webLinks.get(l.correlationId);
+        if (!existing) webLinks.put(l.correlationId, l);
+        else if (existing.handoffId === null && l.handoffId !== null)
+          webLinks.patch(l.correlationId, { leadId: l.leadId, handoffId: l.handoffId });
+      },
+      getLink: async (id) => webLinks.get(id),
+      insertIfNew: async (c) => {
+        if (webConversations.get(c.conversationId)) return false;
+        webConversations.put(c.conversationId, c);
+        return true;
+      },
+      get: async (id) => webConversations.get(id),
+      list: async (q) =>
+        webConversations
+          .all()
+          .filter((c) => inRange(c.startedAt, q.from, q.to))
+          .sort(
+            byTimeThenId(
+              (c) => c.startedAt,
+              (c) => c.conversationId,
+            ),
+          )
+          .slice(0, q.limit),
+      usageByDay: async (from, to) => {
+        const acc = new Map<string, WebUsageDay>();
+        for (const c of webConversations.all()) {
+          if (!inRange(c.startedAt, from, to)) continue;
+          const day = boliviaDay(c.startedAt);
+          const key = `${day}|${c.channel}`;
+          const u = acc.get(key) ?? { day, channel: c.channel, conversations: 0, seconds: 0 };
+          u.conversations += 1;
+          u.seconds += c.durationSecs;
+          acc.set(key, u);
+        }
+        return [...acc.values()].sort(
+          (a, b) => a.day.localeCompare(b.day) || a.channel.localeCompare(b.channel),
+        );
+      },
+      firstStartedAt: async (channel) =>
+        webConversations
+          .all()
+          .filter((c) => c.channel === channel)
+          .reduce<Date | null>((m, c) => (!m || c.startedAt < m ? c.startedAt : m), null),
+      countForSubject: async (q) =>
+        webConversations
+          .all()
+          .filter(
+            (c) =>
+              c.subjectKey === q.subjectKey && c.channel === q.channel && inRange(c.startedAt, q.from, q.to),
+          ).length,
+      listForLead: async (id) => webConversations.all().filter((c) => c.leadId === id),
+      unlinkLead: async (id) => {
+        for (const c of webConversations.all())
+          if (c.leadId === id) webConversations.patch(c.conversationId, { leadId: null, handoffId: null });
+        webLinks.deleteWhere((l) => l.leadId === id);
+      },
+      deleteStartedBefore: async (before) => {
+        const n = webConversations.all().filter((c) => c.startedAt < before).length;
+        webConversations.deleteWhere((c) => c.startedAt < before);
         return n;
       },
     },

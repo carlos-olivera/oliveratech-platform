@@ -7,6 +7,42 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+### Added (WhatsApp → web handoff, ElevenLabs post-call webhook, voice limits, channel usage)
+
+- Migration `004_handoff_voice.sql` (additive): `handoff_links`, `web_conversation_links`,
+  `web_conversations`, read indexes, and the `web_attention` value in the agents role check. Memory and
+  Postgres adapters with parity and concurrency integration tests.
+- MCP `create_handoff_link` (attention, sales, support): single-use 24 h link (`PUBLIC_WEB_BASE_URL/?h=…`)
+  for an existing WhatsApp thread; token = 32 random bytes, stored only as sha256; a new link revokes the
+  previous unused one; at most 5 per thread per rolling 24 h.
+- MCP `resume_handoff` (web_attention, attention): atomic single-use redemption returning the lead, locale,
+  reason and a redacted summary (last ≤ 10 messages, open cases, order ids). One generic `not_found` for
+  every invalid/expired/used/revoked token; failed attempts rate limited per web conversation
+  (`HANDOFF_RESUME_FAILURES_PER_MINUTE`) with a looser per-agent brake.
+- New role `web_attention` for the ElevenLabs web agent: attention without the WhatsApp work queue, plus
+  `resume_handoff` and the purchase money path (`create_quote`, `get_quote`, `accept_quote_terms`,
+  `issue_charge`, `confirm_provisioning_data`) under the same rules as sales (amounts only from tools,
+  QR issued by code, payment only via the signed provider webhook, critical data confirmed in writing).
+  MCP calls with `X-Correlation-Id` (web roles) link the web conversation to the lead.
+- `POST /webhooks/elevenlabs/post-call` (only with `ELEVENLABS_ENABLED=true`): `ElevenLabs-Signature` HMAC
+  over the raw body (constant time, 30 min tolerance, rotation secret), agent allow-list, idempotent by
+  conversation id. Stores a usage row only (never transcript or audio, never `handoff_token`); a linked
+  lead gets the redacted summary as an internal CRM note.
+- Voice limits and flags (approved defaults: 400 min/month, 8 min per call with a warning at 7, chat 20 min,
+  inactivity 45 s / 5 min, 3 voice calls per browser per day, kill switch) with the pure
+  `voiceAvailability` rule (≥ 80 % → business hours Mon–Fri 09:00–18:00 La Paz; ≥ 100 % → voice off).
+- Public `GET /public/web-agent/status?sid=…` for the widget: availability and limits only, CORS allow-list
+  (`WEB_ALLOWED_ORIGINS`, `WEB_ALLOWED_ORIGIN_PATTERN`), `no-store`, per-IP rate limit.
+- MCP `get_channel_usage` (ceo, finance_supervisor, qa) and `pnpm board channel-usage [YYYY-MM]`: voice
+  minutes vs cap, daily minutes, chat conversations, handoff deflection, WhatsApp free-tier usage and
+  unapproved marketing, ElevenLabs credits (optional read-only `ELEVENLABS_API_KEY`), alarms for the CEO
+  digest and last-7-days totals for the Monday report.
+- Analytics events `handoff_link_sent`, `handoff_link_opened`, `web_conversation_started`, `voice_minutes`
+  (allow-listed; lead pseudonym, or a subject pseudonym for anonymous visitors).
+- Privacy: export/erasure cover handoff and web conversation data; the retention purge deletes old web
+  usage rows. Docs: channels/elevenlabs, agents/elevenlabs-web, whatsapp, analytics, threat model, PRIVACY.
+- The token-bucket rate limiter moved to `src/domain/rate-limit.ts` (re-exported from `src/mcp/`).
+
 - Board CLI: `create-agent <name> <role> --token-env VAR` registers a bearer token generated elsewhere (read from `$VAR`, stored hashed, idempotent, never printed), so operators can provision agent identities without the token passing through a terminal or logs.
 
 ### Added (WhatsApp Cloud API channel)

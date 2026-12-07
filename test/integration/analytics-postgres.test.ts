@@ -61,7 +61,8 @@ describe.skipIf(!DATABASE_URL)('analytics on Postgres (integration)', () => {
       `INSERT INTO leads (id, contact_channel, stage, locale, created_at, last_activity_at)
        VALUES ('lead_pre_002', 'web_chat', 'new', 'es', now(), now())`,
     );
-    expect(await migrate(pool)).toEqual(['002_whatsapp.sql', '003_analytics.sql']);
+    // Later migrations (004+) apply in the same run; 002 and 003 come first, in order.
+    expect((await migrate(pool)).slice(0, 2)).toEqual(['002_whatsapp.sql', '003_analytics.sql']);
     expect(await migrate(pool)).toEqual([]);
     // The SQL itself is idempotent too.
     await pool.query(await readFile(join(MIGRATIONS_DIR, '003_analytics.sql'), 'utf8'));

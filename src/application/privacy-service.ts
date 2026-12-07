@@ -30,6 +30,9 @@ export class PrivacyService {
       whatsappMessages: await repos.whatsappMessages.listForLead(leadId),
       workItems: await repos.workItems.listForLead(leadId),
       conversationInsights: await repos.insights.listForLead(leadId),
+      // Handoff links without the token hash; web conversations are usage rows (no transcript exists).
+      handoffLinks: (await repos.handoffs.listForLead(leadId)).map(({ tokenHash: _omit, ...h }) => h),
+      webConversations: await repos.webConversations.listForLead(leadId),
     };
   }
 
@@ -43,11 +46,18 @@ export class PrivacyService {
     const waId =
       lead.contactChannel === 'whatsapp' && lead.contactHandle ? lead.contactHandle.replace(/\D/g, '') : null;
     await this.ctx.tx.run(async (tx) => {
+      // Lock the subject first: writers that attach data to a lead (the post-call webhook) lock the same
+      // row, so they cannot slip rows in between the deletes below.
+      await tx.leads.lockForUpdate(leadId);
       // Channel records reference threads/outbox, so they go first.
       await tx.whatsappMessages.deleteForLead(leadId);
       await tx.workItems.deleteForLead(leadId);
       if (waId && waId.length >= 6) await tx.whatsappEvents.deletePendingMentioning(waId);
       await tx.insights.deleteForLead(leadId); // before threads/lead (foreign keys)
+      // Web usage rows stay (no PII) but lose the lead/handoff link; then links and handoffs go
+      // (handoff_links reference threads).
+      await tx.webConversations.unlinkLead(leadId);
+      await tx.handoffs.deleteForLead(leadId);
       await tx.interactions.deleteForLead(leadId);
       await tx.threads.deleteForLead(leadId);
       await tx.followUps.deleteForLead(leadId);
@@ -96,6 +106,7 @@ export class PrivacyService {
       : {
           insightsDeleted: await repos.insights.deleteRecordedBefore(cutoff),
           questionsDeleted: await repos.unansweredQuestions.deleteNotSeenSince(cutoff),
+          webConversationsDeleted: await repos.webConversations.deleteStartedBefore(cutoff),
           emittedDeleted: await repos.analytics.purgeEmittedBefore(
             new Date(clock.now().getTime() - ANALYTICS_EMITTED_RETENTION_DAYS * 86_400_000),
           ),
