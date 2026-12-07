@@ -121,7 +121,19 @@ ${google}
   );
 }
 
-export function codePage(o: { csrf: string; email: string; notice: string; error?: string | null }): string {
+/** Spanish line that names the code's lifetime (1 → "minuto", otherwise "minutos"). */
+export function codeExpiryCopy(ttlMinutes: number): string {
+  const n = Math.max(1, Math.trunc(ttlMinutes));
+  return `El código vence en ${n} ${n === 1 ? 'minuto' : 'minutos'} y sirve una sola vez.`;
+}
+
+export function codePage(o: {
+  csrf: string;
+  email: string;
+  notice: string;
+  error?: string | null;
+  ttlMinutes: number;
+}): string {
   return layout(
     'Código de acceso',
     `<section aria-labelledby="t">
@@ -134,7 +146,7 @@ ${csrfField(o.csrf)}
 <input id="code" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required>
 <button type="submit">Ingresar</button>
 </form>
-<p class="muted">El código vence en minutos y sirve una sola vez. <a href="${PORTAL_BASE}">Pedir otro</a></p>
+<p class="muted">${esc(codeExpiryCopy(o.ttlMinutes))} <a href="${PORTAL_BASE}">Pedir otro</a></p>
 </section>`,
   );
 }
