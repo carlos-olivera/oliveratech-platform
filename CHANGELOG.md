@@ -27,6 +27,33 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `GET /` on the "Mi cuenta" origin (`ACCOUNT_PORTAL_ORIGIN`, e.g. cuenta.oliveratech.com) redirects to
   `/cuenta`. The API origin is unchanged (still 404).
 
+### Added (automatic SIAT invoicing at payment)
+
+- Migration `007_siat_invoicing.sql` (on top of `006_invoice_billing_identity.sql`) (additive): `billing_identities` (per order), `invoice_jobs` (transactional
+  outbox, one per paid charge, re-issues as new sequences), `fiscal_documents` (PDF/XML `bytea`, sha256,
+  append-only), SIAT columns on `invoices`, `outbox.invoice_job_id`.
+- Billing identity before the QR: MCP `get_billing_details` / `set_billing_details` (attention, web_attention,
+  sales; customer-scoped in Mi cuenta conversations); SIN nominativity rules (identified buyer above Bs 1.000,
+  `S/N` + `0` only on request below it, `99001`, never `99002/99003`); `issue_charge` refuses with
+  `datos_facturacion_faltantes`; optional NIT verification with a board-approved exception code; locked after the
+  QR (opens a case). Mi cuenta renewal form asks for it (prefilled from the customer record).
+- `InvoiceIssuanceService`: deterministic draft (v2 VAT-included / v3 IVA transparente with documented rounding,
+  amount in Spanish words, La Paz emission date), provider idempotency by charge id with status query before
+  retries, `SKIP LOCKED` leases, exponential backoff, contingency polling, SLA and same-day cutoff escalation to
+  `invoice_due` tasks; invoice rows, stored PDF/XML, delivery e-mail with attachments (approval by default,
+  `INVOICE_EMAIL_DIRECT_SEND`), retries without re-sending; analytics `invoice_issued`, `invoice_contingency`,
+  `invoice_failed`; audit `invoice:<event>`.
+- `InvoicingProvider` port with not-configured, mock sandbox (refused in production) and generic HTTP/JSON
+  skeleton adapters; `DocumentStorage.put` with a Postgres adapter; e-mail attachments.
+- Board CLI: `invoice-jobs`, `invoice-run`, `invoice-retry`, `invoice-void` (open case, 5th business day window),
+  `invoice-reissue`, `invoice-nit-exception`, `invoice-health`. Forbidden capabilities `invoice:issue`,
+  `invoice:void`. Mi cuenta XML download. Docs: `docs/siat-invoicing.md`.
+
+### Changed
+
+- `record-invoice` refuses while an automatic invoice exists or is in flight for the charge.
+- Erasure clears the invoice e-mail of billing identities (the fiscal record stays); export includes them.
+
 ### Added (customer accounts, passwordless auth, "Mi cuenta", renewal reminders)
 
 - Migration `005_customer_accounts.sql` (additive): `customers`, `customer_contacts`, `subscriptions`

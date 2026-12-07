@@ -276,10 +276,16 @@ export function dashboardPage(m: DashboardModel): string {
     ? `<ul class="plain">${m.invoices
         .map(
           (i) =>
-            `<li>${i.kind === 'invoice' ? `Factura N.º ${esc(i.siatNumber)}` : 'Comprobante de pago'} · ${esc(i.issuedOn)} · ${
+            `<li>${i.kind === 'invoice' ? `Factura N.º ${esc(i.siatNumber)}` : 'Comprobante de pago'} · ${esc(i.issuedOn)}${
+              i.status === 'voided' ? ' · <span class="bad">anulada</span>' : ''
+            } · ${
               i.kind === 'receipt' || i.pdfRef
                 ? `<a href="${PORTAL_BASE}/documentos/${esc(i.id)}">${i.kind === 'invoice' ? 'Descargar PDF' : 'Ver comprobante'}</a>`
                 : '<span class="muted">documento aún no disponible</span>'
+            }${
+              i.kind === 'invoice' && i.xmlRef
+                ? ` · <a href="${PORTAL_BASE}/documentos/${esc(i.id)}/xml">Descargar XML (documento fiscal)</a>`
+                : ''
             }</li>`,
         )
         .join('')}</ul>`
@@ -352,6 +358,19 @@ export interface QuotePageModel {
   orderState: string;
   held: boolean;
   termsAccepted: boolean;
+  /** Who the tax invoice is issued to (the customer's own data, prefilled). */
+  billing?: {
+    required: boolean;
+    anonymousAllowed: boolean;
+    current: {
+      documentType: string;
+      documentNumber: string;
+      complement: string | null;
+      legalName: string;
+      invoiceEmail: string | null;
+      anonymous: boolean;
+    } | null;
+  };
   policies: Array<{ title: string; version: number; content: string | null; current: boolean }>;
   charge: {
     status: string;
@@ -366,6 +385,42 @@ export interface QuotePageModel {
 
 /** Only https or data:image URLs are rendered (CSP img-src allows exactly these). */
 const safeUrl = (u: string | null) => (u && /^https:\/\/[^\s"'<>]+$/.test(u) ? u : null);
+
+const DOC_TYPES_ES: Array<[string, string]> = [
+  ['NIT', 'NIT'],
+  ['CI', 'Cédula de identidad (CI)'],
+  ['CEX', 'Cédula de extranjero'],
+  ['PAS', 'Pasaporte'],
+  ['OD', 'Otro documento'],
+];
+
+/** Factura: NIT o CI y razón social (prefilled with the customer's own data). */
+function billingFields(m: QuotePageModel): string {
+  const b = m.billing;
+  if (!b) return '';
+  const c = b.current;
+  const type = c?.documentType ?? 'NIT';
+  return `<fieldset class="card"><legend><strong>Datos para la factura</strong></legend>
+<p class="muted">¿A nombre de quién emitimos la factura? La enviamos por correo apenas se confirme el pago.</p>
+<label for="doc_type">Tipo de documento</label>
+<select id="doc_type" name="doc_type">${DOC_TYPES_ES.map(
+    ([v, l]) => `<option value="${v}"${v === type ? ' selected' : ''}>${esc(l)}</option>`,
+  ).join('')}</select>
+<label for="doc_number">Número de documento</label>
+<input id="doc_number" name="doc_number" maxlength="30" autocomplete="off" value="${esc(c?.documentNumber ?? '')}">
+<label for="complement">Complemento del CI (si tiene)</label>
+<input id="complement" name="complement" maxlength="5" autocomplete="off" value="${esc(c?.complement ?? '')}">
+<label for="legal_name">Razón social o nombre</label>
+<input id="legal_name" name="legal_name" maxlength="200" autocomplete="organization" value="${esc(c?.legalName ?? '')}">
+<label for="invoice_email">Correo para la factura (opcional)</label>
+<input id="invoice_email" name="invoice_email" type="email" maxlength="254" autocomplete="email" value="${esc(c?.invoiceEmail ?? '')}">
+${
+  b.anonymousAllowed
+    ? `<label class="check"><input type="checkbox" name="anonymous" value="yes"${c?.anonymous ? ' checked' : ''}> Prefiero una factura sin nombre (S/N).</label>`
+    : '<p class="muted">Por normativa del SIN, esta factura debe llevar nombre y documento.</p>'
+}
+</fieldset>`;
+}
 
 export function quotePage(m: QuotePageModel): string {
   const facts = `<dl>
@@ -406,6 +461,7 @@ ${m.policies
   .join('')}
 <form method="post" action="${PORTAL_BASE}/cotizacion/${esc(m.quoteId)}/aceptar">
 ${csrfField(m.csrf)}
+${billingFields(m)}
 <label class="check"><input type="checkbox" name="accept" value="yes" required> He leído y acepto estas condiciones.</label>
 <button type="submit">Aceptar y generar el QR</button>
 </form>`;

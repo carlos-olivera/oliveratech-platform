@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { INVOICE_TAX_MODELS, type IssuerConfig } from '../domain/invoicing.js';
 
 /**
  * Boot configuration from environment variables, validated with zod. Invalid or missing settings
@@ -28,6 +29,62 @@ const unsetIfEmpty = <T extends z.ZodType>(s: T) => z.preprocess((v) => (v === '
 export function analyticsMode(c: Config): 'posthog' | 'disabled' | 'disabled_missing_pseudonym_key' {
   if (!c.POSTHOG_API_KEY || !c.POSTHOG_HOST) return 'disabled';
   return c.ANALYTICS_PSEUDONYM_KEY ? 'posthog' : 'disabled_missing_pseudonym_key';
+}
+
+/** Issuer data for SIAT invoices: runtime configuration only (never committed, never logged). */
+const issuerConfigSchema = z.strictObject({
+  nit: z.string().regex(/^\d{5,20}$/),
+  legalName: z.string().min(1).max(200),
+  tradeName: z.string().min(1).max(80).nullable().default(null),
+  municipality: z.string().min(1).max(100),
+  address: z.string().min(1).max(300),
+  phone: z.string().max(40).nullable().default(null),
+  branchCode: z.number().int().min(0).max(9999),
+  pointOfSaleCode: z.number().int().min(0).max(9999),
+  activityCode: z.string().regex(/^\d{1,10}$/),
+  defaultSinProductCode: z.string().regex(/^\d{1,10}$/),
+  unitCode: z.number().int().min(1).max(9999),
+  paymentMethodCode: z.number().int().min(1).max(999),
+  documentSectorCode: z.number().int().min(1).max(99).default(1),
+  legend: z.string().min(10).max(500),
+  skuOverrides: z
+    .record(
+      z.string().regex(/^[a-z0-9-]{2,40}\/[a-z0-9-]{2,40}$/),
+      z.strictObject({
+        activityCode: z
+          .string()
+          .regex(/^\d{1,10}$/)
+          .optional(),
+        sinProductCode: z
+          .string()
+          .regex(/^\d{1,10}$/)
+          .optional(),
+        unitCode: z.number().int().min(1).max(9999).optional(),
+      }),
+    )
+    .default({}),
+});
+
+/**
+ * Parses INVOICE_ISSUER_CONFIG_JSON. Errors name the fields only: values (NIT, legal name …) and JSON
+ * parser messages (which can quote the input) are never echoed.
+ */
+export function issuerConfigFromJson(
+  raw: string,
+): { ok: true; value: IssuerConfig } | { ok: false; issues: string[] } {
+  let json: unknown;
+  try {
+    json = JSON.parse(raw);
+  } catch {
+    return { ok: false, issues: ['not valid JSON'] };
+  }
+  const r = issuerConfigSchema.safeParse(json);
+  if (!r.success)
+    return {
+      ok: false,
+      issues: r.error.issues.map((i) => `${i.path.join('.') || '(root)'} is invalid or missing`),
+    };
+  return { ok: true, value: r.data };
 }
 
 const schema = z
@@ -236,6 +293,23 @@ const schema = z
     /** Every renewal reminder waits for board approval (default). */
     RENEWAL_REMINDERS_REQUIRE_APPROVAL: bool.default(true),
     /** Approved WhatsApp utility template for the 1-day reminder; unset = WhatsApp reminders skipped. */
+    // SIAT invoicing at payment (docs/siat-invoicing.md). Off by default: humans issue from invoice_due tasks.
+    INVOICING_ENABLED: bool.default(false),
+    INVOICING_PROVIDER: z.enum(['none', 'mock', 'http']).default('none'),
+    INVOICING_API_BASE_URL: unsetIfEmpty(httpsUrl.optional()),
+    /** Secret of the authorized invoicing system's API (server-side only, redacted in logs). */
+    INVOICING_API_KEY: unsetIfEmpty(z.string().min(16).max(512).optional()),
+    INVOICE_TAX_MODEL: z.enum(INVOICE_TAX_MODELS).default('v2_included'),
+    /** Issuer NIT, legal name, branch/point-of-sale, activity, SIN product, unit, payment method, legend. */
+    INVOICE_ISSUER_CONFIG_JSON: unsetIfEmpty(z.string().max(20_000).optional()),
+    /** issue_charge refuses without a billing identity (NIT/CI + razón social, or anonymous ≤ Bs 1.000). */
+    INVOICE_REQUIRE_BILLING_IDENTITY: bool.default(true),
+    /** Delivery e-mail sent without board approval (documented exception). Default: waits for approval. */
+    INVOICE_EMAIL_DIRECT_SEND: bool.default(false),
+    INVOICE_SLA_MINUTES: int(60, 5, 1440),
+    INVOICE_SAME_DAY_CUTOFF_HOUR: int(20, 0, 23),
+    INVOICE_MAX_ATTEMPTS: int(8, 1, 50),
+    INVOICE_WORKER_INTERVAL_SECONDS: int(60, 10, 3600),
     RENEWAL_REMINDER_WA_TEMPLATE: unsetIfEmpty(
       z
         .string()
@@ -264,6 +338,30 @@ const schema = z
         'PRICE_TABLE_FILE',
         'production requires PRICE_SOURCE=db or an explicit PRICE_TABLE_FILE',
       );
+    }
+    // The sandbox invoicing adapter issues documents without fiscal validity: never in production.
+    if (prod)
+      req(
+        c.INVOICING_PROVIDER !== 'mock',
+        'INVOICING_PROVIDER',
+        'the mock invoicing provider is not allowed in production',
+      );
+    if (c.INVOICING_ENABLED) {
+      req(
+        c.INVOICING_PROVIDER !== 'none',
+        'INVOICING_PROVIDER',
+        'required when INVOICING_ENABLED=true (mock or http)',
+      );
+      if (!c.INVOICE_ISSUER_CONFIG_JSON)
+        req(false, 'INVOICE_ISSUER_CONFIG_JSON', 'required when INVOICING_ENABLED=true');
+      else {
+        const r = issuerConfigFromJson(c.INVOICE_ISSUER_CONFIG_JSON);
+        if (!r.ok) for (const i of r.issues) req(false, 'INVOICE_ISSUER_CONFIG_JSON', i);
+      }
+    }
+    if (c.INVOICING_PROVIDER === 'http') {
+      req(!!c.INVOICING_API_BASE_URL, 'INVOICING_API_BASE_URL', 'required when INVOICING_PROVIDER=http');
+      req(!!c.INVOICING_API_KEY, 'INVOICING_API_KEY', 'required when INVOICING_PROVIDER=http');
     }
     if (c.PAYMENT_PROVIDER === 'kaia-pay') {
       req(!!c.KAIA_PAY_BASE_URL, 'KAIA_PAY_BASE_URL', 'required when PAYMENT_PROVIDER=kaia-pay');

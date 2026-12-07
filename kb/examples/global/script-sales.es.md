@@ -19,13 +19,14 @@ source: EXAMPLE sales playbook — Example Reseller (ficticio)
 ## Datos que pedimos
 
 Solo lo necesario para cotizar y activar: el producto, la cantidad y los datos de activación del
-producto (por ejemplo, el dominio y el correo del administrador). No pidas documentos de identidad
-ni datos bancarios.
+producto (por ejemplo, el dominio y el correo del administrador) y, para la factura, el NIT o CI y la
+razón social. No pidas fotos de documentos de identidad ni datos bancarios.
 
 ## Antes de cobrar
 
 Lee al cliente las condiciones de la cotización (por ejemplo, la política de reembolsos) y registra
-su aceptación explícita. Luego emite el QR y compártelo tal como lo devuelve el sistema.
+su aceptación explícita. Pregunta a nombre de quién emitimos la factura y registra esos datos. Luego emite
+el QR y compártelo tal como lo devuelve el sistema. La factura llega por correo apenas se confirma el pago.
 
 ## Después de pagar
 

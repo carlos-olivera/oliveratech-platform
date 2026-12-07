@@ -30,6 +30,7 @@ import {
   presentSubscription,
 } from '../application/account-views.js';
 import { ACCOUNT_CHANGE_KINDS } from '../domain/accounts.js';
+import { SIAT_DOCUMENT_TYPE_NAMES } from '../domain/invoicing.js';
 import type { CreateQuoteResult } from '../application/quote-service.js';
 import type { Capability } from './capabilities.js';
 import { isToolAllowed } from './roles.js';
@@ -434,7 +435,8 @@ export const TOOLS: readonly ToolDefinition[] = [
   define({
     name: 'issue_charge',
     description:
-      'Issue the payment QR for a valid, accepted quote (amount from code). Idempotent per quote. Pass through the returned ' +
+      'Issue the payment QR for a valid, accepted quote (amount from code). Requires the billing details first ' +
+      '(set_billing_details; otherwise error datos_facturacion_faltantes). Idempotent per quote. Pass through the returned ' +
       'QR link exactly; never build or edit QR links. Payment is confirmed only by the provider webhook.',
     capabilities: ['charge:issue'],
     readOnly: false,
@@ -460,10 +462,66 @@ export const TOOLS: readonly ToolDefinition[] = [
         reused: r.reused,
         charge: presentCharge(r.charge),
         next_step:
+          'Tell the customer the invoice (factura) is e-mailed as soon as the payment is confirmed. ' +
           'Show the QR exactly as returned (qr_image_url and qr_page_url); never build or edit QR links. ' +
           'On WhatsApp, send them with send_message template charge_qr_link. In the web chat, paste both URLs ' +
           'so the panel can render the image. Payment status: pending until the signed provider webhook confirms.',
       };
+    },
+  }),
+  define({
+    name: 'get_billing_details',
+    description:
+      'Who the tax invoice (factura SIAT) of an order will be issued to, masked: document type, masked number and ' +
+      'legal name, whether it is required before the QR, whether an anonymous invoice is allowed for this amount, ' +
+      'and a proposal from the customer record (masked) that the customer can confirm with set_billing_details ' +
+      'use_customer_record=true. In a conversation opened from "Mi cuenta" only that customer\'s orders.',
+    capabilities: ['billing:read'],
+    readOnly: true,
+    input: z.strictObject({ order_id: id('ord') }),
+    handler: async (i, c, s) => {
+      const bound = await s.accounts.findBoundCustomer(c.identity, c.clientCorrelationId ?? null);
+      return s.billing.view(i.order_id, { customerId: bound?.id ?? null });
+    },
+  }),
+  define({
+    name: 'set_billing_details',
+    description:
+      'Record who the tax invoice is issued to, BEFORE issue_charge (the QR is refused without it). Ask: "¿A nombre ' +
+      'de quién emitimos la factura? Necesito NIT o CI y razón social" and the e-mail for the invoice. document_type: ' +
+      'NIT, CI (complement only for CI, e.g. 1A), CEX, PAS or OD (OD with 99001 for a foreign company without a ' +
+      'Bolivian registration). anonymous=true ONLY if the customer explicitly declines and get_billing_details says ' +
+      'anonymous_allowed. use_customer_record=true confirms the recorded NIT and legal name. Never takes amounts. ' +
+      'After the QR the data is locked: this opens a case for a person instead.',
+    capabilities: ['billing:write'],
+    readOnly: false,
+    input: z.strictObject({
+      order_id: id('ord'),
+      document_type: z.enum(SIAT_DOCUMENT_TYPE_NAMES as [string, ...string[]]).optional(),
+      document_number: z.string().min(1).max(30).optional(),
+      complement: z.string().min(1).max(5).optional(),
+      legal_name: z.string().min(1).max(200).optional(),
+      invoice_email: z.string().min(3).max(254).optional(),
+      anonymous: z.boolean().optional(),
+      use_customer_record: z.boolean().optional(),
+    }),
+    handler: async (i, c, s) => {
+      const bound = await s.accounts.findBoundCustomer(c.identity, c.clientCorrelationId ?? null);
+      return s.billing.set({
+        orderId: i.order_id,
+        data: {
+          documentType: (i.document_type as (typeof SIAT_DOCUMENT_TYPE_NAMES)[number] | undefined) ?? null,
+          documentNumber: i.document_number ?? null,
+          complement: i.complement ?? null,
+          legalName: i.legal_name ?? null,
+          invoiceEmail: i.invoice_email ?? null,
+          anonymous: i.anonymous ?? false,
+        },
+        useCustomerRecord: i.use_customer_record ?? false,
+        actor: c.identity.agentId,
+        source: 'agent',
+        customerId: bound?.id ?? null,
+      });
     },
   }),
   define({

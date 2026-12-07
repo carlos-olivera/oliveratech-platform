@@ -91,6 +91,14 @@ async function main() {
   accountTimer.unref();
   services.accounts.sync().catch((err: unknown) => logger.warn('account sync failed', { err }));
 
+  // SIAT invoicing worker: due jobs, contingency polls, SLA/cutoff escalations, delivery e-mail retries.
+  // Kicked right after each payment commit too; the job table is the durable queue.
+  const invoiceTimer = setInterval(() => {
+    services.invoicing.kick();
+  }, config.INVOICE_WORKER_INTERVAL_SECONDS * 1000);
+  invoiceTimer.unref();
+  services.invoicing.kick();
+
   // Server-side abandonment events (read + dedupe-insert only), only when analytics is enabled.
   const sweepTimer = app.analytics.enabled
     ? setInterval(() => {
@@ -109,6 +117,7 @@ async function main() {
       whatsapp: config.WHATSAPP_ENABLED,
       elevenlabs: config.ELEVENLABS_ENABLED,
       accountPortal: config.ACCOUNT_PORTAL_ENABLED,
+      invoicing: config.INVOICING_ENABLED ? config.INVOICING_PROVIDER : 'disabled',
       analytics: app.analytics.enabled ? 'posthog' : 'disabled',
       analyticsRelay: analyticsRelay !== null,
     });
@@ -118,6 +127,7 @@ async function main() {
     logger.info('shutting down');
     clearInterval(drainTimer);
     clearInterval(accountTimer);
+    clearInterval(invoiceTimer);
     if (sweepTimer) clearInterval(sweepTimer);
     server.close(() => {
       void app.close().then(() => process.exit(0));

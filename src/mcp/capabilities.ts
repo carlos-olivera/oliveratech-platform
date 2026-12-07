@@ -34,6 +34,10 @@ export const CAPABILITIES = [
   'account:read',
   /** Ask a human to change account data (becomes a case); never changes anything itself. */
   'account:request',
+  /** Read the (masked) billing identity of an order and the customer-record proposal. */
+  'billing:read',
+  /** Record who the SIAT invoice is issued to, before the QR (no amounts; locked after the QR). */
+  'billing:write',
 ] as const;
 export type Capability = (typeof CAPABILITIES)[number];
 
@@ -55,6 +59,10 @@ export const FORBIDDEN_CAPABILITIES = [
   'draft:approve',
   'agent:manage',
   'privacy:erase',
+  /** Fiscal documents are issued only by the invoicing worker after a verified payment. */
+  'invoice:issue',
+  /** Anulación only through `pnpm board invoice-void` with an open case. */
+  'invoice:void',
 ] as const;
 
 /** Name patterns that must never appear among tool names. */
@@ -73,4 +81,6 @@ export const FORBIDDEN_TOOL_NAME_PATTERNS: readonly RegExp[] = [
   /rotate|secret/,
   /erase|purge|delete_(lead|subject)/,
   /create_agent|agent_token/,
+  /void|anul|cancel_invoice|credit_note/,
+  /(issue|emit|reissue)_invoice|invoice_(issue|emit|reissue)/,
 ];

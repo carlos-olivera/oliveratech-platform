@@ -94,6 +94,18 @@ function friendly(code: string): { status: number; text: string } {
     case 'price_not_configured':
     case 'policy_not_available':
       return { status: 409, text: 'No podemos cotizar esta renovación en línea. Solicita ayuda al equipo.' };
+    case 'datos_facturacion_faltantes':
+      return { status: 400, text: 'Completa los datos de facturación: NIT o CI y razón social.' };
+    case 'datos_facturacion_invalidos':
+      return {
+        status: 400,
+        text: 'Revisa los datos de facturación (tipo y número de documento, razón social y correo). Una factura por más de Bs 1.000 debe llevar nombre y documento.',
+      };
+    case 'datos_facturacion_nit_invalido':
+      return {
+        status: 400,
+        text: 'El NIT no figura como válido en el padrón del SIN. Revísalo o pide ayuda al equipo.',
+      };
     case 'invalid_input':
       return {
         status: 400,
@@ -285,6 +297,7 @@ export function createPortalHandler(deps: { services: Services; logger: Logger }
         orderState: v.order.state,
         held: v.order.state === 'awaiting_human',
         termsAccepted: v.termsAccepted,
+        billing: v.billing,
         policies: v.policies.map((x) => ({
           title: x.title,
           version: x.ref.version,
@@ -540,7 +553,28 @@ export function createPortalHandler(deps: { services: Services; logger: Logger }
       if (!form) return;
       if (form.get('accept') !== 'yes')
         return renderQuote(res, p, quoteId, 'Para continuar debes aceptar las condiciones.', 400);
-      const r = await accounts.acceptAndCharge({ customerId: p.customer.id, quoteId });
+      const field = (k: string, max: number) => (form.get(k) ?? '').slice(0, max).trim() || null;
+      const docType = field('doc_type', 3);
+      const anonymous = form.get('anonymous') === 'yes';
+      // Billing data only when the form carried it (number + name, or the anonymous choice).
+      const hasBilling = anonymous || !!field('doc_number', 30) || !!field('legal_name', 200);
+      const r = await accounts.acceptAndCharge({
+        customerId: p.customer.id,
+        quoteId,
+        billing: hasBilling
+          ? {
+              anonymous,
+              documentType:
+                docType && ['NIT', 'CI', 'CEX', 'PAS', 'OD'].includes(docType)
+                  ? (docType as 'NIT' | 'CI' | 'CEX' | 'PAS' | 'OD')
+                  : null,
+              documentNumber: field('doc_number', 30),
+              complement: field('complement', 5),
+              legalName: field('legal_name', 200),
+              invoiceEmail: field('invoice_email', 254),
+            }
+          : null,
+      });
       if (
         r.status === 'awaiting_human' ||
         r.status === 'awaiting_payment_confirmation' ||
@@ -550,16 +584,22 @@ export function createPortalHandler(deps: { services: Services; logger: Logger }
       return redirect(res, PORTAL_BASE);
     }
 
-    const docMatch = /^\/cuenta\/documentos\/([^/]+)$/.exec(path);
+    const docMatch = /^\/cuenta\/documentos\/([^/]+?)(\/xml)?$/.exec(path);
     if (docMatch) {
       const docId = docMatch[1] ?? '';
+      const format = docMatch[2] ? 'xml' : 'pdf';
       if (method !== 'GET' || !DOC_ID_RE.test(docId))
         return html(res, 404, messagePage('No encontrado', 'No encontramos ese documento.'));
+      // Ownership first: another customer's id is a 404 (IDOR), whatever the format.
       const inv = await accounts.ownedDocument(p.customer.id, docId);
-      if (inv.kind === 'receipt')
+      if (inv.kind === 'receipt') {
+        if (format === 'xml')
+          return html(res, 404, messagePage('No encontrado', 'No encontramos ese documento.'));
         return html(res, 200, receiptPage(await accounts.receiptView(p.customer.id, docId)));
-      const file = await accounts.invoiceDocument(p.customer.id, docId);
-      if (!file || file.contentType !== 'application/pdf')
+      }
+      const file = await accounts.invoiceDocument(p.customer.id, docId, format);
+      const contentType = format === 'xml' ? 'application/xml' : 'application/pdf';
+      if (!file || file.contentType !== contentType)
         return html(
           res,
           404,
@@ -567,8 +607,8 @@ export function createPortalHandler(deps: { services: Services; logger: Logger }
         );
       res.writeHead(200, {
         ...headers({
-          'content-type': 'application/pdf',
-          'content-disposition': `attachment; filename="factura-${(inv.siatNumber ?? 'documento').replace(/[^0-9]/g, '')}.pdf"`,
+          'content-type': contentType,
+          'content-disposition': `attachment; filename="factura-${(inv.siatNumber ?? 'documento').replace(/[^0-9]/g, '')}.${format}"`,
           'content-length': String(file.body.length),
         }),
       });

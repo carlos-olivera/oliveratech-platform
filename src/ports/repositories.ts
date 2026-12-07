@@ -44,6 +44,7 @@ import type {
   Subscription,
 } from '../domain/accounts.js';
 import type { KbCandidate, KbChunk, KbDocument, KbSearchFilter } from '../domain/kb/model.js';
+import type { BillingIdentity, InvoiceJob, InvoiceJobStatus } from '../domain/invoicing.js';
 
 /**
  * Persistence ports. Two adapters implement them: in-memory (unit tests / dev) and Postgres.
@@ -216,6 +217,8 @@ export interface OutboxRepo {
   deleteForLead(leadId: string): Promise<void>;
   /** Erasure: deletes messages addressed to contacts of the customer or about its subscriptions. */
   deleteForCustomer(customerId: string): Promise<void>;
+  /** Delivery e-mails of an invoice job (oldest first). */
+  listForInvoiceJob(jobId: string): Promise<OutboxMessage[]>;
   /**
    * Marketing messages that left (status `sent`, decided in [from, to)) without a board decision
    * (`decided_by` not starting with `board:`). Should always be 0: marketing is never `auto`.
@@ -409,6 +412,33 @@ export interface InvoiceRepo {
   /** Fails with `conflict` when the charge already has a document of that kind. */
   insert(i: Invoice): Promise<void>;
   get(id: string): Promise<Invoice | null>;
+  /** SIAT fields of the charge's current invoice (automatic issuance, void, re-issue). */
+  update(
+    id: string,
+    patch: Partial<
+      Pick<
+        Invoice,
+        | 'siatNumber'
+        | 'cuf'
+        | 'issuedOn'
+        | 'pdfRef'
+        | 'legalName'
+        | 'nit'
+        | 'status'
+        | 'provider'
+        | 'providerRef'
+        | 'emissionType'
+        | 'xmlRef'
+        | 'pdfSha256'
+        | 'xmlSha256'
+        | 'validatedAt'
+        | 'voidedAt'
+        | 'voidReasonCode'
+        | 'voidCaseId'
+        | 'jobId'
+      >
+    >,
+  ): Promise<void>;
   getByChargeKind(chargeId: string, kind: Invoice['kind']): Promise<Invoice | null>;
   /** Newest first. */
   listForCustomer(customerId: string): Promise<Invoice[]>;
@@ -420,6 +450,51 @@ export interface InvoiceRepo {
     customerId: string,
     identity: { legalName: string | null; nit: string | null },
   ): Promise<number>;
+}
+
+// ---------------------------------------------------------------- SIAT invoicing
+
+/** Billing identity per order (who the tax invoice is issued to). Kept on erasure (fiscal record). */
+export interface BillingIdentityRepo {
+  get(orderId: string): Promise<BillingIdentity | null>;
+  /** Insert or replace the order's identity (callers enforce the "not after the QR" rule). */
+  upsert(b: BillingIdentity): Promise<void>;
+  listForOrders(orderIds: string[]): Promise<BillingIdentity[]>;
+}
+
+export type InvoiceJobPatch = Partial<
+  Omit<InvoiceJob, 'id' | 'chargeId' | 'orderId' | 'seq' | 'idempotencyKey' | 'createdBy' | 'createdAt'>
+>;
+
+/** Invoice-issuance outbox. One original job per paid charge (UNIQUE charge, seq). */
+export interface InvoiceJobRepo {
+  /** False when the (charge, seq) job already exists (exactly once per charge). */
+  insertIfNew(j: InvoiceJob): Promise<boolean>;
+  get(id: string): Promise<InvoiceJob | null>;
+  /** Jobs of the charge, by seq. */
+  listForCharge(chargeId: string): Promise<InvoiceJob[]>;
+  /** Ids of jobs a worker may claim at `now` (oldest due first). */
+  listDue(now: Date, limit: number): Promise<string[]>;
+  /**
+   * Atomically takes a lease on a claimable job (Postgres: FOR UPDATE SKIP LOCKED + one UPDATE):
+   * queued/failed_retryable (not escalated) and due → `issuing`, attempts + 1; `issuing` whose lease
+   * expired (crashed worker) → `issuing` again, attempts + 1; due `contingency` → polled (status kept).
+   * Null when another worker holds it or it is not claimable.
+   */
+  claim(id: string, now: Date, leaseUntil: Date, token: string): Promise<InvoiceJob | null>;
+  /** Applies `patch` and releases the lease only if `token` still holds it; false = lease lost. */
+  finish(id: string, token: string, patch: InvoiceJobPatch): Promise<boolean>;
+  /** Unconditional update (board operations, e-mail bookkeeping). */
+  update(id: string, patch: InvoiceJobPatch): Promise<void>;
+  /** Atomically cancels a queued/failed job that no worker holds; false otherwise (manual takeover). */
+  cancelIfIdle(id: string, now: Date): Promise<boolean>;
+  /** Not escalated and not final: queued, issuing, failed_retryable, contingency (oldest payment first). */
+  listOpenUnescalated(limit: number): Promise<InvoiceJob[]>;
+  /** Validated/contingency jobs whose delivery e-mail was queued but not delivered yet. */
+  listEmailPending(limit: number): Promise<InvoiceJob[]>;
+  /** Counts by status (and how many of them were escalated to a human). */
+  countByStatus(): Promise<Array<{ status: InvoiceJobStatus; count: number; escalated: number }>>;
+  list(q: { status: InvoiceJobStatus | null; limit: number }): Promise<InvoiceJob[]>;
 }
 
 export interface CustomerOrderLinkRepo {
@@ -623,6 +698,8 @@ export interface Repos {
   otp: OtpChallengeRepo;
   sessions: CustomerSessionRepo;
   reminders: RenewalReminderRepo;
+  billingIdentities: BillingIdentityRepo;
+  invoiceJobs: InvoiceJobRepo;
 }
 
 /** Runs `fn` atomically. The Postgres adapter binds all repos to one transaction. */

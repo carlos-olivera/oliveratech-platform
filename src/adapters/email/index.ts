@@ -34,6 +34,15 @@ export class ResendEmailSender implements EmailSender {
           subject: m.subject,
           text: m.text,
           tags: [{ name: 'category', value: m.tag }],
+          ...(m.attachments?.length
+            ? {
+                attachments: m.attachments.map((a) => ({
+                  filename: a.filename,
+                  content: a.content.toString('base64'),
+                  content_type: a.contentType,
+                })),
+              }
+            : {}),
         }),
         signal: AbortSignal.timeout(this.opts.timeoutMs ?? 10_000),
       });
