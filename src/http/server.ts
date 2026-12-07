@@ -31,6 +31,17 @@ export interface HttpOptions {
 export const ELEVENLABS_WEBHOOK_ROUTE = '/webhooks/elevenlabs/post-call';
 export const PUBLIC_STATUS_ROUTE = '/public/web-agent/status';
 
+/** Hostname of the Host header (port stripped). Null if missing or unparseable. */
+export function requestHostname(req: IncomingMessage): string | null {
+  const raw = req.headers.host;
+  if (typeof raw !== 'string' || raw.length === 0 || raw.length > 253) return null;
+  try {
+    return new URL(`https://${raw}`).hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
 class BodyTooLarge extends Error {}
 
 function readRawBody(req: IncomingMessage, limit: number): Promise<Buffer> {
@@ -82,6 +93,16 @@ export function createHttpServer(deps: {
     : null;
   // "Mi cuenta" exists only when the portal is enabled (otherwise /cuenta is a plain 404).
   const portal = services.ctx.accounts?.portalEnabled ? createPortalHandler({ services, logger }) : null;
+
+  function isPortalHost(req: IncomingMessage): boolean {
+    const origin = services.ctx.accounts?.portalOrigin;
+    if (!origin) return false;
+    try {
+      return requestHostname(req) === new URL(origin).hostname.toLowerCase();
+    } catch {
+      return false;
+    }
+  }
 
   async function handleMcp(req: IncomingMessage, res: ServerResponse) {
     const identity = await authenticator.authenticate(req.headers.authorization);
@@ -253,6 +274,12 @@ export function createHttpServer(deps: {
       if (options.elevenlabs && route === ELEVENLABS_WEBHOOK_ROUTE) return handleElevenLabs(req, res);
       if (options.publicStatus && route === PUBLIC_STATUS_ROUTE) return handlePublicStatus(req, res, url);
       if (portal && (route === '/cuenta' || route.startsWith('/cuenta/'))) return portal(req, res, url);
+      // Only the portal origin: api.oliveratech.com/ must stay 404. GET/HEAD only.
+      if (portal && route === '/' && (req.method === 'GET' || req.method === 'HEAD') && isPortalHost(req)) {
+        res.writeHead(302, { location: '/cuenta', 'cache-control': 'no-store' });
+        res.end();
+        return;
+      }
       return json(res, 404, { error: 'not_found' });
     };
     run().catch((err: unknown) => {

@@ -381,7 +381,12 @@ export function createPortalHandler(deps: { services: Services; logger: Logger }
         return html(
           res,
           200,
-          codePage({ csrf: auth.csrfFor(`login:${nonce}`), email, notice: OTP_SENT_MESSAGE_ES }),
+          codePage({
+            csrf: auth.csrfFor(`login:${nonce}`),
+            email,
+            notice: OTP_SENT_MESSAGE_ES,
+            ttlMinutes: settings().otp.ttlMinutes,
+          }),
         );
       }
       const r = await auth.verifyOtp({
@@ -396,7 +401,13 @@ export function createPortalHandler(deps: { services: Services; logger: Logger }
         return html(
           res,
           r.reason === 'rate_limited' ? 429 : 400,
-          codePage({ csrf: auth.csrfFor(`login:${nonce}`), email, notice: OTP_SENT_MESSAGE_ES, error }),
+          codePage({
+            csrf: auth.csrfFor(`login:${nonce}`),
+            email,
+            notice: OTP_SENT_MESSAGE_ES,
+            error,
+            ttlMinutes: settings().otp.ttlMinutes,
+          }),
         );
       }
       // Fresh session token (rotation); the login nonce is spent.

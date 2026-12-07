@@ -1,8 +1,8 @@
-import type { Server } from 'node:http';
+import { request as httpRequest, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
 import { sessionTokenHash } from '../../src/domain/accounts.js';
-import { esc } from '../../src/http/portal-views.js';
+import { codeExpiryCopy, esc } from '../../src/http/portal-views.js';
 import { createHttpServer } from '../../src/http/server.js';
 import { AgentTokenAuthenticator } from '../../src/mcp/auth.js';
 import { createHarness, paidCustomer, TEST_PORTAL_ORIGIN, type Harness } from '../helpers/harness.js';
@@ -74,6 +74,30 @@ class Browser {
     this.store(res);
     return { res, body: await res.text() };
   }
+}
+
+/** GET that lets us set Host (fetch/undici ignores it). */
+function rawGet(base: string, path: string, headers: Record<string, string> = {}) {
+  const u = new URL(path, base);
+  return new Promise<{ status: number; headers: Headers; body: string }>((resolve, reject) => {
+    const req = httpRequest(
+      { hostname: u.hostname, port: u.port, path: `${u.pathname}${u.search}`, method: 'GET', headers },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c: Buffer) => chunks.push(c));
+        res.on('end', () => {
+          const h = new Headers();
+          for (const [k, v] of Object.entries(res.headers)) {
+            if (typeof v === 'string') h.set(k, v);
+            else if (Array.isArray(v)) h.set(k, v.join(', '));
+          }
+          resolve({ status: res.statusCode ?? 0, headers: h, body: Buffer.concat(chunks).toString('utf8') });
+        });
+      },
+    );
+    req.on('error', reject);
+    req.end();
+  });
 }
 
 const csrfOf = (html: string) => /name="csrf" value="([^"]+)"/.exec(html)?.[1] ?? '';
@@ -336,5 +360,52 @@ describe('Mi cuenta over HTTP', () => {
     const tasks = (await h.repos.boardTasks.listOpen()).filter((t) => t.reason === 'account_change:erasure');
     expect(tasks).toHaveLength(1);
     expect(tasks[0]!.refs).toMatchObject({ customerId: c.customer.id, vendorOrderRefs: 'rc-fixture-3' });
+  });
+
+  it('the code page names the configured lifetime ("vence en 10 minutos")', async () => {
+    const h = await createHarness();
+    await paidCustomer(h);
+    const b = new Browser(await start(h));
+    const login = await b.get('/cuenta');
+    const sent = await b.post('/cuenta/ingresar', { csrf: csrfOf(login.body), email: 'cliente@example.com' });
+    expect(sent.res.status).toBe(200);
+    expect(sent.body).toContain('El código vence en 10 minutos y sirve una sola vez.');
+    expect(sent.body).not.toContain('vence en minutos y');
+  });
+
+  it('the code page uses the singular when the lifetime is one minute', async () => {
+    const h = await createHarness({ accounts: { otp: { ttlMinutes: 1 } } });
+    await paidCustomer(h);
+    const b = new Browser(await start(h));
+    const login = await b.get('/cuenta');
+    const sent = await b.post('/cuenta/ingresar', { csrf: csrfOf(login.body), email: 'cliente@example.com' });
+    expect(sent.body).toContain('El código vence en 1 minuto y sirve una sola vez.');
+    expect(codeExpiryCopy(1)).toBe('El código vence en 1 minuto y sirve una sola vez.');
+    expect(codeExpiryCopy(10)).toBe('El código vence en 10 minutos y sirve una sola vez.');
+  });
+
+  it('GET / on the portal origin redirects to /cuenta; other hosts stay 404', async () => {
+    const h = await createHarness();
+    const base = await start(h);
+    const portalHost = new URL(TEST_PORTAL_ORIGIN).host;
+    const fromPortal = await rawGet(base, '/', { host: portalHost });
+    expect(fromPortal.status).toBe(302);
+    expect(fromPortal.headers.get('location')).toBe('/cuenta');
+    expect(fromPortal.headers.get('cache-control')).toBe('no-store');
+    const fromApi = await rawGet(base, '/', { host: 'api.oliveratech.com' });
+    expect(fromApi.status).toBe(404);
+    expect(JSON.parse(fromApi.body)).toEqual({ error: 'not_found' });
+    const implicit = await rawGet(base, '/');
+    expect(implicit.status).toBe(404);
+    const health = await rawGet(base, '/healthz', { host: portalHost });
+    expect(health.status).toBe(200);
+    expect(JSON.parse(health.body)).toEqual({ ok: true });
+  });
+
+  it('GET / does not redirect when the portal is disabled', async () => {
+    const h = await createHarness({ accounts: { portalEnabled: false } });
+    const base = await start(h);
+    const res = await rawGet(base, '/', { host: new URL(TEST_PORTAL_ORIGIN).host });
+    expect(res.status).toBe(404);
   });
 });
