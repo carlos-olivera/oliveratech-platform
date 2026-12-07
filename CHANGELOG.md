@@ -7,6 +7,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+### Fixed
+
+- The sign-in code page now names the configured lifetime ("El código vence en 10 minutos", or "1 minuto").
+- `GET /` on the "Mi cuenta" origin (`ACCOUNT_PORTAL_ORIGIN`, e.g. cuenta.oliveratech.com) redirects to
+  `/cuenta`. The API origin is unchanged (still 404).
+
 ### Added (customer accounts, passwordless auth, "Mi cuenta", renewal reminders)
 
 - Migration `005_customer_accounts.sql` (additive): `customers`, `customer_contacts`, `subscriptions`
