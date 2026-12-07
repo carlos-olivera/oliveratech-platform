@@ -37,13 +37,11 @@ export const GOOGLE_ISSUERS = ['https://accounts.google.com', 'accounts.google.c
 export interface PortalPrincipal {
   session: CustomerSession;
   customer: Customer;
-  /** The authenticated contact; null for a Google sign-in matched by hosted domain. */
-  contact: CustomerContact | null;
   /**
-   * Hosted-domain (Google `hd`) sessions are read-only: any user of the customer's Workspace can see the
-   * account (contacts masked) but cannot renew, pay, request changes or open the assistant.
+   * The contact that authenticated. Every session has one: there is no domain-wide (Google `hd`) or
+   * read-only principal (owner decision, 6 Dec 2026).
    */
-  readOnly: boolean;
+  contact: CustomerContact;
 }
 
 /** Wrong codes per e-mail per rolling day, across all its challenges (database-wide brake). */
@@ -307,7 +305,7 @@ export class CustomerAuthService {
   /** New session (rotation: a previous session presented by the browser is revoked). Returns the token. */
   private async startSession(s: {
     customerId: string;
-    contactId: string | null;
+    contactId: string;
     method: SessionMethod;
     googleHd: string | null;
     previousToken: string | null;
@@ -337,8 +335,8 @@ export class CustomerAuthService {
 
   /**
    * Validates the session cookie on every request: absolute and idle expiry, revocation, and that the
-   * principal is still entitled (contact not removed, customer not closed/erased, Google domain still
-   * a subscription of the customer). Anything else revokes the session.
+   * principal is still entitled (contact not removed, customer not closed/erased). A session without a
+   * contact (the former hosted-domain sign-in, removed) is invalid and revoked. Anything else revokes it.
    */
   async authenticate(token: string | null): Promise<PortalPrincipal | null> {
     if (!this.settings.portalEnabled || !this.settings.pepper) return null;
@@ -363,16 +361,12 @@ export class CustomerAuthService {
       return end('idle');
     const customer = await repos.customers.get(session.customerId);
     if (!customer || customer.erasedAt || customer.status === 'closed') return end('customer_unavailable');
-    let contact: CustomerContact | null = null;
-    if (session.contactId) {
-      contact = await repos.contacts.get(session.contactId);
-      if (!contact || contact.removedAt || contact.customerId !== customer.id) return end('contact_removed');
-    } else if (!session.googleHd || !(await this.hasActiveDomain(customer.id, session.googleHd))) {
-      return end('domain_no_longer_valid');
-    }
+    if (!session.contactId) return end('no_contact');
+    const contact = await repos.contacts.get(session.contactId);
+    if (!contact || contact.removedAt || contact.customerId !== customer.id) return end('contact_removed');
     if (now.getTime() - session.lastSeenAt.getTime() > TOUCH_EVERY_MS)
       await repos.sessions.touch(session.id, now);
-    return { session, customer, contact, readOnly: contact === null };
+    return { session, customer, contact };
   }
 
   async logout(token: string | null): Promise<void> {
@@ -390,8 +384,7 @@ export class CustomerAuthService {
 
   /** Other customers the signed-in e-mail is a contact of (account switcher). */
   async accountsFor(p: PortalPrincipal): Promise<Array<{ customer: Customer; contactId: string }>> {
-    if (!p.contact || p.contact.kind !== 'email')
-      return [{ customer: p.customer, contactId: p.contact?.id ?? '' }];
+    if (p.contact.kind !== 'email') return [{ customer: p.customer, contactId: p.contact.id }];
     const out: Array<{ customer: Customer; contactId: string }> = [];
     for (const c of await this.usableContacts(p.contact.value)) {
       const customer = await this.ctx.repos.customers.get(c.customerId);
@@ -404,7 +397,7 @@ export class CustomerAuthService {
   /** Switches to another customer of the same verified e-mail (new session, the old one revoked). */
   async switchAccount(p: PortalPrincipal, customerId: string, currentToken: string): Promise<string> {
     const target = (await this.accountsFor(p)).find((a) => a.customer.id === customerId);
-    if (!target || !p.contact) throw new DomainError('not_found', 'Account not found');
+    if (!target) throw new DomainError('not_found', 'Account not found');
     // A Google session keeps Google's own conditions: verified contact of a customer with an active subscription.
     if (p.session.method === 'google') {
       const c = await this.ctx.repos.contacts.get(target.contactId);
@@ -499,8 +492,10 @@ export class CustomerAuthService {
   /**
    * Callback: state (constant time) against the signed cookie, code exchange with the PKCE verifier,
    * ID-token verification (signature via Google JWKS, iss, aud, exp, nonce, email_verified), then the
-   * entitlement rule: a verified admin/billing contact e-mail, or the Google Workspace hosted domain
-   * (`hd`) of an active subscription — and only for customers with an active subscription.
+   * entitlement rule: a verified admin/billing contact e-mail of a customer with an active subscription,
+   * for an address Google is authoritative for. The hosted domain (`hd`) alone never entitles anyone (no
+   * domain-wide or read-only access; owner decision, 6 Dec 2026): it only makes Google authoritative for
+   * addresses of that same domain.
    */
   async googleCallback(input: {
     code: string | null;
@@ -547,28 +542,14 @@ export class CustomerAuthService {
     if (!email) return fail('email');
     const hd = typeof payload.hd === 'string' ? payload.hd.trim().toLowerCase() : null;
 
-    // 1) a verified contact e-mail of a customer with an active subscription — only for addresses Google is
+    // A verified contact e-mail of a customer with an active subscription — only for addresses Google is
     // authoritative for (gmail.com, or the token's own Workspace domain): a consumer Google account created
     // with someone's company address keeps "email_verified" after that person loses the mailbox.
     const emailDomain = email.split('@')[1] ?? '';
     const authoritative = emailDomain === 'gmail.com' || (hd !== null && emailDomain === hd);
     for (const c of authoritative ? await this.usableContacts(email) : []) {
       if (c.verifiedAt && (await this.hasActiveSubscription(c.customerId))) {
-        return this.googleSession(c.customerId, c.id, null, input.previousToken);
-      }
-    }
-    // 2) the Workspace hosted domain of exactly one customer's active subscription
-    if (hd) {
-      const owners = new Set(
-        (await this.ctx.repos.subscriptions.listByDomain(hd))
-          .filter((s) => s.status === 'active')
-          .map((s) => s.customerId),
-      );
-      if (owners.size === 1) {
-        const [customerId] = [...owners] as [string];
-        const customer = await this.ctx.repos.customers.get(customerId);
-        if (customer && !customer.erasedAt && customer.status !== 'closed')
-          return this.googleSession(customerId, null, hd, input.previousToken);
+        return this.googleSession(c.customerId, c.id, input.previousToken);
       }
     }
     return fail('not_entitled');
@@ -576,15 +557,14 @@ export class CustomerAuthService {
 
   private async googleSession(
     customerId: string,
-    contactId: string | null,
-    hd: string | null,
+    contactId: string,
     previousToken: string | null,
   ): Promise<LoginResult> {
     const token = await this.startSession({
       customerId,
       contactId,
       method: 'google',
-      googleHd: hd,
+      googleHd: null,
       previousToken,
     });
     await auditAccount(this.ctx, {
@@ -592,7 +572,7 @@ export class CustomerAuthService {
       outcome: 'ok',
       actor: customerActor(customerId),
       role: 'customer',
-      errorCode: hd ? 'hosted_domain' : 'verified_contact',
+      errorCode: 'verified_contact',
     });
     return { ok: true, token, customerId };
   }
@@ -600,12 +580,6 @@ export class CustomerAuthService {
   private async hasActiveSubscription(customerId: string): Promise<boolean> {
     return (await this.ctx.repos.subscriptions.listForCustomer(customerId)).some(
       (s) => s.status === 'active',
-    );
-  }
-
-  private async hasActiveDomain(customerId: string, domain: string): Promise<boolean> {
-    return (await this.ctx.repos.subscriptions.listForCustomer(customerId)).some(
-      (s) => s.status === 'active' && s.domain === domain,
     );
   }
 }

@@ -605,3 +605,14 @@ export async function paidCustomer(
   const subs = await h.repos.subscriptions.listForCustomer(customer.id);
   return { ...r, customer, subscription: subs[0] ?? null };
 }
+
+/**
+ * Erasure of a customer waits until every subscription is cancelled at the vendor (owner decision,
+ * 6 Dec 2026). Tests about what erasure deletes record that cancellation first, as the board would.
+ */
+export async function cancelSubscriptionsOfLead(h: Harness, leadId: string) {
+  const customer = await h.repos.customers.getByLead(leadId);
+  if (!customer) return;
+  for (const s of await h.repos.subscriptions.listForCustomer(customer.id))
+    if (s.status !== 'cancelled') await h.services.accounts.cancelSubscription(s.id, 'board:test');
+}

@@ -128,7 +128,7 @@ const toSubscription = (r: Row): Subscription => ({
 });
 
 /** `issued_on` is selected as text (`YYYY-MM-DD`): a pg `date` would be parsed at local midnight. */
-const INVOICE_COLS = `id, customer_id, order_id, charge_id, kind, siat_number, cuf, issued_on::text AS issued_on, pdf_ref, created_by, created_at`;
+const INVOICE_COLS = `id, customer_id, order_id, charge_id, kind, siat_number, cuf, issued_on::text AS issued_on, pdf_ref, legal_name, nit, created_by, created_at`;
 const toInvoice = (r: Row): Invoice => ({
   id: r.id,
   customerId: r.customer_id,
@@ -139,6 +139,8 @@ const toInvoice = (r: Row): Invoice => ({
   cuf: r.cuf,
   issuedOn: String(r.issued_on),
   pdfRef: r.pdf_ref,
+  legalName: r.legal_name,
+  nit: r.nit,
   createdBy: r.created_by,
   createdAt: d(r.created_at),
 });
@@ -1974,8 +1976,8 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
     invoices: {
       async insert(i) {
         await q(
-          `INSERT INTO invoices (id, customer_id, order_id, charge_id, kind, siat_number, cuf, issued_on, pdf_ref, created_by, created_at)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8::date,$9,$10,$11)`,
+          `INSERT INTO invoices (id, customer_id, order_id, charge_id, kind, siat_number, cuf, issued_on, pdf_ref, legal_name, nit, created_by, created_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8::date,$9,$10,$11,$12,$13)`,
           [
             i.id,
             i.customerId,
@@ -1986,6 +1988,8 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
             i.cuf,
             i.issuedOn,
             i.pdfRef,
+            i.legalName,
+            i.nit,
             i.createdBy,
             i.createdAt,
           ],
@@ -2004,6 +2008,15 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
           [customerId],
           toInvoice,
         ),
+      async fillMissingBillingIdentity(customerId, identity) {
+        const r = await q(
+          `UPDATE invoices SET legal_name = COALESCE(legal_name, $2), nit = COALESCE(nit, $3)
+            WHERE customer_id = $1
+              AND (($2::text IS NOT NULL AND legal_name IS NULL) OR ($3::text IS NOT NULL AND nit IS NULL))`,
+          [customerId, identity.legalName, identity.nit],
+        );
+        return r.rowCount ?? 0;
+      },
     },
     orderLinks: {
       async insertIfNew(l) {

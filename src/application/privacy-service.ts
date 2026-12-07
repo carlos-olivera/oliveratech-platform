@@ -1,8 +1,25 @@
 import { emailHash } from '../domain/accounts.js';
 import { notFound } from '../domain/errors.js';
 import { TERMINAL_STATES } from '../domain/order/state-machine.js';
+import { type AccountService, vendorOrderRefs } from './account-service.js';
 import { accountsOf, type AppContext } from './context.js';
 import type { CrmService } from './crm-service.js';
+
+/** Erasure of a customer whose subscriptions are not all cancelled: nothing erased, a human case instead. */
+export interface ErasureDeferred {
+  leadId: string;
+  deferred: true;
+  reason: 'vendor_subscription_active';
+  caseId: string;
+  subscriptionIds: string[];
+  vendorOrderRefs: string[];
+}
+export interface ErasureDone {
+  leadId: string;
+  deferred?: false;
+  deleted: boolean;
+  ordersRedacted: number;
+}
 
 export const ANALYTICS_EMITTED_RETENTION_DAYS = 90;
 /** OTP challenges are kept 24 h (rate limits look back one day), then deleted. */
@@ -12,12 +29,15 @@ export const SESSION_RETENTION_DAYS = 7;
 
 /**
  * Data-subject rights and retention. Erasure removes conversational data and PII; orders and the
- * ledger keep non-PII references (ids, amounts) needed for accounting obligations.
+ * ledger keep non-PII references (ids, amounts) needed for accounting obligations, and invoice/receipt
+ * rows keep their razón social / NIT snapshot (about TAX_INVOICE_RETENTION_YEARS, to be confirmed with a
+ * lawyer).
  */
 export class PrivacyService {
   constructor(
     private readonly ctx: AppContext,
     private readonly crm: CrmService,
+    private readonly accounts: AccountService,
   ) {}
 
   async exportSubject(leadId: string) {
@@ -60,8 +80,16 @@ export class PrivacyService {
     };
   }
 
-  /** Board-only erasure (CLI). Returns what was done. */
-  async eraseSubject(leadId: string) {
+  /**
+   * Board-only erasure (CLI). Returns what was done.
+   *
+   * A customer with any subscription that is not `cancelled` is not erased (owner decision, 6 Dec 2026):
+   * the service must first be cancelled at the vendor (reseller provider) by a human. The erasure case and
+   * board task are opened (or the open one reused) and a `deferred` result is returned with nothing
+   * deleted. After the human cancelled at the vendor and ran `subscription-cancel`, running this again
+   * completes the erasure.
+   */
+  async eraseSubject(leadId: string, actor = 'board:erase-subject'): Promise<ErasureDone | ErasureDeferred> {
     const { repos, clock } = this.ctx;
     const lead = await repos.leads.get(leadId);
     if (!lead) throw notFound('Lead', leadId);
@@ -69,25 +97,41 @@ export class PrivacyService {
     // WhatsApp id (digits of the stored handle) to drop any not-yet-processed webhook data about them.
     const waId =
       lead.contactChannel === 'whatsapp' && lead.contactHandle ? lead.contactHandle.replace(/\D/g, '') : null;
-    await this.ctx.tx.run(async (tx) => {
-      // Lock the subject first: writers that attach data to a lead (the post-call webhook) lock the same
-      // row, so they cannot slip rows in between the deletes below.
+    const deferred = await this.ctx.tx.run(async (tx): Promise<ErasureDeferred | null> => {
+      // Lock the subject first: writers that attach data to a lead (the post-call webhook, paid-order
+      // application) lock the same row, so they cannot slip rows in between the checks and deletes below.
       await tx.leads.lockForUpdate(leadId);
       // Customer account first (its rows reference outbox, contacts and handoff links). Kept: invoice and
-      // receipt rows (tax records: ids, SIAT number, CUF, document reference, date), order links and
-      // subscription rows without the domain; the customer row stays pseudonymous (erased_at set).
+      // receipt rows (tax records: ids, SIAT number, CUF, document reference, date, razón social/NIT
+      // snapshot), order links and cancelled subscription rows without the domain; the customer row stays
+      // pseudonymous (legal name/NIT/domain nulled, closed, erased_at set).
       const customer = await tx.customers.getByLead(leadId);
+      if (customer && !customer.erasedAt) {
+        const live = (await tx.subscriptions.listForCustomer(customer.id)).filter(
+          (s) => s.status !== 'cancelled',
+        );
+        if (live.length > 0) {
+          // Never half-erase: the vendor service is still running. A human cancels it first.
+          const { caseId } = await this.accounts.ensureErasureCase(tx, customer, actor);
+          return {
+            leadId,
+            deferred: true,
+            reason: 'vendor_subscription_active',
+            caseId,
+            subscriptionIds: live.map((s) => s.id),
+            vendorOrderRefs: vendorOrderRefs(live),
+          };
+        }
+      }
       if (customer) {
         const pepper = accountsOf(this.ctx).pepper;
         for (const c of await tx.contacts.listForCustomer(customer.id))
           if (c.kind === 'email' && pepper) await tx.otp.deleteForEmail(emailHash(pepper, c.value));
         for (const sub of await tx.subscriptions.listForCustomer(customer.id)) {
           await tx.reminders.deleteForSubscription(sub.id);
-          await tx.subscriptions.update(sub.id, {
-            domain: null,
-            status: 'cancelled',
-            updatedAt: clock.now(),
-          });
+          // Already cancelled (checked above); the domain goes with the subject.
+          if (sub.domain !== null)
+            await tx.subscriptions.update(sub.id, { domain: null, updatedAt: clock.now() });
         }
         await tx.outbox.deleteForCustomer(customer.id);
         await tx.sessions.deleteForCustomer(customer.id);
@@ -122,7 +166,15 @@ export class PrivacyService {
         await tx.leads.update(leadId, { displayName: null, contactHandle: null });
         await tx.leads.markErased(leadId, clock.now());
       }
+      return null;
     });
+    if (deferred) {
+      this.ctx.logger.info('erasure deferred: subscriptions not cancelled at the vendor yet', {
+        leadId,
+        caseId: deferred.caseId,
+      });
+      return deferred;
+    }
     return { leadId, deleted: orders.length === 0, ordersRedacted: orders.length };
   }
 
@@ -135,6 +187,7 @@ export class PrivacyService {
     const cutoff = new Date(clock.now().getTime() - rules.retentionDays * 86_400_000);
     const candidates = await repos.leads.listInactiveSince(cutoff);
     const purged: string[] = [];
+    const deferred: string[] = [];
     for (const lead of candidates) {
       if (await this.crm.hasConsent(lead.id, 'marketing')) continue;
       const orders = await repos.orders.listForLead(lead.id);
@@ -150,8 +203,14 @@ export class PrivacyService {
         (await repos.subscriptions.listForCustomer(customer.id)).some((s) => s.expiresAt > cutoff)
       )
         continue;
-      if (!opts.dryRun) await this.eraseSubject(lead.id);
-      purged.push(lead.id);
+      // A subscription not cancelled yet blocks erasure (cancel at the vendor first): eraseSubject opens
+      // or reuses the human erasure case and the lead is reported as deferred, not purged.
+      const blocked = opts.dryRun
+        ? !!customer &&
+          !customer.erasedAt &&
+          (await repos.subscriptions.listForCustomer(customer.id)).some((s) => s.status !== 'cancelled')
+        : (await this.eraseSubject(lead.id, 'system:privacy-purge')).deferred === true;
+      (blocked ? deferred : purged).push(lead.id);
     }
     // Analytics tables follow the same window: insights and KB-gap questions not seen since the cutoff
     // are deleted (whatever their status); emission dedupe rows are kept 90 days.
@@ -180,6 +239,7 @@ export class PrivacyService {
       dryRun: opts.dryRun,
       count: purged.length,
       leadIds: purged,
+      deferredLeadIds: deferred,
       analytics,
       accounts,
     };

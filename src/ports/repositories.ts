@@ -412,6 +412,14 @@ export interface InvoiceRepo {
   getByChargeKind(chargeId: string, kind: Invoice['kind']): Promise<Invoice | null>;
   /** Newest first. */
   listForCustomer(customerId: string): Promise<Invoice[]>;
+  /**
+   * Backfills the billing-identity snapshot of the customer's documents: `legal_name` / `nit` are set only
+   * where still null (a snapshot already taken is never overwritten). Returns the rows changed.
+   */
+  fillMissingBillingIdentity(
+    customerId: string,
+    identity: { legalName: string | null; nit: string | null },
+  ): Promise<number>;
 }
 
 export interface CustomerOrderLinkRepo {

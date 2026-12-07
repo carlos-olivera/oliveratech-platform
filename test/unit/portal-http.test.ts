@@ -289,7 +289,7 @@ describe('Mi cuenta over HTTP', () => {
     expect((await b.get('/cuenta')).res.status).toBe(404);
   });
 
-  it('M3: a hosted-domain (Google) session is read-only and sees contacts masked', async () => {
+  it('a legacy session without a contact (former hosted-domain sign-in) is revoked, never read-only', async () => {
     const h = await createHarness();
     const c = await paidCustomer(h);
     await h.services.accounts.activateSubscription(c.subscription!.id, 'rc-fixture-2', 'board:t');
@@ -312,19 +312,29 @@ describe('Mi cuenta over HTTP', () => {
     b.cookies.set('__Host-ot_session', token);
     const dash = await b.get('/cuenta');
     expect(dash.res.status).toBe(200);
-    expect(dash.body).toContain('solo lectura');
+    expect(dash.body).toContain('Tu sesión terminó');
     expect(dash.body).not.toContain('cliente@example.com');
-    expect(dash.body).toContain('c***@example.com');
-    expect(dash.body).not.toContain('/cuenta/renovar');
-    const csrf = csrfOf(dash.body);
-    const r = await b.post('/cuenta/renovar', {
-      csrf,
-      subscription_id: c.subscription!.id,
-      seats: '3',
-      term_months: '12',
-    });
-    expect(r.res.status).toBe(403);
-    expect((await b.post('/cuenta/agente', { csrf })).res.status).toBe(403);
-    expect((await b.post('/cuenta/salir', { csrf })).res.status).toBe(303);
+    expect(dash.body).not.toContain('c***@example.com');
+    expect(dash.body.toLowerCase()).not.toContain('solo lectura');
+    expect(b.cookies.has('__Host-ot_session')).toBe(false);
+    const stored = await h.repos.sessions.getByTokenHash(sessionTokenHash(token));
+    expect(stored).toMatchObject({ revokedReason: 'no_contact' });
+    expect(stored!.revokedAt).not.toBeNull();
+  });
+
+  it('a signed-in contact can request erasure: a case is opened and nothing is cancelled', async () => {
+    const h = await createHarness();
+    const c = await paidCustomer(h);
+    await h.services.accounts.activateSubscription(c.subscription!.id, 'rc-fixture-3', 'board:t');
+    const b = new Browser(await start(h));
+    const dash = await signIn(h, b);
+    expect(dash.body).toContain('value="erasure"');
+    const r = await b.post('/cuenta/solicitud', { kind: 'erasure', csrf: csrfOf(dash.body) });
+    expect(r.res.status).toBe(303);
+    expect((await h.repos.subscriptions.get(c.subscription!.id))!.status).toBe('active');
+    expect(await h.repos.contacts.listForCustomer(c.customer.id)).not.toEqual([]);
+    const tasks = (await h.repos.boardTasks.listOpen()).filter((t) => t.reason === 'account_change:erasure');
+    expect(tasks).toHaveLength(1);
+    expect(tasks[0]!.refs).toMatchObject({ customerId: c.customer.id, vendorOrderRefs: 'rc-fixture-3' });
   });
 });

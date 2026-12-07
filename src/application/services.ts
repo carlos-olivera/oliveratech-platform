@@ -71,7 +71,7 @@ export function createServices(
     paymentEvents: new PaymentEventService(ctx, verifier, fulfillment, messaging, accounts),
     finance: new FinanceService(ctx),
     board: new BoardService(ctx),
-    privacy: new PrivacyService(ctx, crm),
+    privacy: new PrivacyService(ctx, crm, accounts),
     kb: ctx.kb,
     whatsapp:
       ctx.whatsapp && waOutbound

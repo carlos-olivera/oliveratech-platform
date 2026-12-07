@@ -35,6 +35,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `subscription-apply-order`, `subscription-activate`. Account events in `audit_log` (pseudonymous).
 - Privacy: export/erasure cover the account (tax records kept); purge deletes OTP challenges after 24 h and
   sessions 7 days after they end. Docs: [docs/customer-accounts.md](docs/customer-accounts.md), threat model §19.
+- Applied the owner's 7 decisions of 6 Dec 2026 (docs/customer-accounts.md §12, no longer open questions):
+  OTP sent directly (single documented exception); mid-term seats as a human case; migration
+  `006_invoice_billing_identity.sql` — invoices/receipts snapshot razón social/NIT, kept on erasure (~5 years, to
+  be confirmed with a lawyer; no automatic deletion); Google hosted-domain (read-only) sign-in removed, every
+  session bound to a contact; the admin e-mail confirmed at purchase is stored verified; erasure requests
+  (`erasure` change kind) open a human case, `erase-subject` defers while a subscription is not cancelled and
+  `pnpm board subscription-cancel` records the vendor cancellation; customer merges stay manual.
 
 ### Added (WhatsApp → web handoff, ElevenLabs post-call webhook, voice limits, channel usage)
 

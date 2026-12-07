@@ -112,10 +112,10 @@ export class AccountService {
         });
         if (lead.contactChannel === 'email' && lead.contactHandle) {
           const e = normalizeEmail(lead.contactHandle);
-          if (e) await this.seedContact(tx, customer.id, 'email', e, 'admin', now);
+          if (e) await this.seedContact(tx, customer.id, 'email', e, 'admin', now, false);
         } else if (lead.contactChannel === 'whatsapp' && lead.contactHandle) {
           const p = normalizePhone(lead.contactHandle);
-          if (p) await this.seedContact(tx, customer.id, 'phone', p, 'admin', now);
+          if (p) await this.seedContact(tx, customer.id, 'phone', p, 'admin', now, false);
         }
         await auditAccount(this.ctx, {
           event: 'customer_created',
@@ -147,6 +147,9 @@ export class AccountService {
           cuf: null,
           issuedOn: boliviaDay(paidAt),
           pdfRef: null,
+          // Snapshot of the billing identity known now (null until the board records it, then backfilled).
+          legalName: customer.legalName,
+          nit: customer.nit,
           createdBy: SYSTEM_ACTOR,
           createdAt: now,
         });
@@ -265,6 +268,7 @@ export class AccountService {
     return { effect: 'subscription_created', subscriptionId: sub.id };
   }
 
+  /** Adds the contact if missing; `verified` also marks an existing unverified one as verified. */
   private async seedContact(
     tx: Repos,
     customerId: string,
@@ -272,28 +276,39 @@ export class AccountService {
     value: string,
     role: ContactRole,
     now: Date,
+    verified: boolean,
   ) {
-    const existing = await tx.contacts.listForCustomer(customerId);
-    if (existing.some((c) => c.kind === kind && c.value === value)) return;
+    const existing = (await tx.contacts.listForCustomer(customerId)).find(
+      (c) => c.kind === kind && c.value === value,
+    );
+    if (existing) {
+      if (verified && !existing.verifiedAt) await tx.contacts.markVerified(existing.id, now);
+      return;
+    }
     await tx.contacts.insert({
       id: this.ctx.ids.next('cct'),
       customerId,
       kind,
       value,
       role,
-      verifiedAt: null,
+      verifiedAt: verified ? now : null,
       createdAt: now,
       removedAt: null,
     });
   }
 
-  /** The admin e-mail the customer confirmed in writing for provisioning (double confirmation). */
+  /**
+   * The admin e-mail the customer confirmed in writing for provisioning (double confirmation) counts as
+   * verified (owner decision, 6 Dec 2026): it is stored verified, and an existing unverified contact with
+   * that address (e.g. seeded from the lead handle) is marked verified. Only these confirmed addresses:
+   * the lead's own handle is never verified just because the lead exists.
+   */
   private async seedConfirmedEmail(tx: Repos, customerId: string, order: Order, now: Date) {
     const values = order.confirmation?.values ?? {};
     for (const f of CONFIRMED_EMAIL_FIELDS) {
       const raw = values[f];
       const e = typeof raw === 'string' ? normalizeEmail(raw) : null;
-      if (e) await this.seedContact(tx, customerId, 'email', e, 'admin', now);
+      if (e) await this.seedContact(tx, customerId, 'email', e, 'admin', now, true);
     }
   }
 
@@ -527,8 +542,9 @@ export class AccountService {
       domain: typeof order.facts.domain === 'string' ? order.facts.domain : null,
       amount: formatMoney(charge),
       providerReference: charge.providerReference,
-      legalName: customer.legalName,
-      nit: customer.nit,
+      // The identity the receipt was issued to; the customer's current data until a snapshot exists.
+      legalName: inv.legalName ?? customer.legalName,
+      nit: inv.nit ?? customer.nit,
     };
   }
 
@@ -541,14 +557,60 @@ export class AccountService {
 
   // ---------------------------------------------------------------- sensitive changes → case for a human
 
+  /**
+   * Opens an `account_change` case and a board task; nothing changes automatically. `erasure` (close the
+   * account and delete the data) cancels nothing either: the human first cancels the service at the
+   * vendor (reseller provider), marks the subscriptions cancelled and then runs `erase-subject`. An already
+   * open erasure case of the customer is reused.
+   */
   async requestChange(input: {
     customerId: string;
     kind: AccountChangeKind;
     details: string | null;
     actor: string;
     source: 'portal' | 'agent';
-  }): Promise<{ caseId: string }> {
+  }): Promise<{ caseId: string; reused?: boolean }> {
     const customer = await requireUsableCustomer(this.ctx.repos, input.customerId);
+    const r = await this.ctx.tx.run((tx) =>
+      this.openChangeCase(tx, customer, {
+        kind: input.kind,
+        details: input.details,
+        actor: input.actor,
+        via: input.source === 'portal' ? 'Mi cuenta' : 'asistente web',
+      }),
+    );
+    await auditAccount(this.ctx, {
+      event: 'account_change_requested',
+      outcome: 'ok',
+      actor: input.actor,
+      role: input.source === 'portal' ? 'customer' : 'agent',
+      errorCode: input.kind,
+    });
+    return r.reused ? r : { caseId: r.caseId };
+  }
+
+  /**
+   * Erasure of a subject who is a customer: the case + board task for the human who cancels at the vendor
+   * (reused when one is open). Used by `requestChange` and by `erase-subject` when it must defer.
+   */
+  async ensureErasureCase(
+    tx: Repos,
+    customer: Customer,
+    actor: string,
+  ): Promise<{ caseId: string; reused: boolean }> {
+    return this.openChangeCase(tx, customer, { kind: 'erasure', details: null, actor, via: 'equipo' });
+  }
+
+  private async openChangeCase(
+    tx: Repos,
+    customer: Customer,
+    input: { kind: AccountChangeKind; details: string | null; actor: string; via: string },
+  ): Promise<{ caseId: string; reused: boolean }> {
+    const erasure = input.kind === 'erasure';
+    if (erasure) {
+      const open = await this.openErasureCaseId(tx, customer);
+      if (open) return { caseId: open, reused: true };
+    }
     const now = this.ctx.clock.now();
     const details = input.details?.replace(/\s+/g, ' ').trim().slice(0, 500) ?? '';
     const c: SupportCase = {
@@ -558,31 +620,44 @@ export class AccountService {
       category: 'account_change',
       status: 'open',
       summary:
-        `Solicitud de cambio de cuenta (${input.source === 'portal' ? 'Mi cuenta' : 'asistente web'}): ` +
+        `Solicitud de cambio de cuenta (${input.via}): ` +
         `${ACCOUNT_CHANGE_LABELS_ES[input.kind]}.${details ? ` Detalle: ${details}` : ''}`,
-      involvesMoneyOrLegal: false,
+      // An erasure request is a data-rights matter: while it is open, outbound to the subject needs approval.
+      involvesMoneyOrLegal: erasure,
       createdBy: input.actor,
       createdAt: now,
       updatedAt: now,
     };
-    await this.ctx.tx.run(async (tx) => {
-      await tx.cases.insert(c);
-      await createBoardTask(tx, this.ctx, {
-        kind: 'account_review',
-        reason: `account_change:${input.kind}`,
-        leadId: customer.leadId,
-        refs: { caseId: c.id, customerId: customer.id },
-        createdBy: input.actor,
-      });
+    const refs: Record<string, string> = { caseId: c.id, customerId: customer.id };
+    if (erasure) {
+      const subs = (await tx.subscriptions.listForCustomer(customer.id)).filter(
+        (s) => s.status !== 'cancelled',
+      );
+      const vendorRefs = vendorOrderRefs(subs);
+      refs.action = 'cancel_at_vendor_reseller-provider_then_subscription_cancel_then_erase_subject';
+      if (subs.length) refs.subscriptionIds = subs.map((s) => s.id).join(',');
+      if (vendorRefs.length) refs.vendorOrderRefs = vendorRefs.join(',');
+    }
+    await tx.cases.insert(c);
+    await createBoardTask(tx, this.ctx, {
+      kind: 'account_review',
+      reason: `account_change:${input.kind}`,
+      leadId: customer.leadId,
+      refs,
+      createdBy: input.actor,
     });
-    await auditAccount(this.ctx, {
-      event: 'account_change_requested',
-      outcome: 'ok',
-      actor: input.actor,
-      role: input.source === 'portal' ? 'customer' : 'agent',
-      errorCode: input.kind,
-    });
-    return { caseId: c.id };
+    return { caseId: c.id, reused: false };
+  }
+
+  /** The customer's open erasure case (via its open board task), if any. */
+  private async openErasureCaseId(tx: Repos, customer: Customer): Promise<string | null> {
+    for (const t of await tx.boardTasks.listOpen()) {
+      if (t.reason !== 'account_change:erasure' || t.refs.customerId !== customer.id || !t.refs.caseId)
+        continue;
+      const c = await tx.cases.get(t.refs.caseId);
+      if (c && c.status !== 'resolved') return c.id;
+    }
+    return null;
   }
 
   /** "Hablar con el asistente" from Mi cuenta: a customer-scoped, single-use, short-lived link. */
@@ -640,14 +715,26 @@ export class AccountService {
       if (!nit) throw new DomainError('invalid_input', 'NIT must have 5–20 digits');
       patch.nit = nit;
     }
-    await this.ctx.repos.customers.update(customer.id, { ...patch, updatedAt: this.ctx.clock.now() });
+    const documentsBackfilled = await this.ctx.tx.run(async (tx) => {
+      await tx.customers.update(customer.id, { ...patch, updatedAt: this.ctx.clock.now() });
+      // Documents issued before the billing identity was known get it now; existing snapshots stay.
+      return tx.invoices.fillMissingBillingIdentity(customer.id, {
+        legalName: patch.legalName ?? customer.legalName,
+        nit: patch.nit ?? customer.nit,
+      });
+    });
     await auditAccount(this.ctx, {
       event: 'billing_data_set',
       outcome: 'ok',
       actor: boardActor,
       role: 'board',
     });
-    return { customerId: customer.id, legalNameSet: !!patch.legalName, nitSet: !!patch.nit };
+    return {
+      customerId: customer.id,
+      legalNameSet: !!patch.legalName,
+      nitSet: !!patch.nit,
+      documentsBackfilled,
+    };
   }
 
   async addContact(
@@ -719,6 +806,7 @@ export class AccountService {
     if (!order || !charge || charge.status !== 'paid')
       throw new DomainError('conflict', 'Order has no verified payment');
     const receipt = await repos.invoices.getByChargeKind(charge.id, 'receipt');
+    const customer = await repos.customers.get(link.customerId);
     const inv: Invoice = {
       id: this.ctx.ids.next('inv'),
       customerId: link.customerId,
@@ -729,6 +817,9 @@ export class AccountService {
       cuf: input.cuf,
       issuedOn: receipt?.issuedOn ?? boliviaDay(charge.updatedAt),
       pdfRef: input.pdfRef,
+      // The razón social / NIT the SIAT invoice was issued to, as recorded now (backfilled if still unknown).
+      legalName: customer?.legalName ?? null,
+      nit: customer?.nit ?? null,
       createdBy: input.boardActor,
       createdAt: clock.now(),
     };
@@ -765,6 +856,37 @@ export class AccountService {
     });
     return { subscriptionId: sub.id, status: sub.status === 'pending' ? 'active' : sub.status };
   }
+
+  /**
+   * Board: records that a human already cancelled the subscription at the vendor (reseller provider). Only the
+   * platform status changes (`cancelled`); there is no vendor API call. Needed before `erase-subject`.
+   */
+  async cancelSubscription(subscriptionId: string, boardActor: string) {
+    const sub = await this.ctx.repos.subscriptions.get(subscriptionId);
+    if (!sub) throw notFound('Subscription', subscriptionId);
+    if (sub.status !== 'cancelled') {
+      await this.ctx.repos.subscriptions.update(sub.id, {
+        status: 'cancelled',
+        updatedAt: this.ctx.clock.now(),
+      });
+    }
+    await auditAccount(this.ctx, {
+      event: 'subscription_cancelled',
+      outcome: 'ok',
+      actor: boardActor,
+      role: 'board',
+    });
+    return {
+      subscriptionId: sub.id,
+      status: 'cancelled' as const,
+      alreadyCancelled: sub.status === 'cancelled',
+    };
+  }
+}
+
+/** Distinct vendor (reseller provider) order references of the subscriptions. */
+export function vendorOrderRefs(subs: Subscription[]): string[] {
+  return [...new Set(subs.map((s) => s.vendorOrderRef).filter((r): r is string => !!r))];
 }
 
 function linkResult(l: CustomerOrderLink): Omit<ApplyResult, 'duplicate'> {

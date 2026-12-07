@@ -191,9 +191,6 @@ export interface DashboardModel {
   conversations: Array<{ id: string; channel: Channel; at: Date; summary: string | null }>;
   notice?: string | null;
   error?: string | null;
-  /** Hosted-domain (Google) session: no forms, contacts masked. */
-  readOnly?: boolean;
-  maskedContacts?: Array<{ kind: string; role: string; verified: boolean; value_masked: string }>;
 }
 
 const termLabel = (m: number) => (m === 1 ? 'mensual' : m === 12 ? 'anual' : `${m} meses`);
@@ -207,7 +204,7 @@ function subscriptionCard(m: DashboardModel, x: { s: Subscription; plan: string;
   const terms = (x.terms.length ? x.terms : [s.termMonths])
     .map((t) => `<option value="${t}"${t === s.termMonths ? ' selected' : ''}>${esc(termLabel(t))}</option>`)
     .join('');
-  const canRenew = s.status !== 'cancelled' && !m.readOnly;
+  const canRenew = s.status !== 'cancelled';
   return `<div class="card">
 <h3>${esc(s.domain ?? x.plan)}</h3>
 <dl>
@@ -293,25 +290,16 @@ export function dashboardPage(m: DashboardModel): string {
         )
         .join('')}</ul>`
     : '<p class="muted">Sin conversaciones registradas.</p>';
-  const contacts = m.readOnly
-    ? `<ul class="plain">${(m.maskedContacts ?? [])
+  const contacts = m.contacts.length
+    ? `<ul class="plain">${m.contacts
         .map(
           (x) =>
-            `<li>${x.kind === 'email' ? 'Correo' : 'Teléfono'}: <strong>${esc(x.value_masked)}</strong> · ${
+            `<li>${x.kind === 'email' ? 'Correo' : 'Teléfono'}: <strong>${esc(x.value)}</strong> · ${
               x.role === 'admin' ? 'administración' : 'facturación'
-            }</li>`,
+            } · ${x.verifiedAt ? '<span class="ok">verificado</span>' : '<span class="muted">sin verificar</span>'}</li>`,
         )
         .join('')}</ul>`
-    : m.contacts.length
-      ? `<ul class="plain">${m.contacts
-          .map(
-            (x) =>
-              `<li>${x.kind === 'email' ? 'Correo' : 'Teléfono'}: <strong>${esc(x.value)}</strong> · ${
-                x.role === 'admin' ? 'administración' : 'facturación'
-              } · ${x.verifiedAt ? '<span class="ok">verificado</span>' : '<span class="muted">sin verificar</span>'}</li>`,
-          )
-          .join('')}</ul>`
-      : '<p class="muted">Sin contactos.</p>';
+    : '<p class="muted">Sin contactos.</p>';
   const kinds = ACCOUNT_CHANGE_KINDS.map(
     (k) => `<option value="${k}">${esc(ACCOUNT_CHANGE_LABELS_ES[k])}</option>`,
   ).join('');
@@ -322,27 +310,19 @@ ${m.error ? `<p class="error" role="alert">${esc(m.error)}</p>` : ''}
 ${switcher}
 <section aria-labelledby="t-sub"><h2 id="t-sub">Suscripciones</h2>${subs}</section>
 <section aria-labelledby="t-doc"><h2 id="t-doc">Facturas y comprobantes</h2>${docs}</section>
-${
-  m.readOnly
-    ? '<p class="notice">Ingresaste con la cuenta de Google de tu dominio: solo lectura. Para renovar o pedir cambios, ingresa con el código enviado a un correo de contacto.</p>'
-    : `<section aria-labelledby="t-ai"><h2 id="t-ai">Asistente</h2>
+<section aria-labelledby="t-ai"><h2 id="t-ai">Asistente</h2>
 <p>Habla o chatea con nuestro asistente con tu cuenta ya identificada.</p>
-<form method="post" action="${PORTAL_BASE}/agente">${csrfField(m.csrf)}<button type="submit">Hablar con el asistente</button></form></section>`
-}
+<form method="post" action="${PORTAL_BASE}/agente">${csrfField(m.csrf)}<button type="submit">Hablar con el asistente</button></form></section>
 <section aria-labelledby="t-cas"><h2 id="t-cas">Solicitudes</h2>${cases}<h3>Conversaciones</h3>${convs}</section>
 <section aria-labelledby="t-con"><h2 id="t-con">Datos y contactos</h2>
-<dl><dt>Razón social</dt><dd>${esc(c.legalName ?? 'pendiente')}</dd>${m.readOnly ? '' : `<dt>NIT</dt><dd>${esc(c.nit ?? 'pendiente')}</dd>`}</dl>
+<dl><dt>Razón social</dt><dd>${esc(c.legalName ?? 'pendiente')}</dd><dt>NIT</dt><dd>${esc(c.nit ?? 'pendiente')}</dd></dl>
 ${contacts}
-${
-  m.readOnly
-    ? ''
-    : `<form method="post" action="${PORTAL_BASE}/solicitud">${csrfField(m.csrf)}
+<form method="post" action="${PORTAL_BASE}/solicitud">${csrfField(m.csrf)}
 <h3>Solicitar un cambio</h3>
-<p class="muted">Por seguridad, los cambios de contactos, razón social, NIT o dominio los revisa y hace una persona del equipo.</p>
+<p class="muted">Por seguridad, los cambios de contactos, razón social, NIT o dominio los revisa y hace una persona del equipo. Una baja de la cuenta y borrado de datos también: primero cancelamos el servicio con el proveedor.</p>
 <label for="kind">Qué necesitas</label><select id="kind" name="kind">${kinds}</select>
 <label for="details">Detalle (opcional)</label><textarea id="details" name="details" rows="3" maxlength="500"></textarea>
-<button type="submit" class="secondary">Enviar solicitud</button></form>`
-}</section>`,
+<button type="submit" class="secondary">Enviar solicitud</button></form></section>`,
     { header },
   );
 }

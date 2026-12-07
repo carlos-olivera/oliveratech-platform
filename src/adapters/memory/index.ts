@@ -1089,6 +1089,18 @@ export function createMemoryRepos(): MemoryRepos {
           .sort(
             (a, b) => b.issuedOn.localeCompare(a.issuedOn) || b.createdAt.getTime() - a.createdAt.getTime(),
           ),
+      fillMissingBillingIdentity: async (customerId, identity) => {
+        let n = 0;
+        for (const x of invoices.all()) {
+          if (x.customerId !== customerId) continue;
+          const legalName = x.legalName ?? identity.legalName;
+          const nit = x.nit ?? identity.nit;
+          if (legalName === x.legalName && nit === x.nit) continue;
+          invoices.put(x.id, { ...x, legalName, nit });
+          n++;
+        }
+        return n;
+      },
     },
     orderLinks: {
       insertIfNew: async (l) => {

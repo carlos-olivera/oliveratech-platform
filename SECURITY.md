@@ -71,7 +71,10 @@ Details: [docs/payments-kaia-pay.md](docs/payments-kaia-pay.md).
   optional Google OIDC (PKCE, state, nonce, verified ID token). Sessions: `__Host-` cookie, HttpOnly, Secure,
   SameSite=Lax, sha256 stored, 12 h absolute / 30 min idle, rotated on login.
 - Every state change: same-origin check plus a session-bound CSRF token. Strict CSP, no JavaScript, no-store.
-- Sensitive account changes are never automatic: they open a case for a human.
+- Sensitive account changes are never automatic: they open a case for a human. So does closing the account /
+  erasing data: the service is cancelled at the vendor first, and `erase-subject` defers until it is.
+- Google sign-in only for a verified contact e-mail (session bound to it); no domain-wide or read-only access.
+- Sign-in codes are the single documented exception to "outbound needs approval" (owner decision, 6 Dec 2026).
 - Details and threats: [docs/customer-accounts.md](docs/customer-accounts.md), threat model §19.
 
 ## Least privilege
