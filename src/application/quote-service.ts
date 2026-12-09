@@ -61,7 +61,13 @@ export class QuoteService {
   }
 
   /** Read-only, code-computed indicative prices. Binding amounts exist only in quotes. */
-  async getPrices(q: { productType: string; sku?: string; quantity?: number; termMonths?: number | null }) {
+  async getPrices(q: {
+    productType: string;
+    sku?: string;
+    quantity?: number;
+    termMonths?: number | null;
+    operation?: 'new' | 'renewal';
+  }) {
     const plugin = this.ctx.products.get(q.productType);
     const table = await this.ctx.prices.load();
     const skus = q.sku ? [this.ctx.products.sku(q.productType, q.sku)] : plugin.skus;
@@ -69,7 +75,14 @@ export class QuoteService {
     for (const sku of skus) {
       try {
         const quantity = q.quantity ?? sku.minQuantity;
-        const p = computePrice(table, sku, q.productType, quantity, q.termMonths ?? null);
+        const p = computePrice(
+          table,
+          sku,
+          q.productType,
+          quantity,
+          q.termMonths ?? null,
+          q.operation ?? 'new',
+        );
         items.push({
           sku: sku.sku,
           title: sku.title,
@@ -88,6 +101,7 @@ export class QuoteService {
     const table_version = table.version;
     return {
       product_type: q.productType,
+      operation: q.operation ?? 'new',
       price_table_version: table_version,
       items,
       notice:
@@ -132,6 +146,7 @@ export class QuoteService {
       input.productType,
       input.quantity,
       input.termMonths,
+      input.operation,
     );
 
     // 3. Conditions to disclose (fails closed if a required policy is not published).

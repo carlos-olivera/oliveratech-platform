@@ -31,6 +31,11 @@ export const priceTableSchema = z
           sku: z.string().min(1),
           currency: z.string().regex(/^[A-Z]{3}$/),
           unitPriceMinor: z.number().int().positive(),
+          /**
+           * Optional. An entry without `operation` applies to both new sales and renewals. When both an
+           * operation-specific entry and a generic one exist, the operation-specific one wins.
+           */
+          operation: z.enum(['new', 'renewal']).optional(),
         })
         .strict(),
     ),
@@ -73,6 +78,7 @@ export function computePrice(
   productType: string,
   quantity: number,
   termMonths: number | null,
+  operation: 'new' | 'renewal' = 'new',
 ): PriceComputation {
   if (!Number.isInteger(quantity) || quantity < sku.minQuantity || quantity > sku.maxQuantity) {
     throw new DomainError(
@@ -91,7 +97,9 @@ export function computePrice(
     throw new DomainError('invalid_input', 'This SKU does not take a term');
   }
 
-  const entry = table.prices.find((p) => p.productType === productType && p.sku === sku.sku);
+  const forSku = table.prices.filter((p) => p.productType === productType && p.sku === sku.sku);
+  const entry =
+    forSku.find((p) => p.operation === operation) ?? forSku.find((p) => p.operation === undefined);
   if (!entry)
     throw new DomainError('price_not_configured', `No price configured for ${productType}/${sku.sku}`);
 

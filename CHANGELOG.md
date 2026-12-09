@@ -7,6 +7,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+### Added
+
+- Price-table entries accept an optional `operation` (`new` | `renewal`), so a product can price a renewal or
+  transfer differently from a new sale. Without it an entry applies to both (no change for existing tables).
+  `get_prices` takes an optional `operation` (default `new`), and `create_quote` prices the order's
+  `operation`. Before this, a renewal was always quoted at the new-sale price.
+
 ### Fixed
 
 - The sign-in code page now names the configured lifetime ("El código vence en 10 minutos", or "1 minuto").
