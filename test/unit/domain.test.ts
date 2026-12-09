@@ -125,6 +125,33 @@ describe('pricing', () => {
     expect(() => computePrice(table, { ...unit, sku: 'nope' }, 'p', 1, null)).toThrow(/No price/);
   });
 
+  it('operation-specific entries win over generic ones; renewal falls back to the generic entry', () => {
+    const t = priceTableSchema.parse({
+      version: 'v',
+      chargeCurrency: 'BOB',
+      prices: [
+        { productType: 'p', sku: 'monthly', currency: 'BOB', unitPriceMinor: 1111, operation: 'new' },
+        { productType: 'p', sku: 'monthly', currency: 'BOB', unitPriceMinor: 2222, operation: 'renewal' },
+        { productType: 'p', sku: 'generic', currency: 'BOB', unitPriceMinor: 500 },
+      ],
+    });
+    const generic = { ...monthly, sku: 'generic' };
+    expect(computePrice(t, monthly, 'p', 1, 12).amountMinor).toBe(1111 * 12);
+    expect(computePrice(t, monthly, 'p', 1, 12, 'new').amountMinor).toBe(1111 * 12);
+    expect(computePrice(t, monthly, 'p', 1, 12, 'renewal').amountMinor).toBe(2222 * 12);
+    expect(computePrice(t, generic, 'p', 1, 12, 'new').amountMinor).toBe(500 * 12);
+    expect(computePrice(t, generic, 'p', 1, 12, 'renewal').amountMinor).toBe(500 * 12);
+  });
+
+  it('an operation-only table does not price the other operation', () => {
+    const t = priceTableSchema.parse({
+      version: 'v',
+      chargeCurrency: 'BOB',
+      prices: [{ productType: 'p', sku: 'monthly', currency: 'BOB', unitPriceMinor: 1111, operation: 'new' }],
+    });
+    expect(() => computePrice(t, monthly, 'p', 1, 12, 'renewal')).toThrow(/No price/);
+  });
+
   it('price table schema rejects floats and malformed entries', () => {
     expect(() =>
       priceTableSchema.parse({
