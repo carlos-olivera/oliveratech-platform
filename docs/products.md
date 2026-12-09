@@ -35,6 +35,10 @@ shared by all product types.
    development edit a copy of `config/prices.example.json` (fictitious figures); in production load the
    real table with `pnpm board load-prices <file.json>` or `PRICE_TABLE_FILE`. A SKU without a price shows as
    `unavailable` in `get_prices` and cannot be quoted (`price_not_configured`).
+   An entry may carry an optional `operation` (`new` | `renewal`). An entry without `operation` applies to
+   both; if an operation-specific entry and a generic one exist, the operation-specific one wins. This lets
+   a product price a renewal or transfer differently from a new sale. `get_prices` takes an optional
+   `operation` (default `new`) and `create_quote` uses the quote's `operation`.
 4. **Publish the required policies** in the KB for every key in `requiredPolicyKeys` (`kind: policy`,
    matching `policy_key`, optionally `product_type`). If any required policy is missing, `create_quote`
    **fails closed** with `policy_not_available`.

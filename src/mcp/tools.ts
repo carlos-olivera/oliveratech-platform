@@ -327,6 +327,7 @@ export const TOOLS: readonly ToolDefinition[] = [
       sku: sku.optional(),
       quantity: z.number().int().min(1).max(10_000).optional(),
       term_months: z.number().int().min(1).max(60).optional(),
+      operation: z.enum(['new', 'renewal']).optional(),
     }),
     handler: async (i, _c, s) =>
       s.quotes.getPrices({
@@ -334,6 +335,7 @@ export const TOOLS: readonly ToolDefinition[] = [
         sku: i.sku,
         quantity: i.quantity,
         termMonths: i.term_months ?? null,
+        operation: i.operation ?? 'new',
       }),
   }),
   define({
