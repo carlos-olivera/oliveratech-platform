@@ -137,7 +137,7 @@ Depending on configuration:
   the Workspace order under our RC customer id; it may need the administrator e-mail during setup at RC (out of
   scope here).
 - **Finance alerts** (only when configured): the finance e-mail address (`OT_FINANCE_ALERT_EMAIL`, via Resend)
-  and the finance agent webhook receive the order id, SKU, quantity, term, USD figures and the customer's razón
+  and the finance agent webhook receive the order id, SKU, quantity, term, amounts in the RC account currency (BOB) and the customer's razón
   social — never NIT, e-mail, phone or domain. The customer receives "licencia activa" / delay notices at their
   e-mail on file (transactional, about their own paid order).
 - **Hosting and database provider** chosen by the deployer.
