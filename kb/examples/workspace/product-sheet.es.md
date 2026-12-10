@@ -19,7 +19,7 @@ cada usuario (licencia o "seat").
 - **Starter** (`ws-starter`): para equipos pequeños.
 - **Standard** (`ws-standard`): más almacenamiento y funciones de colaboración.
 
-Ambos planes se contratan por usuario, con plazo mensual o anual. El total depende de la cantidad de
+Ambos planes se contratan por usuario, con plazo anual (12 meses). El total depende de la cantidad de
 usuarios y del plazo; el agente lo consulta en el sistema.
 
 ## Cómo empezar
