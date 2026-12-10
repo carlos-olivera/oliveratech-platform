@@ -455,7 +455,7 @@ describe('customer-scoped web agent (Mi cuenta → handoff → scoped tools)', (
 describe('privacy: erasure and retention cover the account tables', () => {
   it('erasure defers while a subscription is not cancelled, then removes contacts, sessions and challenges; keeps invoices with NIT', async () => {
     const h = await createHarness();
-    const r = await paidCustomer(h);
+    const r = await paidCustomer(h, { billing: null });
     await h.services.accounts.setBillingData(
       r.customer.id,
       { legalName: 'Cliente Ficticio SRL', nit: '0000000' },
@@ -659,7 +659,7 @@ describe('owner decisions of 6 Dec 2026', () => {
 
   it('3: receipts and invoices snapshot razón social/NIT; later billing data backfills only missing snapshots', async () => {
     const h = await createHarness();
-    const r = await paidCustomer(h);
+    const r = await paidCustomer(h, { billing: null });
     const [receipt] = await h.repos.invoices.listForCustomer(r.customer.id);
     expect(receipt).toMatchObject({ kind: 'receipt', legalName: null, nit: null });
     const set = await h.services.accounts.setBillingData(

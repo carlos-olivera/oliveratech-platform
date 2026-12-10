@@ -44,6 +44,7 @@ export class PrivacyService {
     const { repos } = this.ctx;
     const lead = await repos.leads.get(leadId);
     if (!lead) throw notFound('Lead', leadId);
+    const orders = await repos.orders.listForLead(leadId);
     return {
       lead,
       consents: await repos.consents.listForLead(leadId),
@@ -51,7 +52,9 @@ export class PrivacyService {
       interactions: await repos.interactions.listForLead(leadId),
       followUps: await repos.followUps.listForLead(leadId),
       cases: await repos.cases.listForLead(leadId),
-      orders: await repos.orders.listForLead(leadId),
+      orders,
+      // Who the tax invoices were issued to (kept on erasure as part of the fiscal record).
+      billingIdentities: await repos.billingIdentities.listForOrders(orders.map((o) => o.id)),
       whatsappMessages: await repos.whatsappMessages.listForLead(leadId),
       workItems: await repos.workItems.listForLead(leadId),
       conversationInsights: await repos.insights.listForLead(leadId),
@@ -105,6 +108,11 @@ export class PrivacyService {
       // receipt rows (tax records: ids, SIAT number, CUF, document reference, date, razón social/NIT
       // snapshot), order links and cancelled subscription rows without the domain; the customer row stays
       // pseudonymous (legal name/NIT/domain nulled, closed, erased_at set).
+      // Billing identities stay (who the tax invoices were issued to: fiscal record); the delivery
+      // e-mail is not part of it and is removed.
+      for (const b of await tx.billingIdentities.listForOrders(orders.map((o) => o.id)))
+        if (b.invoiceEmail)
+          await tx.billingIdentities.upsert({ ...b, invoiceEmail: null, updatedAt: clock.now() });
       const customer = await tx.customers.getByLead(leadId);
       if (customer && !customer.erasedAt) {
         const live = (await tx.subscriptions.listForCustomer(customer.id)).filter(

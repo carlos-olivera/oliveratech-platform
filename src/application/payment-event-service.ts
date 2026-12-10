@@ -4,6 +4,7 @@ import type { NormalizedEventData, PaymentEventVerifier, WebhookRequest } from '
 import type { Repos } from '../ports/repositories.js';
 import type { PendingAnalyticsEvent } from './analytics.js';
 import { analyticsOf, type AppContext, createBoardTask } from './context.js';
+import { enqueueInvoiceInTx } from './invoice-enqueue.js';
 import type { FulfillmentService } from './fulfillment-service.js';
 import type { MessagingService } from './messaging-service.js';
 import { loadOrder, transitionOrder } from './orders.js';
@@ -21,6 +22,8 @@ interface ProcessOutcome {
   accountOrderId?: string;
   /** Analytics events emitted only after the transaction committed. */
   analytics?: PendingAnalyticsEvent[];
+  /** An invoice job was written in the payment transaction: kick the invoicing worker after commit. */
+  invoiceJob?: boolean;
 }
 
 /**
@@ -38,6 +41,8 @@ export class PaymentEventService {
     private readonly messaging: MessagingService,
     /** Customer accounts (customer + subscription from the paid order); absent in older wiring. */
     private readonly accounts: { applyPaidOrder(orderId: string): Promise<unknown> } | null = null,
+    /** SIAT invoicing worker (kicked after the commit that wrote an invoice job). */
+    private readonly invoicing: { kick(): void } | null = null,
   ) {}
 
   async ingest(req: WebhookRequest): Promise<IngestResult> {
@@ -121,6 +126,8 @@ export class PaymentEventService {
         processed++;
         analyticsOf(this.ctx).emitAll(result.analytics);
         if (result.accountOrderId) await this.applyToAccount(result.accountOrderId);
+        // After the customer exists (the invoice row belongs to it); the job is durable either way.
+        if (result.invoiceJob) this.invoicing?.kick();
         if (result.paidOrderId) await this.afterPaid(result.paidOrderId);
       }
     }
@@ -306,10 +313,17 @@ export class PaymentEventService {
     await tx.charges.update(charge.id, { status: 'paid', updatedAt: now });
 
     const order = await loadOrder(tx, charge.orderId);
-    await this.task(tx, 'invoice_due', 'payment_received_issue_tax_invoice', order.id, {
+    // Tax invoice at CONFIRMED PAYMENT (not at activation): the shared entry point, in THIS transaction —
+    // an invoice job (outbox, exactly one per charge) or, with invoicing off, one task for a human. Every
+    // outcome below (paid, held for review, unexpected state) is invoiced: the money was received.
+    const invoice = await enqueueInvoiceInTx(tx, this.ctx, {
+      orderId: order.id,
       chargeId: charge.id,
-      eventId: ev.eventId,
+      paidAt: now,
+      createdBy: 'system:payment-events',
+      refs: { eventId: ev.eventId },
     });
+    const invoiceJob = invoice.status === 'enqueued';
 
     // Same expiry rule as everywhere else (`now >= validUntil`). The quote is the window in which the
     // price/FX and conditions hold, so ANY payment after it (late flag or not, order expired or still
@@ -327,6 +341,16 @@ export class PaymentEventService {
           held,
         },
       },
+      // "Sin factura" (the customer gave no NIT and no razón social): counted, nothing else (no PII).
+      ...(invoice.status === 'not_requested'
+        ? [
+            {
+              name: 'invoice_not_requested' as const,
+              leadId: order.leadId,
+              props: { product_type: order.productType },
+            },
+          ]
+        : []),
     ];
     if (order.state === 'charge_issued' || order.state === 'expired') {
       const paid = await transitionOrder(tx, order, 'paid', now);
@@ -339,6 +363,7 @@ export class PaymentEventService {
           outcome: 'paid_held_for_review',
           analytics: confirmed(true),
           accountOrderId: order.id,
+          invoiceJob,
         };
       }
       return {
@@ -347,6 +372,7 @@ export class PaymentEventService {
         paidOrderId: order.id,
         accountOrderId: order.id,
         analytics: confirmed(false),
+        invoiceJob,
       };
     }
     await this.task(tx, 'payment_review', `payment_received_in_state_${order.state}`, order.id, {
@@ -357,6 +383,7 @@ export class PaymentEventService {
       outcome: 'paid_in_unexpected_state',
       analytics: confirmed(true),
       accountOrderId: order.id,
+      invoiceJob,
     };
   }
 

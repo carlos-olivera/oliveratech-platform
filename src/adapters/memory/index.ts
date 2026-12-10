@@ -17,6 +17,13 @@ import type {
   Subscription,
 } from '../../domain/accounts.js';
 import { DomainError } from '../../domain/errors.js';
+import { normalizeMessageId, type InboundEmail } from '../../domain/inbound-email.js';
+import {
+  type BillingIdentity,
+  type InvoiceJob,
+  type InvoiceSmokeJob,
+  isLiveJob,
+} from '../../domain/invoicing.js';
 import type { KbCandidate, KbChunk, KbDocument, KbSearchFilter } from '../../domain/kb/model.js';
 import { GENESIS_HASH, ledgerEntryHash } from '../../domain/ledger.js';
 import type {
@@ -315,7 +322,19 @@ export function createMemoryRepos(): MemoryRepos {
   const otp = new Table<OtpChallenge>();
   const sessions = new Table<CustomerSession>();
   const reminders = new Table<RenewalReminder>();
+  const billing = new Table<BillingIdentity>();
+  const jobs = new Table<InvoiceJob>();
+  const smokeJobs = new Table<InvoiceSmokeJob>();
+  const inbound = new Table<InboundEmail>();
+  const webhookDeliveries = new Map<string, Date>();
   const conflict = (what: string) => new DomainError('conflict', `Duplicate record (${what})`);
+  /** Same as the Postgres CHECK: a reply matches a real job or a smoke job, never both. */
+  const assertOneMatch = (x: InboundEmail | undefined, p: Partial<InboundEmail>) => {
+    const real = p.matchedJobId !== undefined ? p.matchedJobId : (x?.matchedJobId ?? null);
+    const smoke = p.smokeJobId !== undefined ? p.smokeJobId : (x?.smokeJobId ?? null);
+    if (real !== null && smoke !== null)
+      throw new Error('inbound_emails check: matched_job_id and smoke_job_id');
+  };
   const byCreated = <T extends { createdAt: Date; id: string }>(a: T, b: T) =>
     a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id);
 
@@ -394,6 +413,10 @@ export function createMemoryRepos(): MemoryRepos {
       otpChallenges: otp.all(),
       sessions: sessions.all(),
       reminders: reminders.all(),
+      billingIdentities: billing.all(),
+      invoiceJobs: jobs.all(),
+      invoiceSmokeJobs: smokeJobs.all(),
+      inboundEmails: inbound.all(),
     }),
     leads: {
       insert: async (l) => leads.put(l.id, l),
@@ -564,6 +587,11 @@ export function createMemoryRepos(): MemoryRepos {
             (!!m.subscriptionId && subIds.has(m.subscriptionId)),
         );
       },
+      listForInvoiceJob: async (jobId) =>
+        outbox
+          .all()
+          .filter((m) => m.invoiceJobId === jobId)
+          .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime()),
       countMarketingSentWithoutBoard: async (from, to) =>
         outbox
           .all()
@@ -1080,6 +1108,7 @@ export function createMemoryRepos(): MemoryRepos {
         invoices.put(i.id, i);
       },
       get: async (id) => invoices.get(id),
+      update: async (id, p) => invoices.patch(id, p),
       getByChargeKind: async (chargeId, kind) =>
         invoices.all().find((x) => x.chargeId === chargeId && x.kind === kind) ?? null,
       listForCustomer: async (customerId) =>
@@ -1093,6 +1122,8 @@ export function createMemoryRepos(): MemoryRepos {
         let n = 0;
         for (const x of invoices.all()) {
           if (x.customerId !== customerId) continue;
+          // "Sin factura" orders deliberately keep no fiscal snapshot.
+          if (billing.get(x.orderId)?.invoiceRequested === false) continue;
           const legalName = x.legalName ?? identity.legalName;
           const nit = x.nit ?? identity.nit;
           if (legalName === x.legalName && nit === x.nit) continue;
@@ -1197,6 +1228,244 @@ export function createMemoryRepos(): MemoryRepos {
       deleteForCustomer: async (customerId) => sessions.deleteWhere((x) => x.customerId === customerId),
       listForCustomer: async (customerId) => sessions.all().filter((x) => x.customerId === customerId),
     },
+    billingIdentities: {
+      get: async (orderId) => billing.get(orderId),
+      upsert: async (b) => {
+        if (!orders.get(b.orderId)) throw new DomainError('not_found', 'Order not found');
+        billing.put(b.orderId, b);
+      },
+      listForOrders: async (ids) => billing.all().filter((b) => ids.includes(b.orderId)),
+      listNotRequested: async (limit) =>
+        billing
+          .all()
+          .filter((b) => !b.invoiceRequested)
+          .sort((a, b) => b.updatedAt.getTime() - a.updatedAt.getTime() || a.orderId.localeCompare(b.orderId))
+          .slice(0, limit),
+    },
+    invoiceSmokeJobs: {
+      insert: async (j) => {
+        if (smokeJobs.all().some((x) => x.providerReference === j.providerReference))
+          throw conflict('invoice_smoke_jobs_provider_reference_key');
+        if (smokeJobs.all().some((x) => x.idempotencyKey === j.idempotencyKey))
+          throw conflict('invoice_smoke_jobs_idempotency_key_key');
+        smokeJobs.put(j.id, j);
+      },
+      get: async (id) => smokeJobs.get(id),
+      getByReference: async (ref) => smokeJobs.all().find((x) => x.providerReference === ref) ?? null,
+      findByMessageIds: async (ids) => {
+        const wanted = new Set(ids.map(normalizeMessageId));
+        return smokeJobs
+          .all()
+          .filter((x) => wanted.has(normalizeMessageId(x.requestMessageId)))
+          .sort((a, b) => a.id.localeCompare(b.id));
+      },
+      findByOutboundEmailId: async (emailId) =>
+        smokeJobs.all().find((x) => x.requestEmailId === emailId) ?? null,
+      update: async (id, p) => smokeJobs.patch(id, p),
+      transition: async (id, from, p) => {
+        const x = smokeJobs.rows.get(id);
+        if (!x || !from.includes(x.status)) return false;
+        smokeJobs.patch(id, p);
+        return true;
+      },
+    },
+    invoiceJobs: {
+      insertIfNew: async (j) => {
+        const all = jobs.all();
+        if (all.some((x) => x.chargeId === j.chargeId && x.seq === j.seq)) return false;
+        if (all.some((x) => x.idempotencyKey === j.idempotencyKey))
+          throw conflict('invoice_jobs_idempotency_key_key');
+        if (isLiveJob(j) && all.some((x) => x.chargeId === j.chargeId && isLiveJob(x)))
+          throw conflict('invoice_jobs_one_live_uidx');
+        jobs.put(j.id, j);
+        return true;
+      },
+      get: async (id) => jobs.get(id),
+      getByReference: async (ref) => jobs.all().find((x) => x.providerReference === ref) ?? null,
+      findByMessageIds: async (ids) => {
+        const wanted = new Set(ids.map(normalizeMessageId));
+        const has = (v: string | null) => v !== null && wanted.has(normalizeMessageId(v));
+        return jobs
+          .all()
+          .filter((x) => has(x.requestMessageId) || has(x.lastMessageId) || has(x.voidMessageId))
+          .sort((a, b) => a.id.localeCompare(b.id));
+      },
+      findByOutboundEmailId: async (emailId) =>
+        jobs.all().find((x) => x.requestEmailId === emailId || x.voidEmailId === emailId) ?? null,
+      listForCharge: async (chargeId) =>
+        jobs
+          .all()
+          .filter((x) => x.chargeId === chargeId)
+          .sort((a, b) => a.seq - b.seq),
+      listDue: async (now, limit) =>
+        jobs
+          .all()
+          .filter((x) => memoryClaimable(x, now))
+          .sort((a, b) => a.nextAttemptAt.getTime() - b.nextAttemptAt.getTime() || a.id.localeCompare(b.id))
+          .slice(0, limit)
+          .map((x) => x.id),
+      // Synchronous check-and-set (no await in between): the in-process equivalent of SKIP LOCKED.
+      claim: async (id, now, leaseUntil, token) => {
+        const x = jobs.rows.get(id);
+        if (!x || !memoryClaimable(x, now)) return null;
+        jobs.patch(id, {
+          status: 'sending',
+          attempts: x.attempts + 1,
+          lockedUntil: leaseUntil,
+          lockToken: token,
+          updatedAt: now,
+        });
+        return jobs.get(id);
+      },
+      patchLeased: async (id, token, p) => {
+        const x = jobs.rows.get(id);
+        if (!x || x.lockToken !== token) return false;
+        if (
+          p.providerReference &&
+          jobs.all().some((o) => o.id !== id && o.providerReference === p.providerReference)
+        )
+          throw conflict('invoice_jobs_provider_reference_key');
+        jobs.patch(id, p);
+        return true;
+      },
+      finish: async (id, token, p) => {
+        const x = jobs.rows.get(id);
+        if (!x || x.lockToken !== token) return false;
+        jobs.patch(id, { ...p, lockToken: null, lockedUntil: null });
+        return true;
+      },
+      update: async (id, p) => jobs.patch(id, p),
+      transition: async (id, from, p, now) => {
+        const x = jobs.rows.get(id);
+        if (
+          !x ||
+          !from.includes(x.status) ||
+          (x.lockedUntil !== null && x.lockedUntil.getTime() >= now.getTime())
+        )
+          return false;
+        if (p.status && isLiveJob({ status: p.status }) && !isLiveJob(x))
+          if (jobs.all().some((o) => o.id !== id && o.chargeId === x.chargeId && isLiveJob(o)))
+            throw conflict('invoice_jobs_one_live_uidx');
+        jobs.patch(id, { ...p, lockToken: null, lockedUntil: null });
+        return true;
+      },
+      listSlaDue: async (now, limit) =>
+        jobs
+          .all()
+          .filter(
+            (x) =>
+              x.status === 'sent_to_provider' &&
+              x.escalatedAt === null &&
+              x.slaDueAt !== null &&
+              x.slaDueAt.getTime() <= now.getTime(),
+          )
+          .sort(
+            (a, b) => (a.slaDueAt?.getTime() ?? 0) - (b.slaDueAt?.getTime() ?? 0) || a.id.localeCompare(b.id),
+          )
+          .slice(0, limit),
+      listEmailPending: async (limit) =>
+        jobs
+          .all()
+          .filter((x) => x.status === 'validated' && x.emailQueuedAt !== null && x.emailedAt === null)
+          .sort((a, b) => a.paidAt.getTime() - b.paidAt.getTime() || a.id.localeCompare(b.id))
+          .slice(0, limit),
+      countByStatus: async () => {
+        const m = new Map<InvoiceJob['status'], { count: number; escalated: number }>();
+        for (const x of jobs.all()) {
+          const c = m.get(x.status) ?? { count: 0, escalated: 0 };
+          c.count++;
+          if (x.escalatedAt) c.escalated++;
+          m.set(x.status, c);
+        }
+        return [...m.entries()]
+          .map(([status, c]) => ({ status, ...c }))
+          .sort((a, b) => a.status.localeCompare(b.status));
+      },
+      list: async (q) =>
+        jobs
+          .all()
+          .filter((x) => q.status === null || x.status === q.status)
+          .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime() || b.id.localeCompare(a.id))
+          .slice(0, q.limit),
+    },
+    inboundEmails: {
+      insertIfNew: async (e) => {
+        if (
+          inbound
+            .all()
+            .some(
+              (x) => x.providerEmailId === e.providerEmailId || (e.svixId !== null && x.svixId === e.svixId),
+            )
+        )
+          return false;
+        inbound.put(e.id, e);
+        return true;
+      },
+      recordWebhookDelivery: async (svixId, _type, at) => {
+        if (webhookDeliveries.has(svixId)) return false;
+        webhookDeliveries.set(svixId, at);
+        return true;
+      },
+      get: async (id) => inbound.get(id),
+      listPending: async (now, limit) =>
+        inbound
+          .all()
+          .filter((x) => memoryInboundClaimable(x, now))
+          .sort((a, b) => a.receivedAt.getTime() - b.receivedAt.getTime() || a.id.localeCompare(b.id))
+          .slice(0, limit)
+          .map((x) => x.id),
+      claim: async (id, now, leaseUntil) => {
+        const x = inbound.rows.get(id);
+        if (!x || !memoryInboundClaimable(x, now)) return null;
+        inbound.patch(id, { status: 'processing', lockedUntil: leaseUntil });
+        return inbound.get(id);
+      },
+      update: async (id, p) => {
+        assertOneMatch(inbound.rows.get(id), p);
+        inbound.patch(id, p);
+      },
+      updateIf: async (id, expect, p) => {
+        const x = inbound.rows.get(id);
+        if (!x || x.status !== expect.status) return false;
+        assertOneMatch(x, p);
+        if (
+          expect.lockedUntil !== undefined &&
+          (x.lockedUntil?.getTime() ?? null) !== (expect.lockedUntil?.getTime() ?? null)
+        )
+          return false;
+        inbound.patch(id, p);
+        return true;
+      },
+      list: async (q) =>
+        inbound
+          .all()
+          .filter((x) => q.status === null || x.status === q.status)
+          .sort((a, b) => b.receivedAt.getTime() - a.receivedAt.getTime() || b.id.localeCompare(a.id))
+          .slice(0, q.limit),
+      countByStatus: async () => {
+        const m = new Map<InboundEmail['status'], number>();
+        for (const x of inbound.all()) m.set(x.status, (m.get(x.status) ?? 0) + 1);
+        return [...m.entries()]
+          .map(([status, count]) => ({ status, count }))
+          .sort((a, b) => a.status.localeCompare(b.status));
+      },
+      purge: async (o) => {
+        let n = 0;
+        for (const [k, at] of [...webhookDeliveries.entries()])
+          if (at < o.webhookEventsBefore) {
+            webhookDeliveries.delete(k);
+            n++;
+          }
+        const old = (x: InboundEmail) => x.receivedAt < o.inboundBefore && x.fiscalDocumentRef === null;
+        const referenced = new Set([
+          ...jobs.all().map((j) => j.inboundEmailId),
+          ...smokeJobs.all().map((j) => j.inboundEmailId),
+        ]);
+        const victims = inbound.all().filter((x) => old(x) && !referenced.has(x.id));
+        inbound.deleteWhere((x) => victims.some((v) => v.id === x.id));
+        return n + victims.length;
+      },
+    },
     reminders: {
       insertIfNew: async (r) => {
         const dup = reminders
@@ -1218,6 +1487,21 @@ export function createMemoryRepos(): MemoryRepos {
       deleteForSubscription: async (id) => reminders.deleteWhere((r) => r.subscriptionId === id),
     },
   };
+}
+
+/** Same predicate as the Postgres claim query. */
+function memoryClaimable(x: InvoiceJob, now: Date): boolean {
+  const due = x.nextAttemptAt.getTime() <= now.getTime();
+  if ((x.status === 'queued' || x.status === 'failed_retryable') && x.escalatedAt === null) return due;
+  // A crashed worker's lease expired: recovered (the same Message-ID and idempotency key are reused).
+  if (x.status === 'sending' && x.escalatedAt === null)
+    return x.lockedUntil === null || x.lockedUntil.getTime() < now.getTime();
+  return false;
+}
+
+function memoryInboundClaimable(x: InboundEmail, now: Date): boolean {
+  if (x.status === 'pending') return x.lockedUntil === null || x.lockedUntil.getTime() <= now.getTime();
+  return x.status === 'processing' && (x.lockedUntil === null || x.lockedUntil.getTime() < now.getTime());
 }
 
 /**

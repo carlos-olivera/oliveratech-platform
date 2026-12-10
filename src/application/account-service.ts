@@ -16,15 +16,17 @@ import {
   type Subscription,
 } from '../domain/accounts.js';
 import { DomainError, notFound } from '../domain/errors.js';
+import { type BillingIdentityInput, documentTypeName, fiscalBillingSnapshot } from '../domain/invoicing.js';
 import type { AgentIdentity, Order, SupportCase } from '../domain/model.js';
 import { formatMoney } from '../domain/money.js';
 import { boliviaDay } from '../domain/time.js';
 import { redactString } from '../observability/logger.js';
 import type { Repos } from '../ports/repositories.js';
 import { auditAccount } from './account-audit.js';
+import type { BillingIdentityService } from './billing-identity-service.js';
 import { requireUsableCustomer } from './account-views.js';
 import { presentCharge, type ChargeService } from './charge-service.js';
-import { accountsOf, type AppContext, createBoardTask } from './context.js';
+import { accountsOf, type AppContext, createBoardTask, invoicingOf } from './context.js';
 import type { HandoffService } from './handoff-service.js';
 import { isOrderPaid } from './orders.js';
 import type { QuoteService } from './quote-service.js';
@@ -52,11 +54,18 @@ export interface ApplyResult {
  * `customer_order_links` makes it exactly-once per order.
  */
 export class AccountService {
+  /**
+   * Set by the composition root: refuses a manual invoice while an automatic one exists or is in flight
+   * for the charge (and cancels jobs that never reached the provider).
+   */
+  beforeManualInvoice: ((chargeId: string, boardActor: string) => Promise<void>) | null = null;
+
   constructor(
     private readonly ctx: AppContext,
     private readonly quotes: QuoteService,
     private readonly charges: ChargeService,
     private readonly handoffs: HandoffService,
+    private readonly billing: BillingIdentityService | null = null,
   ) {}
 
   // ---------------------------------------------------------------- paid order → customer / subscription
@@ -137,6 +146,7 @@ export class AccountService {
       }
 
       if (charge && charge.status === 'paid' && !(await tx.invoices.getByChargeKind(charge.id, 'receipt'))) {
+        const snap = fiscalBillingSnapshot(await tx.billingIdentities.get(order.id), customer);
         await tx.invoices.insert({
           id: this.ctx.ids.next('inv'),
           customerId: customer.id,
@@ -147,9 +157,9 @@ export class AccountService {
           cuf: null,
           issuedOn: boliviaDay(paidAt),
           pdfRef: null,
-          // Snapshot of the billing identity known now (null until the board records it, then backfilled).
-          legalName: customer.legalName,
-          nit: customer.nit,
+          // Prefer the order's billing identity (captured before the QR); otherwise the customer record.
+          legalName: snap.legalName,
+          nit: snap.nit,
           createdBy: SYSTEM_ACTOR,
           createdAt: now,
         });
@@ -438,9 +448,34 @@ export class AccountService {
     }
     const charge = await this.ctx.repos.charges.getByQuote(quote.id);
     const now = this.ctx.clock.now();
+    const customer = await this.ctx.repos.customers.get(customerId);
+    const current = await this.ctx.repos.billingIdentities.get(order.id);
     return {
       quote,
       order,
+      // The customer's own data (portal): the order's billing identity, else the customer record.
+      billing: {
+        required: invoicingOf(this.ctx).requireBillingIdentity,
+        current: current
+          ? {
+              documentType: current.documentType === null ? 'NIT' : documentTypeName(current.documentType),
+              documentNumber: current.documentNumber ?? '',
+              complement: current.complement,
+              legalName: current.legalName ?? '',
+              invoiceEmail: current.invoiceEmail,
+              invoiceRequested: current.invoiceRequested,
+            }
+          : customer?.nit && customer.legalName
+            ? {
+                documentType: 'NIT' as const,
+                documentNumber: customer.nit,
+                complement: null,
+                legalName: customer.legalName,
+                invoiceEmail: null,
+                invoiceRequested: true,
+              }
+            : null,
+      },
       policies,
       display: formatMoney(quote),
       expired: now >= quote.validUntil,
@@ -454,13 +489,37 @@ export class AccountService {
    * Explicit acceptance in the portal (checkbox over the exact policy texts shown), then the QR through
    * the existing charge path. Refuses if any policy changed since the quote was made.
    */
-  async acceptAndCharge(input: { customerId: string; quoteId: string }) {
+  async acceptAndCharge(input: {
+    customerId: string;
+    quoteId: string;
+    /** Billing identity from the portal form (or the customer's recorded NIT + legal name). */
+    billing?: (BillingIdentityInput & { useCustomerRecord?: boolean }) | null;
+  }) {
     const view = await this.quoteView(input.customerId, input.quoteId);
     if (view.policies.some((p) => !p.current)) {
       throw new DomainError(
         'terms_not_accepted',
         'The conditions changed after this quote was made; request a new quote',
       );
+    }
+    // INVOICE_REQUIRE_BILLING_IDENTITY=false (legacy mode): a blank form records nothing, as before.
+    const blankWhileOptional =
+      input.billing?.invoiceRequested === false && !invoicingOf(this.ctx).requireBillingIdentity;
+    if (input.billing && this.billing && view.order.state === 'quoted' && !blankWhileOptional) {
+      const { useCustomerRecord, ...data } = input.billing;
+      const r = await this.billing.set({
+        orderId: view.order.id,
+        data,
+        useCustomerRecord: useCustomerRecord ?? false,
+        actor: customerActor(input.customerId),
+        source: 'portal',
+        customerId: input.customerId,
+      });
+      if (r.status === 'nit_invalid')
+        throw new DomainError(
+          'datos_facturacion_nit_invalido',
+          'El NIT no figura como válido en el padrón del SIN',
+        );
     }
     if (view.order.state === 'quoted' && !view.termsAccepted) {
       await this.quotes.acceptTerms({
@@ -505,10 +564,22 @@ export class AccountService {
     const threads = (await repos.threads.listForLead(customer.leadId))
       .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
       .slice(0, 10);
+    const subscriptions = await repos.subscriptions.listForCustomer(customer.id);
+    const invoices = await repos.invoices.listForCustomer(customer.id);
+    const orderIds = [
+      ...new Set([
+        ...invoices.map((i) => i.orderId),
+        ...subscriptions.map((x) => x.lastRenewalOrderId ?? x.createdFromOrderId),
+      ]),
+    ];
     return {
       customer,
-      subscriptions: await repos.subscriptions.listForCustomer(customer.id),
-      invoices: await repos.invoices.listForCustomer(customer.id),
+      subscriptions,
+      invoices,
+      // Orders recorded "sin factura" (the customer gave no NIT nor razón social): shown as such.
+      sinFacturaOrderIds: (await repos.billingIdentities.listForOrders(orderIds))
+        .filter((b) => !b.invoiceRequested)
+        .map((b) => b.orderId),
       contacts: await repos.contacts.listForCustomer(customer.id),
       cases: cases.map((c) => ({ ...c, summary: caseSummaryForCustomer(c) })),
       // Channel and date only: internal notes and post-call summaries are staff data, never shown.
@@ -680,6 +751,19 @@ export class AccountService {
    * client's X-Correlation-Id (ElevenLabs conversation id) → customer, valid ACCOUNT_AGENT_BINDING_HOURS
    * from redemption. Tools take no customer id: they can only ever act on the bound customer.
    */
+  /** The bound customer, or null when the conversation is not customer-scoped (no error). */
+  async findBoundCustomer(
+    identity: AgentIdentity,
+    clientCorrelationId: string | null,
+  ): Promise<Customer | null> {
+    try {
+      return await this.requireBoundCustomer(identity, clientCorrelationId);
+    } catch (e) {
+      if (e instanceof DomainError && e.code === 'forbidden') return null;
+      throw e;
+    }
+  }
+
   async requireBoundCustomer(identity: AgentIdentity, clientCorrelationId: string | null): Promise<Customer> {
     const refuse = () =>
       new DomainError(
@@ -805,8 +889,10 @@ export class AccountService {
     const charge = order?.currentQuoteId ? await repos.charges.getByQuote(order.currentQuoteId) : null;
     if (!order || !charge || charge.status !== 'paid')
       throw new DomainError('conflict', 'Order has no verified payment');
+    await this.beforeManualInvoice?.(charge.id, input.boardActor);
     const receipt = await repos.invoices.getByChargeKind(charge.id, 'receipt');
     const customer = await repos.customers.get(link.customerId);
+    const snap = fiscalBillingSnapshot(await repos.billingIdentities.get(order.id), customer);
     const inv: Invoice = {
       id: this.ctx.ids.next('inv'),
       customerId: link.customerId,
@@ -817,9 +903,9 @@ export class AccountService {
       cuf: input.cuf,
       issuedOn: receipt?.issuedOn ?? boliviaDay(charge.updatedAt),
       pdfRef: input.pdfRef,
-      // The razón social / NIT the SIAT invoice was issued to, as recorded now (backfilled if still unknown).
-      legalName: customer?.legalName ?? null,
-      nit: customer?.nit ?? null,
+      // Prefer the order's billing identity; otherwise the customer record (then backfilled if still unknown).
+      legalName: snap.legalName,
+      nit: snap.nit,
       createdBy: input.boardActor,
       createdAt: clock.now(),
     };

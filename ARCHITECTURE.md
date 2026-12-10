@@ -31,21 +31,26 @@ src/
     time.ts                  America/La_Paz display, calendar days/months, business hours
     rate-limit.ts            token bucket (per agent / per IP)
     ledger.ts                hash-chain function
+    invoicing.ts             SIAT billing identity (nominativity), invoice draft (v2/v3 VAT), amount in
+                             Spanish words, void window, job states
     kb/                      document format, chunking, content hash, price linter
     products/                ProductTypePlugin contract + registry
   ports/           Interfaces: repositories, PaymentProvider, PaymentEventVerifier, embeddings, channels, DNS,
                    WhatsAppClient + WhatsAppWebhookVerifier, PostCallWebhookVerifier + ElevenLabsAccount,
-                   EmailSender, DocumentStorage, GoogleOidcClient (accounts.ts)
+                   EmailSender, DocumentStorage, GoogleOidcClient (accounts.ts), InvoicingProvider (invoicing.ts)
   application/     Use cases: quote, charge, payment events, fulfillment, messaging, CRM, KB, KB sync,
                    privacy, finance, board, channel gateway (WhatsApp inbound) + WhatsApp outbound,
                    analytics (metrics, KB gaps, abandonment sweep), WhatsApp → web handoff,
                    web conversations (post-call webhook, public status), channel usage,
-                   customer accounts (account, customer auth, renewal reminders)
+                   customer accounts (account, customer auth, renewal reminders),
+                   SIAT invoicing (billing identity, invoice request worker, provider replies)
   adapters/        postgres/ (pg + pgvector), memory/, payments/fake-provider.ts,
                    payments/kaia-pay/{rest-provider,webhook-verifier}.ts, embeddings/, file price table,
                    recording channel gateway, whatsapp/{graph-client,webhook,fake-client}.ts,
                    analytics/ (no-op and PostHog sinks), elevenlabs/{webhook,account}.ts,
-                   email/ (Resend + fakes), storage/ (not configured + memory), google/oidc.ts
+                   email/ (Resend sender, Resend Inbound client, Svix webhook verifier, fakes), storage/
+                   (not configured + memory), postgres/fiscal-documents.ts, invoicing/ (not-configured, e-mail
+                   provider, mock), google/oidc.ts
   products/        workspace plugin + stub plugins (virtual-card, mobile-topup, software-subscription)
   mcp/             tools.ts (catalogue), roles.ts (allow-lists), capabilities.ts (forbidden list),
                    executor.ts (authz → rate limit → validation → handler → audit), auth.ts, rate-limit.ts
@@ -111,6 +116,7 @@ sequenceDiagram
     Q-->>AG: order quoted, quote {amount, valid_until, policies_to_disclose}
   end
   AG->>Q: accept_quote_terms(order, quote, exact policy refs)
+  AG->>Q: set_billing_details(order, NIT/CI + razón social, or "sin factura") — required before the QR
   AG->>CH: issue_charge(quote_id)
   CH->>KP: GET /v1/limits (short cache) — unreadable ⇒ refuse (fail closed)
   alt over per-charge or window limit
@@ -126,7 +132,7 @@ sequenceDiagram
   WH->>WH: insert payment_events (unique provider+evt_ id) → 200 fast
   WH->>PE: kick async worker
   PE->>PE: exact charge/amount/currency match
-  PE->>PE: ledger payment_received (GROSS) + order → paid + invoice_due task
+  PE->>PE: ledger payment_received (GROSS) + order → paid + invoice job (or invoice_due task if invoicing is off)
   PE->>F: advance()
   AG->>F: confirm_provisioning_data(values, read_back_values)
   F->>F: paid + confirmed ⇒ data_confirmed → provisioning → plugin provisioner
@@ -147,7 +153,8 @@ Key properties, all enforced in code:
 | Provider answer | `amount`, `amountCents` and `currency` must equal the quote; otherwise `rejected_mismatch` + escalation                             | `ChargeService.createAtProvider`                   |
 | Paid            | Only `PaymentEventService` (verified `charge.paid`) can transition to `paid`                                                        | `payment-event-service.ts`                         |
 | Ledger          | `payment_received` with the GROSS amount only; commission/net only from settlements                                                 | same                                               |
-| Invoice         | Every verified payment opens an `invoice_due` board task (tax invoice is issued by humans)                                          | same                                               |
+| Billing         | `issue_charge` refuses until NIT/CI + razón social or the explicit "sin factura" choice is recorded (then no invoice)               | `assertBillingReady`                               |
+| Invoice         | Verified payment → `invoice_jobs` row in the same transaction → SIAT invoice issued by the worker (or `invoice_due` task when off)  | `PaymentEventService`, `InvoiceIssuanceService`    |
 | Provisioning    | Requires `paid` AND double-confirmed data; idempotency key `prov-<orderId>`; failures never auto-retried                            | `FulfillmentService`                               |
 
 Status polls (`get_order_status` with `poll_provider=true`) are informational only and never transition
@@ -208,19 +215,21 @@ stateDiagram-v2
 `src/mcp/capabilities.ts` declares capability tags for every tool and a list of **forbidden capabilities**
 that no tool, for any role, may carry; a test asserts it, together with forbidden tool-name patterns.
 
-| Forbidden capability                | Only path that exists                                                |
-| ----------------------------------- | -------------------------------------------------------------------- |
-| `payment:mark_paid`                 | verified `charge.paid` webhook → `PaymentEventService`               |
-| `order:set_state`, `order:activate` | application code via the state machine                               |
-| `provision:run`                     | `FulfillmentService` after payment + confirmation                    |
-| `ledger:write`, `ledger:edit`       | payment worker; reversals via `pnpm board ledger-reverse`            |
-| `price:write`                       | `pnpm board load-prices` / deployment config                         |
-| `refund:issue`                      | humans (refund cases auto-escalate)                                  |
-| `wholesaler:fund`                   | none in code (deliberately absent)                                   |
-| `webhook:configure`                 | owner/ops with the provider API (`pnpm board kaia-pay-webhook-help`) |
-| `draft:approve`                     | `pnpm board approve-draft`                                           |
-| `agent:manage`                      | `pnpm board create-agent` / `deactivate-agent`                       |
-| `privacy:erase`                     | `pnpm board erase-subject`, `pnpm privacy:purge`                     |
+| Forbidden capability                | Only path that exists                                                            |
+| ----------------------------------- | -------------------------------------------------------------------------------- |
+| `payment:mark_paid`                 | verified `charge.paid` webhook → `PaymentEventService`                           |
+| `order:set_state`, `order:activate` | application code via the state machine                                           |
+| `provision:run`                     | `FulfillmentService` after payment + confirmation                                |
+| `ledger:write`, `ledger:edit`       | payment worker; reversals via `pnpm board ledger-reverse`                        |
+| `price:write`                       | `pnpm board load-prices` / deployment config                                     |
+| `refund:issue`                      | humans (refund cases auto-escalate)                                              |
+| `wholesaler:fund`                   | none in code (deliberately absent)                                               |
+| `webhook:configure`                 | owner/ops with the provider API (`pnpm board kaia-pay-webhook-help`)             |
+| `draft:approve`                     | `pnpm board approve-draft`                                                       |
+| `agent:manage`                      | `pnpm board create-agent` / `deactivate-agent`                                   |
+| `privacy:erase`                     | `pnpm board erase-subject`, `pnpm privacy:purge`                                 |
+| `invoice:issue`                     | invoicing worker after a verified payment; re-issue `pnpm board invoice-reissue` |
+| `invoice:void`                      | `pnpm board invoice-void` (open case, SIN window)                                |
 
 Additional tool-level guarantees: strict input schemas with bounded strings; customer text is stored as
 data and never interpreted; tools return code-computed figures (`amount_minor`, `display`) only.
@@ -235,6 +244,12 @@ explicitly `auto` falls to `draft_for_approval`.
 | `never` (blocked)                                  | paid ads; text claiming _paid_ when the order is not paid-or-later; text claiming _active_ when the order is not `active`; `payment_confirmed` template on an unpaid order; marketing without marketing consent; on WhatsApp: free text outside the 24 h service window, any marketing                                                          |
 | `draft_for_approval` (board task `draft_approval`) | any marketing; first contact or a business-initiated thread without transactional opt-in; `transactional` without a template; free text containing amounts; `declares_new_condition=true`; open money/legal case or money/legal wording; reply outside a customer-initiated thread or after `REPLY_WINDOW_HOURS` since the last inbound message |
 | `auto` (sent)                                      | a reply in a customer-initiated thread inside the reply window; an approved transactional template (`quote_summary`, `charge_qr_link`, `quote_reminder`, `payment_confirmed`, `purchase_details`) whose body is rendered by code                                                                                                                |
+
+Invoice e-mails to customers (`invoice_delivery` with the provider's PDF, `invoice_void_notice`) are outbox items
+too: they wait for board approval unless `INVOICE_EMAIL_DIRECT_SEND=true` (delivery only; void notices always
+wait). Invoice **requests** to the provider are not outbox messages: they go automatically, at any hour, but only
+to the single configured provider address (`INVOICE_PROVIDER_EMAIL`), with a fixed code-rendered format. See
+[docs/siat-invoicing.md](docs/siat-invoicing.md).
 
 On board approval the `never` rules are re-evaluated against current state and cannot be overridden.
 
@@ -334,6 +349,21 @@ via Resend, optional Google OIDC) at `/cuenta`, renew through the existing quote
 web agent with a customer-scoped single-use link whose tools act on that customer only. Sensitive changes are
 cases for humans. Renewal reminders (30/15/7/1 days) are outbox items waiting for board approval by default.
 Details: [docs/customer-accounts.md](docs/customer-accounts.md).
+
+### SIAT invoicing
+
+The verified payment transaction writes an `invoice_jobs` row (transactional outbox, one per charge). The
+`InvoiceIssuanceService` worker (kicked after the commit and every `INVOICE_WORKER_INTERVAL_SECONDS`) claims jobs
+with `FOR UPDATE SKIP LOCKED` and a lease, builds the request from the paid charge and the quote snapshot
+(product code per SKU, amounts that must reconcile to the centavo), assigns a unique `OT-FAC-XXXXXX` reference
+and Message-ID and e-mails it through the `InvoicingProvider` port (authorized provider reached by e-mail,
+Resend idempotency key). The provider replies with the PDF: `POST /webhooks/email/resend` (Svix-verified,
+replay-safe, async) feeds `InvoiceInboundService`, which checks the sender (allow-list + DMARC or aligned DKIM), matches the
+reply (Message-ID → subject → body), validates the single PDF (bounded checks, never rendered), and accepts it in
+one transaction (compare-and-set on the job, `fiscal_documents`, `invoices` row, delivery e-mail). Anything else
+— no product code, amount mismatch, SLA in the provider's business hours exceeded, bounce, reply without PDF,
+duplicate, unmatched — becomes an `invoice_due` task. Resends, voids, re-issues, add-users lines and routing a
+reply are board-only. Details: [docs/siat-invoicing.md](docs/siat-invoicing.md).
 
 ## 12. Alternatives considered
 

@@ -18,11 +18,18 @@ import {
   type AppContext,
   type BusinessRules,
   DEFAULT_ACCOUNT_SETTINGS,
+  DEFAULT_INVOICING_SETTINGS,
+  type InvoicingSettings,
   DEFAULT_WEB_SETTINGS,
   type WebAgentSettings,
 } from '../../src/application/context.js';
 import { MemoryEmailSender } from '../../src/adapters/email/index.js';
 import { MemoryDocumentStorage } from '../../src/adapters/storage/index.js';
+import type { PriceTable } from '../../src/domain/pricing/price-table.js';
+import { MockInvoicingProvider } from '../../src/adapters/invoicing/mock.js';
+import { MemoryInboundEmailSource } from '../../src/adapters/email/resend-inbound.js';
+import { SvixWebhookVerifier } from '../../src/adapters/email/resend-webhook.js';
+import type { IssuerConfig } from '../../src/domain/invoicing.js';
 import { ElevenLabsWebhookVerifier, signElevenLabsPayload } from '../../src/adapters/elevenlabs/webhook.js';
 import type { ElevenLabsAccount } from '../../src/ports/web-agent.js';
 import type { VoiceLimits } from '../../src/domain/web-agent.js';
@@ -69,6 +76,17 @@ export const TEST_SUBJECT_PEPPER = 'fixture-subject-pepper-not-a-real-secret-000
 export const TEST_AUTH_PEPPER = 'fixture-auth-pepper-not-a-real-secret-0000';
 export const TEST_PORTAL_ORIGIN = 'https://cuenta.example.bo';
 
+/** Fictitious issuer (obviously fake NIT) for invoicing tests. */
+export const TEST_ISSUER: IssuerConfig = {
+  nit: '1000000010',
+  legalName: 'EMPRESA EMISORA FICTICIA S.R.L.',
+  tradeName: 'Olivera Tech',
+};
+/** Fixture Svix secret (`whsec_` + base64 of a fixed, obviously fake key) — not a real secret. */
+export const TEST_RESEND_WEBHOOK_SECRET = `whsec_${Buffer.from('fixture-webhook-key-not-a-real-1').toString('base64')}`;
+/** Fictitious provider address (allow-listed sender of replies in tests). */
+export const TEST_PROVIDER_EMAIL = 'facturas@provider.example';
+
 /** Fixture HMAC key for analytics pseudonyms — not a real secret. */
 export const TEST_PSEUDONYM_KEY = 'fixture-pseudonym-key-not-a-real-secret-000';
 
@@ -107,6 +125,10 @@ export interface Harness {
   /** Recorded e-mails (OTP codes, reminders) and in-memory document storage. */
   email: MemoryEmailSender;
   storage: MemoryDocumentStorage;
+  /** Sandbox invoicing provider (active only when the harness was created with `invoicing`). */
+  invoicer: MockInvoicingProvider;
+  /** Received provider replies (Resend Inbound fake). */
+  inbox: MemoryInboundEmailSource;
   services: Services;
   executor: ToolExecutor;
   logLines: string[];
@@ -144,6 +166,10 @@ export async function createHarness(
       session?: Partial<AccountSettings['session']>;
       reminders?: Partial<AccountSettings['reminders']>;
     };
+    /** SIAT invoicing: enabled with the mock provider and fixture issuer, plus overrides. */
+    invoicing?: Partial<InvoicingSettings>;
+    /** Price table (default: the fictitious example table). */
+    prices?: PriceTable;
   } = {},
 ): Promise<Harness> {
   const clock = opts.clock ?? new ManualClock('2026-03-10T12:00:00.000Z');
@@ -188,6 +214,29 @@ export async function createHarness(
     session: { ...DEFAULT_ACCOUNT_SETTINGS.session, ...opts.accounts?.session },
     reminders: { ...DEFAULT_ACCOUNT_SETTINGS.reminders, ...opts.accounts?.reminders },
   };
+  const invoicer = new MockInvoicingProvider();
+  const inbox = new MemoryInboundEmailSource();
+  const invoicing: InvoicingSettings | undefined = opts.invoicing
+    ? {
+        ...DEFAULT_INVOICING_SETTINGS,
+        enabled: true,
+        provider: invoicer,
+        issuer: TEST_ISSUER,
+        requireBillingIdentity: true,
+        messageIdDomain: 'facturas.example.com',
+        random: () => 0.5,
+        ...opts.invoicing,
+        inbound: {
+          enabled: true,
+          source: inbox,
+          verifier: new SvixWebhookVerifier(TEST_RESEND_WEBHOOK_SECRET),
+          allowedSenders: [TEST_PROVIDER_EMAIL],
+          requireAuth: true,
+          requireContentMatch: false,
+          ...opts.invoicing.inbound,
+        },
+      }
+    : undefined;
   const ctx: AppContext = {
     repos,
     tx,
@@ -195,7 +244,7 @@ export async function createHarness(
     ids,
     logger,
     products,
-    prices: new FilePriceTable(EXAMPLE_PRICE_TABLE),
+    prices: opts.prices ?? new FilePriceTable(EXAMPLE_PRICE_TABLE),
     payments: provider,
     channels,
     kb,
@@ -231,6 +280,7 @@ export async function createHarness(
       },
     },
     accounts,
+    ...(invoicing ? { invoicing } : {}),
     ...(opts.analyticsSink
       ? {
           analytics: new AnalyticsEmitter(
@@ -267,6 +317,8 @@ export async function createHarness(
     wa,
     email,
     storage,
+    invoicer,
+    inbox,
     services,
     executor,
     logLines,
@@ -381,6 +433,8 @@ export async function quoteAndCharge(
     lead?: { channel: 'whatsapp' | 'email'; handle: string };
     termMonths?: number;
     operation?: 'new' | 'renewal';
+    /** set_billing_details arguments before issue_charge (default: a fictitious NIT buyer). */
+    billing?: Record<string, unknown> | null;
   } = {},
 ) {
   const lead = await h.call('sales', 'upsert_lead', {
@@ -414,6 +468,18 @@ export async function quoteAndCharge(
     accepted_policies: quote.data.quote.policies_to_disclose,
   });
   if (!acc.ok) throw new Error(JSON.stringify(acc.error));
+  if (o.billing !== null) {
+    const b = await h.call('sales', 'set_billing_details', {
+      order_id: orderId,
+      ...(o.billing ?? {
+        document_type: 'NIT',
+        document_number: '1000000010',
+        legal_name: 'Empresa Cliente Ficticia S.R.L.',
+        invoice_email: 'cliente@example.com',
+      }),
+    });
+    if (!b.ok) throw new Error(JSON.stringify(b.error));
+  }
   const charge = await h.call('sales', 'issue_charge', { quote_id: quoteId });
   return { leadId, orderId, quoteId, quote, charge };
 }
@@ -590,6 +656,8 @@ export async function paidCustomer(
     domain?: string;
     quantity?: number;
     termMonths?: number;
+    /** Forwarded to quoteAndCharge; pass `null` to skip (backfill tests). */
+    billing?: Record<string, unknown> | null;
   } = {},
 ) {
   const r = await quoteAndCharge(h, {
@@ -597,6 +665,7 @@ export async function paidCustomer(
     facts: { domain: o.domain ?? 'example-customer.test' },
     quantity: o.quantity ?? 2,
     termMonths: o.termMonths ?? 12,
+    ...(o.billing !== undefined ? { billing: o.billing } : {}),
   });
   if (!r.charge.ok) throw new Error(JSON.stringify(r.charge.error));
   await payQuote(h, r.quoteId);

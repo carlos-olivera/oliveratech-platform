@@ -23,6 +23,12 @@ const CUSTOMER_ACCOUNT = [
   'request_account_change',
 ] as const;
 
+/**
+ * Who the SIAT invoice is issued to, captured before the QR (docs/siat-invoicing.md). In a web
+ * conversation bound to a customer ("Mi cuenta") they act on that customer's orders only.
+ */
+const BILLING = ['get_billing_details', 'set_billing_details'] as const;
+
 /** Customer attention common to the WhatsApp (attention) and web (web_attention) agents. */
 const ATTENTION_CORE = [
   ...CUSTOMER_FACING_READ,
@@ -36,6 +42,7 @@ const ATTENTION_CORE = [
   'send_message',
   'record_conversation_outcome',
   'report_unanswered_question',
+  ...BILLING,
 ] as const;
 
 export const ROLE_TOOLS: Readonly<Record<AgentRole, readonly string[]>> = {
@@ -75,6 +82,8 @@ export const ROLE_TOOLS: Readonly<Record<AgentRole, readonly string[]>> = {
     'create_quote',
     'get_quote',
     'accept_quote_terms',
+    // issue_charge refuses without a billing identity, so the agent that issues QRs can record it.
+    ...BILLING,
     'issue_charge',
     'confirm_provisioning_data',
     'escalate_to_human',
