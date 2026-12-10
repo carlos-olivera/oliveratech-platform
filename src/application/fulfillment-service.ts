@@ -160,7 +160,7 @@ export class FulfillmentService {
       });
       return failed;
     });
-    if (gate) await gate.afterProvisioned(final, balanceBeforeMinor);
+    if (gate) await gate.afterProvisioned(final, balanceBeforeMinor, outcome);
     analyticsOf(this.ctx).emit(final.state === 'active' ? 'order_active' : 'order_failed', final.leadId, {
       product_type: final.productType,
     });

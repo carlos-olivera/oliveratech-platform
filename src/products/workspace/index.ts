@@ -43,6 +43,8 @@ export interface WorkspaceWholesaler {
         subscriptionRef: string;
         /** What the wholesaler reported it debited (RC account-currency minor units). */
         vendorDebitMinor?: number;
+        /** Auto-renew state the wholesaler reported, if any (we always request it off). */
+        vendorAutoRenew?: boolean;
       }
     | { ok: false; reason: string }
   >;
@@ -88,6 +90,7 @@ class WorkspaceProvisioner implements Provisioner {
       status: 'succeeded',
       externalRef: res.subscriptionRef,
       ...(res.vendorDebitMinor !== undefined ? { vendorDebitMinor: res.vendorDebitMinor } : {}),
+      ...(res.vendorAutoRenew !== undefined ? { vendorAutoRenew: res.vendorAutoRenew } : {}),
     };
   }
 }

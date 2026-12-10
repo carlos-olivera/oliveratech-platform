@@ -34,6 +34,7 @@ export class ResellerProviderWorkspaceWholesaler implements WorkspaceWholesaler 
       ok: true as const,
       subscriptionRef: r.rcOrderId,
       ...(r.debitMinor !== undefined ? { vendorDebitMinor: r.debitMinor } : {}),
+      ...(r.autoRenew !== undefined ? { vendorAutoRenew: r.autoRenew } : {}),
     };
   }
 }

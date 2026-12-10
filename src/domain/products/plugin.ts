@@ -46,6 +46,8 @@ export type ProvisioningOutcome =
       externalRef: string;
       /** Amount the wholesaler reported debiting (RC account-currency minor units), when it reports one. */
       vendorDebitMinor?: number;
+      /** Auto-renew state the wholesaler reported for the new subscription, when it reports one. */
+      vendorAutoRenew?: boolean;
     }
   | { status: 'failed'; reason: string };
 

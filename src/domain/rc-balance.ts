@@ -92,7 +92,7 @@ export interface RcLedgerEntry extends RcLedgerEntryInput {
 }
 
 /** Throttled alerts (at most once per interval, persisted): low balance, missing proxy, stale FX rate. */
-export const RC_ALERT_KINDS = ['balance_low', 'proxy_missing', 'fx_stale'] as const;
+export const RC_ALERT_KINDS = ['balance_low', 'proxy_missing', 'fx_stale', 'autorenew_on'] as const;
 export type RcAlertKind = (typeof RC_ALERT_KINDS)[number];
 
 // ---------------------------------------------------------------- money helpers (exact, integer)
@@ -224,6 +224,8 @@ export const FINANCE_WEBHOOK_EVENTS = [
   'rc.release.completed',
   /** Production RC calls refused: OT_RC_PROXY_URL not configured (no direct call is ever made). */
   'rc.proxy.missing',
+  /** RC reported auto-renew ON for an order we placed with auto-renew=false (anomaly; board task). */
+  'rc.order.autorenew_on',
   /** USD caps changed through the admin endpoint / CLI. */
   'rc.limits.changed',
   /** A temporary raise expired: the previous permanent caps apply again. */
