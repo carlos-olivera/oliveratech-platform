@@ -32,7 +32,11 @@ export interface RcWorkspaceOrderRequest {
 
 export type RcOrderResult =
   /** `debitMinor`: what RC reported debiting, in the account currency (minor units), when it reports it. */
-  | { ok: true; rcOrderId: string; debitMinor?: number }
+  /**
+   * `autoRenew`: the auto-renew state RC reported for the new order, when it reports one. We always send
+   * `auto-renew=false`; `true` here is an anomaly (RC would draw on the wallet before expiry).
+   */
+  | { ok: true; rcOrderId: string; debitMinor?: number; autoRenew?: boolean }
   /**
    * `rc_unavailable`: no answer (timeout, 5xx, unparseable) — the order MAY have been placed; humans check
    * RC before any retry. Anything else: RC refused the order.

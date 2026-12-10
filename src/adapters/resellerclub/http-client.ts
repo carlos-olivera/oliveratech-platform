@@ -105,6 +105,23 @@ export function parseRcBalance(body: unknown): RcBalance {
   return { availableMinor: Number(minor), currency: symbol };
 }
 
+const AUTO_RENEW_KEYS = ['autorenew', 'auto-renew', 'isautorenew', 'auto_renew'];
+
+/**
+ * Auto-renew state in an RC response, if present (any of the known spellings, case-insensitive):
+ * true/"true"/"yes"/"on"/1 → true; false/"false"/"no"/"off"/0 → false; anything else present → true
+ * (unverifiable is treated as ON: the anomaly path); absent → undefined.
+ */
+export function rcAutoRenewOf(o: Record<string, unknown>): boolean | undefined {
+  for (const [k, v] of Object.entries(o)) {
+    if (!AUTO_RENEW_KEYS.includes(k.toLowerCase())) continue;
+    if (v === false || v === 0) return false;
+    if (typeof v === 'string' && ['false', 'no', 'off', '0'].includes(v.trim().toLowerCase())) return false;
+    return true;
+  }
+  return undefined;
+}
+
 /** Result of `POST /api/gapps/{region}/add.json`: an entity/order id, or an RC error object. */
 export function parseRcAddOrder(body: unknown): RcOrderResult {
   if (!body || typeof body !== 'object' || Array.isArray(body))
@@ -118,9 +135,11 @@ export function parseRcAddOrder(body: unknown): RcOrderResult {
     typeof id === 'number' && Number.isSafeInteger(id) ? String(id) : typeof id === 'string' ? id : '';
   if (!/^[A-Za-z0-9_-]{1,64}$/.test(rcOrderId)) return { ok: false, reason: 'rc_unavailable' };
   const debit = rcDecimalToMinorFloor(o.sellingamount);
+  const autoRenew = rcAutoRenewOf(o);
   return {
     ok: true,
     rcOrderId,
+    ...(autoRenew !== undefined ? { autoRenew } : {}),
     ...(debit !== null && debit !== 0 ? { debitMinor: Math.abs(debit) } : {}),
   };
 }
@@ -229,6 +248,8 @@ export class HttpResellerClubClient implements ResellerClubClient {
     params.set('customer-id', req.customerId);
     params.set('plan-id', req.planId);
     params.set('invoice-option', 'NoInvoice');
+    // RC auto-renews by default, drawing on the wallet before expiry: never let it (owner safety rule).
+    params.set('auto-renew', 'false');
     const r = await this.call(
       'add_order',
       'POST',
@@ -243,6 +264,7 @@ export class HttpResellerClubClient implements ResellerClubClient {
       orderId: req.orderId,
       httpStatus: r.status,
       outcome: parsed.ok ? 'ok' : parsed.reason,
+      ...(parsed.ok && parsed.autoRenew !== undefined ? { autoRenew: parsed.autoRenew } : {}),
     });
     return parsed;
   }

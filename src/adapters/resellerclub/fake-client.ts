@@ -20,6 +20,8 @@ export class FakeResellerClubClient implements ResellerClubClient {
   failOrdersWith: string | null = null;
   /** Currency RC reports with the balance (`sellingcurrencysymbol`). */
   currency = 'BOB';
+  /** Auto-renew state reported with each new order (undefined = not reported). */
+  reportAutoRenew: boolean | undefined = undefined;
   private readonly results = new Map<string, RcOrderResult>();
   private n = 0;
 
@@ -51,7 +53,12 @@ export class FakeResellerClubClient implements ResellerClubClient {
     const debit = this.debitFor(req);
     if (debit > this.balanceMinor) return { ok: false, reason: 'rc_insufficient_funds' };
     this.balanceMinor -= debit;
-    const r: RcOrderResult = { ok: true, rcOrderId: `rc-fake-${++this.n}`, debitMinor: debit };
+    const r: RcOrderResult = {
+      ok: true,
+      rcOrderId: `rc-fake-${++this.n}`,
+      debitMinor: debit,
+      ...(this.reportAutoRenew !== undefined ? { autoRenew: this.reportAutoRenew } : {}),
+    };
     this.results.set(req.orderId, r);
     return r;
   }

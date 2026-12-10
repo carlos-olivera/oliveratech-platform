@@ -25,6 +25,8 @@ import { availableOf, type BalanceSnapshot, RcAlerts } from './rc-alerts.js';
 import { RcLimitsService } from './rc-limits-service.js';
 
 const ACTOR = 'system:rc-balance';
+/** Board-task reason / error code: RC auto-renew reported ON for an order placed with auto-renew=false. */
+export const RC_AUTORENEW_ON = 'rc_autorenew_on';
 
 /** Figures computed before the quote transaction (the RC balance is read outside any DB lock). */
 export type RcQuotePrep =
@@ -206,6 +208,26 @@ export class RcBalanceService {
         balanceMinor: null,
         reservedMinor: await this.ctx.repos.rc.sumActiveReservations(now),
       });
+    });
+  }
+
+  /**
+   * RC reported auto-renew ON although we sent auto-renew=false: the board task is already recorded (per
+   * order, in the provisioning transaction); finance e-mail + `rc.order.autorenew_on` webhook at most once
+   * per alert interval. Nothing calls RC to change it (no verified endpoint): humans turn it off at RC.
+   */
+  raiseAutoRenewOn(order: Order, rcOrderId: string): void {
+    this.ctx.logger.error('resellerclub reported auto-renew ON for a new order', {
+      orderId: order.id,
+      errorCode: RC_AUTORENEW_ON,
+    });
+    this.alerts.track('rc.order.autorenew_on', async () => {
+      const now = this.ctx.clock.now();
+      if (!(await this.ctx.repos.rc.claimAlert('autorenew_on', now, this.settings.lowBalanceAlertIntervalMs)))
+        return;
+      const gate = await this.ctx.repos.rc.getGate(order.id);
+      if (!gate) return;
+      await this.alerts.autoRenewOn(order, gate, rcOrderId.slice(0, 64), await this.snapshot(null));
     });
   }
 
@@ -642,6 +664,15 @@ export class RcBalanceService {
         now,
       );
       await tx.rc.updateGate(order.id, { activatedAt: now, updatedAt: now });
+      if (outcome.vendorAutoRenew === true)
+        await createBoardTask(tx, this.ctx, {
+          kind: 'escalation',
+          reason: RC_AUTORENEW_ON,
+          orderId: order.id,
+          leadId: order.leadId,
+          refs: { rcOrderId: outcome.externalRef.slice(0, 64) },
+          createdBy: ACTOR,
+        });
       return;
     }
     if (await tx.rc.updateReservation(order.id, { status: 'released', updatedAt: now }))
@@ -672,8 +703,16 @@ export class RcBalanceService {
     await tx.rc.updateGate(order.id, { releasedAt: now, updatedAt: now });
   }
 
-  /** Post-commit after an RC call: balance snapshot row and the low-balance check. Never throws. */
-  async afterProvisioned(order: Order, balanceBeforeMinor: number | null): Promise<void> {
+  /**
+   * Post-commit after an RC call: auto-renew anomaly alert, balance snapshot row and the low-balance check.
+   * Never throws.
+   */
+  async afterProvisioned(
+    order: Order,
+    balanceBeforeMinor: number | null,
+    outcome?: ProvisioningOutcome,
+  ): Promise<void> {
+    if (outcome?.status === 'succeeded' && outcome.vendorAutoRenew === true) this.raiseAutoRenewOn(order, outcome.externalRef);
     try {
       const after = await this.readBalance();
       if (after !== null) {

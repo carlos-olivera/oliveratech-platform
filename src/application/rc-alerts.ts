@@ -218,6 +218,28 @@ export class RcAlerts {
     ]);
   }
 
+  /** RC reported auto-renew ON for an order we placed with auto-renew=false. */
+  async autoRenewOn(order: Order, gate: RcOrderGate, rcOrderId: string, snap: BalanceSnapshot) {
+    await Promise.all([
+      this.financeEmail('rc_autorenew_on', `[RC] Renovación automática ACTIVA en ResellerClub: ${order.id}`, [
+        'ResellerClub informó la renovación automática ACTIVADA para un pedido que creamos con auto-renew=false.',
+        'RC debitaría el saldo antes del vencimiento. Desactivarla a mano en el panel de RC y revisar la tarea',
+        'escalation (rc_autorenew_on) del board. El sistema no llama a ningún endpoint de RC para cambiarla.',
+        '',
+        `Pedido: ${order.id}`,
+        `Pedido RC: ${rcOrderId}`,
+        `Plan: ${order.sku}`,
+        `Cantidad: ${order.quantity}`,
+        `Plazo: ${order.termMonths ?? '-'} meses`,
+        'Código: rc_autorenew_on',
+      ]),
+      this.webhook(
+        'rc.order.autorenew_on',
+        this.payload('rc.order.autorenew_on', snap, { order, gate }, null, null),
+      ),
+    ]);
+  }
+
   async releaseCompleted(snap: BalanceSnapshot, shortfallMinor: number) {
     await this.webhook(
       'rc.release.completed',
