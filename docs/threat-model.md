@@ -175,7 +175,8 @@ _Customer text tries to make an agent grant discounts, declare payment, skip ter
 _New outbound egress to PostHog (EU) and new MCP metrics tools._ Details: [analytics.md](analytics.md).
 
 - Egress happens only when `POSTHOG_API_KEY`, `POSTHOG_HOST` (https) and `ANALYTICS_PSEUDONYM_KEY` are all
-  set; otherwise the no-op sink makes no network calls. Half-configured PostHog fails at boot; a missing
+  set; otherwise the no-op sink makes no network calls. Exception: the landing relay (below) needs only key
+  and host. Half-configured PostHog fails at boot; a missing
   pseudonym key disables analytics (fail closed on privacy).
 - PII leak mitigations: strict per-event allow-list schemas (bounded enums/ints/booleans/slugs), a final
   regex safety net that drops events with e-mail-, phone/NIT- or URL-like strings, HMAC pseudonymous ids
@@ -188,6 +189,13 @@ _New outbound egress to PostHog (EU) and new MCP metrics tools._ Details: [analy
   prices (capability test); the two write tools store only codes or redacted text. Abandoned-quote
   listings return ids, stage and consent flag only — never contact data. Marking KB gaps resolved is a
   board CLI action, not an MCP tool.
+- Landing relay `POST /public/analytics/event` is public and unauthenticated (spam into PostHog, key
+  exposure, PII/IP leak, resource exhaustion). Mitigations: exact origin allow-list
+  (`ANALYTICS_RELAY_ORIGINS`, no pattern; missing Origin = 403), body cap (413), per-IP in-memory rate
+  limit (429), allow-listed event names and property keys, `anon-…` ids only, PII-looking values dropped,
+  no IP/User-Agent/Referer/cookies forwarded or logged, no cookies set, the key stays server-side;
+  fire-and-forget forward with a 3 s timeout, so PostHog failures never affect the response. Off with
+  `ANALYTICS_RELAY_ENABLED=false`.
 - KB-gap text is customer text: stored only after redaction, never interpreted, not linked to a person.
 
 ### 17. WhatsApp → web handoff tokens (S, I, E)
@@ -302,6 +310,7 @@ _New public surface `/cuenta` and passwordless sign-in. Details: [customer-accou
 | OTP e-mail is sent without board approval (single exception to the outbound rule)                                                                                                          | Accepted: approved by the owner (6 Dec 2026) as the single documented exception (user-initiated, security-only, no marketing); `AUTH_OTP_DIRECT_SEND=false` turns it off and disables e-mail sign-in                                                                                                                                                                       |
 | Invoice/receipt rows keep razón social and NIT after subject erasure                                                                                                                       | Accepted: tax records, about 5 years from `issued_on` (`TAX_INVOICE_RETENTION_YEARS`), to be confirmed with a lawyer; no automatic deletion yet (follow-up after legal confirmation)                                                                                                                                                                                       |
 | Per-IP limits of the portal are in-process (several replicas multiply them); per-e-mail limits are in the database                                                                         | Accepted; WAF/proxy rate limiting in front                                                                                                                                                                                                                                                                                                                                 |
+| Public, unauthenticated landing analytics relay (`POST /public/analytics/event`): non-browser clients can forge an allowed Origin and send fake allow-listed events                        | Accepted (trend data only, no business effect); mitigated by origin allow-list, body cap, per-IP rate limit (in-process), allow-listed event names/properties, no PII/IP forwarded, fire-and-forget forward                                                                                                                                                                |
 | `/healthz` is a liveness check only (does not test the DB)                                                                                                                                 | Accepted                                                                                                                                                                                                                                                                                                                                                                   |
 | KB-gap question text may still contain a customer name or an unusual identifier format after automatic redaction                                                                           | Accepted; not linked to a person, purged by retention, agents instructed not to include names                                                                                                                                                                                                                                                                              |
 | The redaction patterns may not recognise every provider-specific secret format                                                                                                             | Keep secrets out of log fields; extend patterns as needed                                                                                                                                                                                                                                                                                                                  |

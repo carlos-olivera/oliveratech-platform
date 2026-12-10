@@ -80,6 +80,10 @@ process exits naming the variables (never their values).
 | `POSTHOG_API_KEY` / `POSTHOG_HOST`                                      | —                             | optional analytics; set both or neither; host https (e.g. `https://eu.i.posthog.com`)      |
 | `ANALYTICS_PSEUDONYM_KEY`                                               | —                             | secret ≥ 32 chars; without it PostHog stays disabled (warning at boot)                     |
 | `ANALYTICS_SWEEP_SECONDS`                                               | `300`                         | abandonment sweep interval, 30–86400 (only while analytics is enabled)                     |
+| `ANALYTICS_RELAY_ENABLED`                                               | `true`                        | landing relay (analytics.md §6); needs `POSTHOG_API_KEY` + `POSTHOG_HOST` only             |
+| `ANALYTICS_RELAY_ORIGINS`                                               | apex + `www.` oliveratech.com | exact bare https origins (no pattern; not `WEB_ALLOWED_ORIGINS`)                           |
+| `ANALYTICS_RELAY_RATE_PER_MINUTE`                                       | `120`                         | per client IP, 1–10000 (uses `TRUST_PROXY`)                                                |
+| `ANALYTICS_RELAY_MAX_BODY_BYTES`                                        | `4096`                        | 256–65536                                                                                  |
 
 Production guards (`NODE_ENV=production`): `STORAGE=postgres`, `PAYMENT_PROVIDER≠fake`,
 `DEV_BOOTSTRAP_AGENTS=false`, `KB_SEED_EXAMPLES=false`, `DNS_RESOLVER=node`, and `PRICE_SOURCE=db` or `PRICE_TABLE_FILE` set.

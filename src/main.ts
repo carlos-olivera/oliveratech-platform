@@ -2,6 +2,7 @@ import { buildApp, EXAMPLE_KB_DIR } from './app.js';
 import { syncKbDirectory } from './application/kb-sync.js';
 import { ConfigError, loadConfig } from './config/env.js';
 import { AGENT_ROLES } from './domain/model.js';
+import { createAnalyticsRelay } from './http/analytics-relay.js';
 import { createHttpServer } from './http/server.js';
 import { redactString } from './observability/logger.js';
 
@@ -24,6 +25,20 @@ async function main() {
       process.stderr.write(`[dev] agent ${a.agentId} role=${role} token=${a.token}\n`);
     }
   }
+
+  const analyticsRelay =
+    config.ANALYTICS_RELAY_ENABLED && config.POSTHOG_API_KEY && config.POSTHOG_HOST
+      ? createAnalyticsRelay({
+          apiKey: config.POSTHOG_API_KEY,
+          host: config.POSTHOG_HOST,
+          allowedOrigins: config.ANALYTICS_RELAY_ORIGINS,
+          ratePerMinute: config.ANALYTICS_RELAY_RATE_PER_MINUTE,
+          maxBodyBytes: config.ANALYTICS_RELAY_MAX_BODY_BYTES,
+          trustProxy: config.TRUST_PROXY,
+          logger,
+          clock: services.ctx.clock,
+        })
+      : null;
 
   const server = createHttpServer({
     services,
@@ -52,6 +67,8 @@ async function main() {
             trustProxy: config.TRUST_PROXY,
           }
         : null,
+      // Public landing analytics relay: only with PostHog key + host and ANALYTICS_RELAY_ENABLED.
+      analyticsRelay,
     },
   });
   server.requestTimeout = 30_000;
@@ -93,6 +110,7 @@ async function main() {
       elevenlabs: config.ELEVENLABS_ENABLED,
       accountPortal: config.ACCOUNT_PORTAL_ENABLED,
       analytics: app.analytics.enabled ? 'posthog' : 'disabled',
+      analyticsRelay: analyticsRelay !== null,
     });
   });
 

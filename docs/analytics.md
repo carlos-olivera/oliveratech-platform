@@ -8,8 +8,9 @@ truth**; PostHog is an optional, trend-level view.
 
 ```mermaid
 flowchart LR
-  WEB[Website - posthog-js, cookieless] -- anonymous pageviews --> PH[(PostHog EU)]
+  WEB[Landing - ot-analytics.js, no cookies, no key] -- anonymous events --> RL
   subgraph platform
+    RL[Landing relay - POST /public/analytics/event: origin + allow-lists] --> PH
     SV[application services] -- after commit --> EM[AnalyticsEmitter: allow-list + HMAC pseudonym]
     SW[AbandonmentSweep - every ANALYTICS_SWEEP_SECONDS] --> EM
     EM --> SINK[AnalyticsSink port]
@@ -46,12 +47,16 @@ Guarantees:
 
 ## 2. Configuration
 
-| Variable                  | Default | Notes                                                                                                                               |
-| ------------------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| `POSTHOG_API_KEY`         | —       | project API key `phc_…`. Set **together** with `POSTHOG_HOST`; only one of the two = boot error                                     |
-| `POSTHOG_HOST`            | —       | https only, e.g. `https://eu.i.posthog.com`                                                                                         |
-| `ANALYTICS_PSEUDONYM_KEY` | —       | secret, ≥ 32 chars, HMAC key for pseudonymous ids. If PostHog is configured without it, analytics stays **off** (1 warning at boot) |
-| `ANALYTICS_SWEEP_SECONDS` | `300`   | abandonment sweep interval (30–86400); the sweep runs only while analytics is enabled                                               |
+| Variable                          | Default                                               | Notes                                                                                                                               |
+| --------------------------------- | ----------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `POSTHOG_API_KEY`                 | —                                                     | project API key `phc_…`. Set **together** with `POSTHOG_HOST`; only one of the two = boot error                                     |
+| `POSTHOG_HOST`                    | —                                                     | https only, e.g. `https://eu.i.posthog.com`                                                                                         |
+| `ANALYTICS_PSEUDONYM_KEY`         | —                                                     | secret, ≥ 32 chars, HMAC key for pseudonymous ids. If PostHog is configured without it, analytics stays **off** (1 warning at boot) |
+| `ANALYTICS_SWEEP_SECONDS`         | `300`                                                 | abandonment sweep interval (30–86400); the sweep runs only while analytics is enabled                                               |
+| `ANALYTICS_RELAY_ENABLED`         | `true`                                                | landing relay (§6); active only when `POSTHOG_API_KEY` + `POSTHOG_HOST` are set (does **not** need the pseudonym key)               |
+| `ANALYTICS_RELAY_ORIGINS`         | `https://oliveratech.com,https://www.oliveratech.com` | exact bare https origins allowed to call the relay (no pattern, independent of `WEB_ALLOWED_ORIGINS`)                               |
+| `ANALYTICS_RELAY_RATE_PER_MINUTE` | `120`                                                 | per client IP (1–10000); the IP is an in-memory limiter key only                                                                    |
+| `ANALYTICS_RELAY_MAX_BODY_BYTES`  | `4096`                                                | request body cap (256–65536); larger = 413                                                                                          |
 
 **Disable:** unset `POSTHOG_API_KEY` and `POSTHOG_HOST` (empty values count as unset). The platform then
 uses the no-op sink: no network, no errors. Conversation insights, the KB-gap list and all MCP metrics
@@ -129,7 +134,35 @@ cannot join step 1 to step 2 for the same person. Treat the visit step as **tren
 volumes over time); the server-side steps 2–6 are consistent among themselves. For exact numbers use
 `get_funnel_stats` (database).
 
-## 6. Website snippet (to be used by the future website repo)
+## 6. Website: landing relay
+
+The static landing (oliveratech.com, `ot-analytics.js`) does **not** load posthog-js and never sees the
+PostHog key. It posts anonymous events to the platform, which validates them and forwards them to
+PostHog EU server-side (`src/http/analytics-relay.ts`):
+
+- `POST /public/analytics/event` (and `OPTIONS` preflight → 204). Body is JSON regardless of
+  `Content-Type` (`navigator.sendBeacon` sends `text/plain`):
+  `{"event": "...", "distinct_id": "anon-…", "properties": {...}}`.
+- `Origin` must be present and exactly one of `ANALYTICS_RELAY_ORIGINS`, else 403 (no CORS headers).
+  No credentials, no cookies are ever set.
+- Events: `page_view`, `cta_chat_opened`, `cta_plans_clicked`, `cta_whatsapp_clicked`,
+  `cta_email_clicked`, `cta_account_clicked`, `faq_opened`, `quote_started`, `quote_created`,
+  `charge_qr_issued`, `payment_confirmed`; anything else → 400, nothing forwarded.
+- `distinct_id` must match `^anon-[a-z0-9]{8,48}$` (random per page load, generated by the browser).
+- Properties: only `path`, `lang`, `app_version`, `page_type`, `referrer_host`, `cta_location`,
+  `navigates_to`, `utm_source`, `utm_medium`, `utm_campaign`, `utm_content`, `utm_term`; string values
+  ≤ 100 chars; values that look like an e-mail, a 7+ digit number or a URL are dropped; at most 16 keys
+  are considered; everything else is dropped silently.
+- Forwarded to `<POSTHOG_HOST>/i/v0/e/` with the server clock as `timestamp`,
+  `$lib: "oliveratech-landing-relay"`, `$process_person_profile: false` and `$geoip_disable: true`. No request
+  header (IP, User-Agent, Referer, cookies) is forwarded; the client IP is only an in-memory rate-limit
+  key (`ANALYTICS_RELAY_RATE_PER_MINUTE`, last `X-Forwarded-For` entry with `TRUST_PROXY`), never logged
+  or stored.
+- The relay answers 204 right after validation; the forward is fire-and-forget (3 s timeout) and fails
+  silently. Logs carry only the event name and an HTTP status or a short reason (`timeout`, `network`,
+  `http_5xx`, `http_4xx`). Turn it off with `ANALYTICS_RELAY_ENABLED=false` (the route then returns 404).
+
+Alternative (not used by the landing): loading posthog-js directly, cookieless:
 
 ```html
 <script>
