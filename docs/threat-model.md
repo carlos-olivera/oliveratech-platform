@@ -305,7 +305,8 @@ Only with `OT_RC_ENABLED=true` (details: [reseller-provider-balance.md](reseller
 
 - **Money moved by agents**: impossible by construction. No tool takes amounts or balances; the RC cost comes
   from deployment config (`OT_RC_COST_TABLE_JSON`) or the quote; buying happens only in code after a verified
-  payment, inside USD caps per order/day; there is no top-up or refund code path. The new MCP tools are
+  payment, inside caps per order/day (USD policy converted to the BOB wallet currency with the stored FX rate);
+  there is no top-up or refund code path. The new MCP tools are
   `accept_activation_notice` (records a customer acceptance, sales/web_attention) and the read-only
   `get_wholesaler_reconciliation` (finance_supervisor/ceo); the forbidden-name list still holds.
 - **Double buy** (redelivered webhook, repeated advance, concurrent release runs, replicas): order transitions
@@ -322,7 +323,8 @@ Only with `OT_RC_ENABLED=true` (details: [reseller-provider-balance.md](reseller
 - **Release endpoint** (S, E, D): disabled (404) without `OT_FINANCE_RELEASE_TOKEN` (≥ 32 chars) or with the gate
   off; constant-time comparison of sha256 digests; per-IP rate limit before authentication; 1 KiB strict body.
   A stolen token can only trigger what finance may do anyway — activate paid orders that the real balance and the
-  caps cover; it cannot choose orders, amounts or recipients. Responses contain order ids and USD figures only.
+  caps cover; it cannot choose orders, amounts or recipients. Responses contain order ids and account-currency
+  figures only. It does not open the caps/FX endpoints (separate token, below).
 - **RC API key** (I): secret, redacted by key name and by the `api-key=`/`auth-userid=` value pattern; never
   in error messages; the balance URL carries it as RC documents, so it is never logged by us; through the
   forward proxy HTTPS is tunnelled (CONNECT), so the proxy sees only `host:443`. The base URL is https-only.
@@ -334,13 +336,39 @@ Only with `OT_RC_ENABLED=true` (details: [reseller-provider-balance.md](reseller
   unexpected path): calls fail closed (`rc_proxy_not_configured`), orders stay pending/awaiting, and
   `rc.proxy.missing` alerts (e-mail, webhook, board task) are throttled to once per 12 h.
 - **Finance webhook** (S, T, I): HMAC-SHA256 over `"<t>.<raw body>"` with a ≥ 32-char secret; payload limited to
-  order ref, SKU, quantity, term, USD figures and the razón social; one retry at most, 5 s timeout, detached from
+  order ref, SKU, quantity, term, account-currency figures (and, for caps/FX events, the old/new values,
+  requester, reason and request id) and the razón social — never a token or key; one retry at most, 5 s timeout, detached from
   the money path. Receivers must check the timestamp and dedupe by delivery id (replay).
 - **Alert spam / mail bombing** (D): low-balance alerts at most once per 12 h (atomic DB claim); SLA alerts and
   customer delay notices once per order (atomic `sla_breached_at`); awaiting alerts once per entry into the
   state; recipients come from config (finance) or the customer's own e-mail on file.
 - **Customer-facing promise** (T, R): the notice text is fixed in code (es-BO) and its acceptance is stored with a
   timestamp before any QR; agents are told to read it verbatim.
+- **Currency confusion** (T): the RC wallet is in BOB. Every RC amount carries or implies the account currency;
+  a balance reported in another currency is never compared (fails closed as unreadable,
+  `rc_currency_mismatch`); gates and ledger rows store their currency; caps (USD) are converted with exact
+  integer math. Real RC costs stay in deployment configuration, never in the repository.
+- **Caps / FX admin surface** (S, T, E, R, D): `GET/POST /admin/rc/limits` and `/admin/rc/fx-rate` exist only
+  with the gate on and `OT_RC_LIMITS_ADMIN_TOKEN` (≥ 32 chars) set — a **separate** token: the release token is
+  refused there and this token is refused by the release endpoint (config rejects equal values). Constant-time
+  check, per-IP rate limit before authentication, strict ≤ 2 KB bodies, the token never echoed or logged; the
+  CLIs need the board credential. **Blast-radius limiters**: hard ceilings in env (`OT_RC_LIMITS_CEILING_*`,
+  default USD 2,000 / 5,000 — changing them needs a redeploy by the owner) refuse larger caps and clamp stored
+  ones; order ≤ day; temporary raises last ≤ 30 days and revert automatically; FX changes of more than ±10 %
+  need `force` plus a ≥ 20-char reason (recorded `forced = true`) and absolute bounds `OT_RC_FX_MIN/MAX` (3–20)
+  apply even with force. A stolen admin token can therefore at most raise the automatic spend to the ceilings
+  (real balance still required, paid orders only) — and every change e-mails finance and fires a signed webhook
+  immediately. **Repudiation**: every real change is one row of the append-only `rc_admin_audit` (trigger
+  rejects UPDATE/DELETE/TRUNCATE) with requester, reason, request id, actor and old/new values; idempotent by
+  request id, concurrent changes serialized under the balance-state lock (tested on Postgres). Policy (runbook):
+  the CEO agent changes caps only on the owner's explicit request and updates the FX rate once per business day
+  from the BCB's official page only.
+- **Stale FX** (T, D): a rate older than 72 h still applies (blocking sales would be worse) and raises a
+  throttled `rc.fx_rate.stale` alert; the migration seeds the BCB rate so the system never starts without one.
+- **RC auto-renew** (T): RC auto-renews by default and would debit the wallet before expiry without a paid
+  order. Every order call sends `auto-renew=false`; an answer reporting it ON creates an `escalation` task per
+  order and a throttled finance alert. No unverified RC endpoint is called to change it (gap: switched off by
+  hand in the RC panel).
 
 ## Residual risks and open items
 
