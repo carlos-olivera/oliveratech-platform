@@ -57,7 +57,7 @@ CREATE INDEX IF NOT EXISTS rc_reservations_active_idx ON rc_reservations (expire
 
 -- ---------------------------------------------------------------- alert throttling (at most once per window)
 CREATE TABLE IF NOT EXISTS rc_alert_state (
-  kind          text PRIMARY KEY CHECK (kind IN ('balance_low')),
+  kind          text PRIMARY KEY CHECK (kind IN ('balance_low','proxy_missing')),
   last_sent_at  timestamptz NOT NULL
 );
 

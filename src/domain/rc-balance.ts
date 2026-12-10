@@ -83,7 +83,8 @@ export interface RcLedgerEntry extends RcLedgerEntryInput {
   createdAt: Date;
 }
 
-export const RC_ALERT_KINDS = ['balance_low'] as const;
+/** Throttled alerts (at most once per interval, persisted): low balance, missing RC forward proxy. */
+export const RC_ALERT_KINDS = ['balance_low', 'proxy_missing'] as const;
 export type RcAlertKind = (typeof RC_ALERT_KINDS)[number];
 
 // ---------------------------------------------------------------- cost, margin, caps
@@ -163,6 +164,8 @@ export const FINANCE_WEBHOOK_EVENTS = [
   'rc.order.sla_breached',
   'rc.balance.low',
   'rc.release.completed',
+  /** Production RC calls refused: OT_RC_PROXY_URL not configured (no direct call is ever made). */
+  'rc.proxy.missing',
 ] as const;
 export type FinanceWebhookEvent = (typeof FINANCE_WEBHOOK_EVENTS)[number];
 

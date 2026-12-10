@@ -32,6 +32,11 @@ cancelled`), counted as paid. Entering it sends a finance e-mail (`OT_FINANCE_AL
 - Ports/adapters: `ResellerClubClient` (HTTP adapter with configurable base URL for the allow-listed egress IP;
   fake for tests/dev), `WorkspaceWholesaler` on top of it, `FinanceWebhookSender`, `InvoiceEnqueuer` (called once
   per verified payment after commit; no-op default, the `invoice_due` task stays), no-op WhatsApp licence hook.
+- ResellerClub calls egress through a forward proxy with a fixed IP: `OT_RC_PROXY_URL` (secret,
+  `http://user:pass@host:3128`) is used only by the RC HTTP adapter through its own undici `ProxyAgent` dispatcher
+  (new dependency `undici ~7.30.5`); no global dispatcher or `HTTP(S)_PROXY`. In production without it the app
+  boots but RC calls fail closed (`rc_proxy_not_configured`, no direct call; orders stay pending/awaiting) and an
+  `rc.proxy.missing` alert (e-mail, webhook, `escalation` board task) is raised at most once per 12 h.
 - Migration `008_rc_balance.sql` (additive; 007 is reserved by another branch — the runner already tolerates
   gaps, the unit test now requires unique increasing numbers instead of contiguous ones). Docs:
   [docs/resellerclub-balance.md](docs/resellerclub-balance.md).

@@ -6,6 +6,12 @@ import type { FinanceWebhookEvent, FinanceWebhookPayload } from '../domain/rc-ba
  * deliberately absent: money only ever moves through humans.
  */
 
+/**
+ * Production requires the forward proxy (fixed egress IP): without OT_RC_PROXY_URL no request is sent and
+ * calls fail with this reason (RcUnavailableError for reads, `{ ok: false }` for orders).
+ */
+export const RC_PROXY_NOT_CONFIGURED = 'rc_proxy_not_configured';
+
 /** Balance unreadable (network, timeout, HTTP error, unexpected body): callers fail closed. */
 export class RcUnavailableError extends Error {
   constructor(readonly reason: string) {

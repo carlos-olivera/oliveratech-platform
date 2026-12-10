@@ -56,7 +56,7 @@ import { RecordingFinanceWebhookSender } from '../../src/adapters/resellerclub/f
 import { ResellerClubWorkspaceWholesaler } from '../../src/adapters/resellerclub/workspace-wholesaler.js';
 import type { RcSettings } from '../../src/application/context.js';
 import { DEFAULT_BUSINESS_CALENDAR } from '../../src/domain/business-calendar.js';
-import type { LicenseActiveWhatsAppHook } from '../../src/ports/resellerclub.js';
+import type { LicenseActiveWhatsAppHook, ResellerClubClient } from '../../src/ports/resellerclub.js';
 import type { WorkspaceWholesaler } from '../../src/products/workspace/index.js';
 
 /** Fixture secret for HMAC tests only — not a real secret of any system. */
@@ -187,6 +187,8 @@ export async function createHarness(
       webhook?: boolean;
       /** Share one fake RC between harnesses (e.g. two service instances on one database). */
       client?: FakeResellerClubClient;
+      /** Use this RC client (e.g. the HTTP adapter with a fake fetch) instead of the fake. */
+      port?: ResellerClubClient;
     };
   } = {},
 ): Promise<Harness> {
@@ -209,9 +211,10 @@ export async function createHarness(
     : null;
   const financeWebhook = opts.rc && opts.rc.webhook !== false ? new RecordingFinanceWebhookSender() : null;
   const waHook = opts.rc ? new RecordingWhatsAppHook() : null;
-  const workspaceWholesaler: WorkspaceWholesaler = rcClient
+  const rcPort: ResellerClubClient | null = opts.rc?.port ?? rcClient;
+  const workspaceWholesaler: WorkspaceWholesaler = rcPort
     ? new ResellerClubWorkspaceWholesaler({
-        client: rcClient,
+        client: rcPort,
         customerId: TEST_RC_CUSTOMER_ID,
         planMap: TEST_RC_PLANS,
       })
@@ -300,9 +303,9 @@ export async function createHarness(
     accounts,
     invoices,
     rc:
-      opts.rc && rcClient && waHook
+      opts.rc && rcPort && waHook
         ? {
-            client: rcClient,
+            client: rcPort,
             productType: 'workspace',
             costTable: TEST_RC_COSTS,
             marginPct: 5,
@@ -315,7 +318,9 @@ export async function createHarness(
             financeAlertEmail: TEST_FINANCE_EMAIL,
             whatsappHook: waHook,
             ...Object.fromEntries(
-              Object.entries(opts.rc).filter(([k]) => !['balanceUsdMinor', 'webhook', 'client'].includes(k)),
+              Object.entries(opts.rc).filter(
+                ([k]) => !['balanceUsdMinor', 'webhook', 'client', 'port'].includes(k),
+              ),
             ),
             webhook: financeWebhook,
           }

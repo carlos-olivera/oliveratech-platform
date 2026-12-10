@@ -39,7 +39,7 @@ flowchart LR
   CORE --> PH[PostHog EU - optional, pseudonymous events]
   FIN[Finance agent + OT_FINANCE_RELEASE_TOKEN] -- Bearer --> REL[/POST /admin/rc/release-pending/]
   REL --> CORE
-  CORE -- allow-listed egress IP --> RC[ResellerClub HTTP API - optional]
+  CORE -- RC adapter only, via forward proxy - fixed IP --> RCP[Egress proxy] --> RC[ResellerClub HTTP API - optional]
   CORE -- HMAC-signed JSON --> FWH[Finance webhook - optional]
 ```
 
@@ -324,8 +324,15 @@ Only with `OT_RC_ENABLED=true` (details: [resellerclub-balance.md](resellerclub-
   A stolen token can only trigger what finance may do anyway — activate paid orders that the real balance and the
   caps cover; it cannot choose orders, amounts or recipients. Responses contain order ids and USD figures only.
 - **RC API key** (I): secret, redacted by key name and by the `api-key=`/`auth-userid=` value pattern; never
-  in error messages; the balance URL carries it as RC documents, so it is never logged by us and the egress
-  proxy must tunnel HTTPS without URL logging (open item for the deployment). The base URL is https-only.
+  in error messages; the balance URL carries it as RC documents, so it is never logged by us; through the
+  forward proxy HTTPS is tunnelled (CONNECT), so the proxy sees only `host:443`. The base URL is https-only.
+- **Forward proxy** (S, I, D): `OT_RC_PROXY_URL` (with credentials) is a secret: validated at boot without
+  echo, redacted by key and URL-credential pattern, never logged (proxy errors are reduced to their name). Only
+  the RC adapter has the proxy dispatcher — no global dispatcher or `HTTP(S)_PROXY`, so a compromised or
+  logging proxy cannot observe any other provider's traffic (tested). Production without the proxy never falls
+  back to a direct call (which RC would reject from a non-allow-listed IP, and which could leak the key over an
+  unexpected path): calls fail closed (`rc_proxy_not_configured`), orders stay pending/awaiting, and
+  `rc.proxy.missing` alerts (e-mail, webhook, board task) are throttled to once per 12 h.
 - **Finance webhook** (S, T, I): HMAC-SHA256 over `"<t>.<raw body>"` with a ≥ 32-char secret; payload limited to
   order ref, SKU, quantity, term, USD figures and the razón social; one retry at most, 5 s timeout, detached from
   the money path. Receivers must check the timestamp and dedupe by delivery id (replay).
@@ -353,6 +360,6 @@ Only with `OT_RC_ENABLED=true` (details: [resellerclub-balance.md](resellerclub-
 | Public, unauthenticated landing analytics relay (`POST /public/analytics/event`): non-browser clients can forge an allowed Origin and send fake allow-listed events                        | Accepted (trend data only, no business effect); mitigated by origin allow-list, body cap, per-IP rate limit (in-process), allow-listed event names/properties, no PII/IP forwarded, fire-and-forget forward                                                                                                                                                                |
 | `/healthz` is a liveness check only (does not test the DB)                                                                                                                                 | Accepted                                                                                                                                                                                                                                                                                                                                                                   |
 | KB-gap question text may still contain a customer name or an unusual identifier format after automatic redaction                                                                           | Accepted; not linked to a person, purged by retention, agents instructed not to include names                                                                                                                                                                                                                                                                              |
-| ResellerClub response formats are unverified; the balance read carries the API key in its URL (as documented by RC)                                                                        | Verify with a first call from the allow-listed IP before enabling; egress proxy must not log URLs (docs/resellerclub-balance.md §10)                                                                                                                                                                                                                                       |
+| ResellerClub response formats are unverified; the balance read carries the API key in its URL (as documented by RC)                                                                        | Verify with a first call from the allow-listed IP before enabling; the forward proxy tunnels HTTPS (CONNECT) and must not log request lines (docs/resellerclub-balance.md §9a, §10)                                                                                                                                                                                        |
 | Finance release token is a static bearer secret                                                                                                                                            | Rotate via config; endpoint rate-limited and limited to what the real balance and caps allow                                                                                                                                                                                                                                                                               |
 | The redaction patterns may not recognise every provider-specific secret format                                                                                                             | Keep secrets out of log fields; extend patterns as needed                                                                                                                                                                                                                                                                                                                  |

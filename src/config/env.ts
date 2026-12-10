@@ -274,6 +274,27 @@ const schema = z
     OT_RC_ENABLED: bool.default(false),
     /** Must be overridable: calls must leave from the IP allow-listed at RC (e.g. via a proxy). */
     OT_RC_API_BASE_URL: unsetIfEmpty(httpsUrl.optional()).default('https://httpapi.com'),
+    /**
+     * Forward proxy for ResellerClub calls only (fixed egress IP), `http://user:pass@host:3128`. Secret.
+     * Unset in production with OT_RC_ENABLED=true: the app boots, but every RC call fails closed
+     * (`rc_proxy_not_configured`) and an alert is raised.
+     */
+    OT_RC_PROXY_URL: unsetIfEmpty(
+      z
+        .string()
+        .max(2048)
+        .refine((v) => {
+          if (!URL.canParse(v)) return false;
+          const u = new URL(v);
+          return (
+            (u.protocol === 'http:' || u.protocol === 'https:') &&
+            !!u.hostname &&
+            u.pathname === '/' &&
+            !u.search
+          );
+        }, 'must be an http(s)://[user:password@]host:port URL')
+        .optional(),
+    ),
     OT_RC_AUTH_USERID: unsetIfEmpty(
       z
         .string()
