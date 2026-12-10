@@ -49,16 +49,16 @@ Garantías:
 
 ## 2. Configuración
 
-| Variable                          | Valor por defecto                           | Notas                                                                                                                                                          |
-| --------------------------------- | ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `POSTHOG_API_KEY`                 | —                                           | clave API del proyecto `phc_…`. Defínela **junto con** `POSTHOG_HOST`; solo una de las dos = error al arrancar                                                 |
-| `POSTHOG_HOST`                    | —                                           | solo https, p. ej. `https://eu.i.posthog.com`                                                                                                                  |
-| `ANALYTICS_PSEUDONYM_KEY`         | —                                           | secreta, ≥ 32 caracteres, clave HMAC para los ids seudónimos. Si PostHog está configurado sin ella, la analítica queda **apagada** (1 advertencia al arrancar) |
-| `ANALYTICS_SWEEP_SECONDS`         | `300`                                       | intervalo del barrido de abandono (30–86400); el barrido solo se ejecuta mientras la analítica está habilitada                                                 |
-| `ANALYTICS_RELAY_ENABLED`         | `true`                                      | relay de la landing (§6); activo solo cuando `POSTHOG_API_KEY` + `POSTHOG_HOST` están definidos (**no** necesita la clave de seudónimo)                        |
-| `ANALYTICS_RELAY_ORIGINS`         | los orígenes apex + `www` del sitio público | orígenes https exactos y sin ruta que pueden llamar al relay (sin patrones, independiente de `WEB_ALLOWED_ORIGINS`)                                            |
-| `ANALYTICS_RELAY_RATE_PER_MINUTE` | `120`                                       | por IP del cliente (1–10000); la IP es solo una clave del limitador en memoria                                                                                 |
-| `ANALYTICS_RELAY_MAX_BODY_BYTES`  | `4096`                                      | tope del cuerpo de la solicitud (256–65536); mayor = 413                                                                                                       |
+| Variable                          | Valor por defecto                        | Notas                                                                                                                                                          |
+| --------------------------------- | ---------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `POSTHOG_API_KEY`                 | —                                        | clave API del proyecto `phc_…`. Defínela **junto con** `POSTHOG_HOST`; solo una de las dos = error al arrancar                                                 |
+| `POSTHOG_HOST`                    | —                                        | solo https, p. ej. `https://eu.i.posthog.com`                                                                                                                  |
+| `ANALYTICS_PSEUDONYM_KEY`         | —                                        | secreta, ≥ 32 caracteres, clave HMAC para los ids seudónimos. Si PostHog está configurado sin ella, la analítica queda **apagada** (1 advertencia al arrancar) |
+| `ANALYTICS_SWEEP_SECONDS`         | `300`                                    | intervalo del barrido de abandono (30–86400); el barrido solo se ejecuta mientras la analítica está habilitada                                                 |
+| `ANALYTICS_RELAY_ENABLED`         | `true`                                   | relay de la landing (§6); activo solo cuando `POSTHOG_API_KEY` + `POSTHOG_HOST` están definidos (**no** necesita la clave de seudónimo)                        |
+| `ANALYTICS_RELAY_ORIGINS`         | obligatorio en producción (relay activo) | orígenes https exactos y sin ruta que pueden llamar al relay (sin patrones, independiente de `WEB_ALLOWED_ORIGINS`)                                            |
+| `ANALYTICS_RELAY_RATE_PER_MINUTE` | `120`                                    | por IP del cliente (1–10000); la IP es solo una clave del limitador en memoria                                                                                 |
+| `ANALYTICS_RELAY_MAX_BODY_BYTES`  | `4096`                                   | tope del cuerpo de la solicitud (256–65536); mayor = 413                                                                                                       |
 
 **Desactivar:** quita `POSTHOG_API_KEY` y `POSTHOG_HOST` (los valores vacíos cuentan como no definidos). La
 plataforma usa entonces el sink no-op: sin red, sin errores. Los insights de conversación, la lista de brechas de

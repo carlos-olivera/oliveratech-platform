@@ -639,8 +639,8 @@ export interface RenewalReminderRepo {
 // ---------------------------------------------------------------- wholesaler balance gate (reseller provider)
 
 /**
- * Reservations, per-order gate decisions, alert throttling and the append-only RC ledger. Written only
- * with OT_RC_ENABLED=true (docs/reseller-provider-balance.md).
+ * Reservations, per-order gate decisions, alert throttling and the append-only reseller provider ledger.
+ * Written only with OT_RC_ENABLED=true (docs/reseller-provider-balance.md).
  */
 export interface RcBalanceRepo {
   /**

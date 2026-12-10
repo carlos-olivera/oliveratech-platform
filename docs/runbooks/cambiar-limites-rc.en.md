@@ -148,8 +148,8 @@ rm -f /tmp/limites.json
 ## Ceilings and hard limits
 
 - Highest caps accepted: `OT_RC_LIMITS_CEILING_ORDER_USD` (per-order ceiling) and
-  `OT_RC_LIMITS_CEILING_DAY_USD` (per-day ceiling), with defaults in the code and set in the deployment
-  configuration. In addition, the per-order cap cannot exceed the daily one.
+  `OT_RC_LIMITS_CEILING_DAY_USD` (per-day ceiling), required in production (no default) and set in the
+  deployment configuration. In addition, the per-order cap cannot exceed the daily one.
 - If the system answers `above_ceiling`: **there is no way to bypass it from the API**. Explain to the owner that
   the ceiling has to be raised in the deployment configuration (environment variables) and redeployed; the owner
   does that.

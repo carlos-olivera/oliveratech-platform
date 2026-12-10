@@ -14,11 +14,11 @@ import {
 export class FakeResellerProviderClient implements ResellerProviderClient {
   readonly calls: RcWorkspaceOrderRequest[] = [];
   balanceReads = 0;
-  /** Balance reads throw (RC unreachable). */
+  /** Balance reads throw (reseller provider unreachable). */
   unavailable = false;
   /** Orders are refused with this reason (balance untouched). */
   failOrdersWith: string | null = null;
-  /** Currency RC reports with the balance (`sellingcurrencysymbol`). */
+  /** Currency the reseller provider reports with the balance (`sellingcurrencysymbol`). */
   currency = 'BOB';
   /** Auto-renew state reported with each new order (undefined = not reported). */
   reportAutoRenew: boolean | undefined = undefined;
@@ -27,7 +27,7 @@ export class FakeResellerProviderClient implements ResellerProviderClient {
 
   constructor(
     private balanceMinor = 0,
-    /** What RC debits for an order (account-currency minor units). Default: nothing. */
+    /** What the reseller provider debits for an order (account-currency minor units). Default: nothing. */
     private readonly debitFor: (req: RcWorkspaceOrderRequest) => number = () => 0,
   ) {}
 

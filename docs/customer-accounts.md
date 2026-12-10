@@ -36,7 +36,7 @@
   - **Admin e-mail confirmed at purchase:** it counts as verified (it receives the reminders even if it never
     signed in).
   - **Cancellation and erasure:** requesting it opens a human case; the service is first cancelled at
-    reseller provider and only then is the data erased (`erase-subject` does not proceed while a subscription is not
+    the reseller provider and only then is the data erased (`erase-subject` does not proceed while a subscription is not
     cancelled).
   - **Merging customers:** manual.
 
@@ -48,7 +48,7 @@
 | When the customer is created | At the first **recorded** verified payment of a lead (also when that payment is held for review). Applied **after** the payment transaction commits (post-commit hook in the payment worker) plus an idempotent sweep (`AccountService.sync`, every 5 min and on boot, `pnpm board accounts-sync`): an account bug can never block or roll back a verified payment. `customer_order_links` (PK = order id) makes it exactly-once.                                                                                                                                                                                                               |
 | NIT / legal name             | Orders and quotes capture neither (workspace facts are `{ domain }` only). The customer is created with nulls and an `account_review` task (`customer_billing_data_missing`); the board fills them with `pnpm board customer-set-billing`. Every invoice/receipt row keeps its own snapshot (`legal_name`, `nit`, migration 006): taken at creation from the order's billing identity when present (automatic SIAT issuance, migration 007) or from the customer record, backfilled when the board records the data later (only where still null), never overwritten (except a board re-issue after void, which writes a new current document). |
 | Held payments                | A payment held for review (late / expired quote) creates the customer and a receipt but **no** subscription (`effect = held_for_review`). After review: `pnpm board subscription-apply-order <orderId>`.                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| Subscription start / expiry  | New: starts at the payment, expires `+ term` calendar months (La Paz wall time, month-end clamped). Renewal: `max(current expiry, payment) + term` (no retroactive coverage). Status `pending` until the order is `active` (provisioned); manual provisioning: `pnpm board subscription-activate <sub> --vendor-ref <reseller provider id>`.                                                                                                                                                                                                                                                                                                         |
+| Subscription start / expiry  | New: starts at the payment, expires `+ term` calendar months (La Paz wall time, month-end clamped). Renewal: `max(current expiry, payment) + term` (no retroactive coverage). Status `pending` until the order is `active` (provisioned); manual provisioning: `pnpm board subscription-activate <sub> --vendor-ref <reseller provider id>`.                                                                                                                                                                                                                                                                                                    |
 | "Sumar usuarios"             | A renewal quote with more seats (new total from the next term). Mid-term additions need proration, which the price tables do not express, so they are a case for a human (`seats_now`). Seat reductions are not self-service either. **Approved rule** (owner, 6 Dec 2026).                                                                                                                                                                                                                                                                                                                                                                     |
 | Renewal of our own tenant    | The workspace plugin holds domains whose MX already points at the suite (transfer flow). Only through `AccountService.createRenewalQuote` (portal / customer-scoped agent, internal `renewalOf`) and only for the customer's **active** subscription with the **same SKU and domain and not fewer seats** is that single reason dropped (`renewal_of_own_subscription`); caps, other holds and policies still apply. The generic `create_quote` never gets it. A paid renewal that changes the SKU or reduces seats is **held** (`renewal_changes_plan_or_reduces_seats`, board applies with `subscription-apply-order`).                       |
 | Portal path                  | `/cuenta`, served by this service on `ACCOUNT_PORTAL_ORIGIN`, which must be its **own origin** (boot fails if it equals the public website or a widget origin).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
@@ -254,18 +254,18 @@ cancelled or already expired, or the contact was removed. E-mail goes through th
 `accounts-sync`, `record-invoice <orderId> <siat> <cuf> [--pdf-ref]`, `customer-set-billing <cus> [--legal-name]
 [--nit]`, `customer-contact-add <cus> email|phone <value> admin|billing`, `customer-contact-remove <cct>`,
 `subscription-apply-order <orderId>`, `subscription-activate <sub> [--vendor-ref]`, `subscription-cancel <sub>`
-(records a cancellation already done at reseller provider; no vendor API call), `renewal-reminders`. All audited.
+(records a cancellation already done at the reseller provider; no vendor API call), `renewal-reminders`. All audited.
 
 ## 9. Privacy and retention
 
 - Export (`export-subject`) includes the account (sessions without token hashes).
-- Erasure is a **human case that cancels at reseller provider first** (owner decision, 6 Dec 2026):
+- Erasure is a **human case that cancels at the reseller provider first** (owner decision, 6 Dec 2026):
   1. The customer (Mi cuenta → "Dar de baja la cuenta y borrar mis datos") or the web agent
      (`request_account_change` with `erasure`) **requests** it: an `account_change` case (money/legal, so
      outbound to the subject needs approval while open) and an `account_review` task
      `account_change:erasure` with the subscription ids and vendor order refs. Nothing is cancelled or erased.
      An open erasure case of the customer is reused.
-  2. A human cancels the service at reseller provider, then `pnpm board subscription-cancel <sub>` for each
+  2. A human cancels the service at the reseller provider, then `pnpm board subscription-cancel <sub>` for each
      subscription (status `cancelled` only, audited).
   3. `pnpm board erase-subject <leadId>`. While any subscription is not `cancelled` it does **nothing** and
      returns `{ deferred: true, reason: 'vendor_subscription_active', caseId, subscriptionIds, vendorOrderRefs }`
@@ -334,7 +334,7 @@ rules now, not questions:
    confirmed provisioning values are stored verified (an existing unverified contact with that address is marked
    verified), at the first paid order and when the order becomes `active`. The lead's own e-mail/phone is not
    verified just because the lead exists.
-6. **An erasure request opens a human case that cancels at reseller provider** (§9): request → case + board task with
+6. **An erasure request opens a human case that cancels at the reseller provider** (§9): request → case + board task with
    vendor refs; the human cancels at the vendor and runs `subscription-cancel`; `erase-subject` defers while any
    subscription is not cancelled and completes afterwards, keeping invoices with their NIT/legal-name snapshot.
 7. **Merging customers stays manual.** There is no merge feature; two customers of the same company (two leads)

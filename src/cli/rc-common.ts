@@ -11,7 +11,8 @@ export async function withRc<T>(fn: (release: RcReleaseService, app: App) => Pro
   const app = await bootstrap({ requirePostgres: true });
   try {
     const release = app.services.rcRelease;
-    if (!release) throw new ConfigError('The reseller provider balance gate is disabled (OT_RC_ENABLED=false).');
+    if (!release)
+      throw new ConfigError('The reseller provider balance gate is disabled (OT_RC_ENABLED=false).');
     const r = await fn(release, app);
     await app.services.rc?.flush();
     return r;

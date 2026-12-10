@@ -37,8 +37,9 @@ export interface HttpOptions {
    */
   rcRelease?: { token: string; ratePerMinute: number; trustProxy: boolean } | null;
   /**
-   * RC caps / FX admin (GET+POST RC_LIMITS_ROUTE and RC_FX_ROUTE, Bearer OT_RC_LIMITS_ADMIN_TOKEN — a token of
-   * its own, never the release token). null/absent (token unset) or OT_RC_ENABLED=false = routes do not exist.
+   * Reseller provider caps / FX admin (GET+POST RC_LIMITS_ROUTE and RC_FX_ROUTE, Bearer
+   * OT_RC_LIMITS_ADMIN_TOKEN — a token of its own, never the release token). null/absent (token unset) or
+   * OT_RC_ENABLED=false = routes do not exist.
    */
   rcLimits?: { token: string; ratePerMinute: number; trustProxy: boolean } | null;
   /** Resend Inbound webhook (POST EMAIL_INBOUND_WEBHOOK_ROUTE); null/absent = route does not exist. */
@@ -467,7 +468,7 @@ export function createHttpServer(deps: {
       if (route === RC_LIMITS_ROUTE) return handleRcAdmin(req, res, 'limits');
       if (route === RC_FX_ROUTE) return handleRcAdmin(req, res, 'fx');
       if (portal && (route === '/cuenta' || route.startsWith('/cuenta/'))) return portal(req, res, url);
-      // Only the portal origin: api.oliveratech.com/ must stay 404. GET/HEAD only.
+      // Only the portal origin: api.example.com/ must stay 404. GET/HEAD only.
       if (portal && route === '/' && (req.method === 'GET' || req.method === 'HEAD') && isPortalHost(req)) {
         res.writeHead(302, { location: '/cuenta', 'cache-control': 'no-store' });
         res.end();

@@ -58,27 +58,24 @@ const openingHours = z
     const [a, b] = v.split('-').map((x) => Number(x.slice(0, 2)) * 60 + Number(x.slice(3, 5)));
     return (b as number) > (a as number) && (b as number) <= 24 * 60;
   }, 'must end after it starts');
-/** A positive decimal amount with at most 2 decimals (no exponent), e.g. `300` or `4000.50`. */
+/** A positive decimal amount with at most 2 decimals (no exponent), e.g. `100` or `1500.50`. */
 const decimal2 = z
   .string()
   .trim()
   .regex(/^\d{1,9}(\.\d{1,2})?$/, 'must be a decimal amount with at most 2 decimals');
-const usdAmount = (def: string) =>
-  unsetIfEmpty(decimal2.optional())
-    .default(def)
-    .transform((v) => Number(v))
-    .refine((v) => v > 0, 'must be greater than 0');
+/** Optional USD amount (no default: see NON_PRODUCTION_DEFAULTS). */
+const usdAmount = unsetIfEmpty(decimal2.optional())
+  .transform((v) => (v === undefined ? undefined : Number(v)))
+  .refine((v) => v === undefined || v > 0, 'must be greater than 0');
 /** A positive FX rate with at most 6 decimals, e.g. `10.00`; kept as the exact string. */
-const rate6 = (def: string) =>
-  unsetIfEmpty(
-    z
-      .string()
-      .trim()
-      .regex(/^\d{1,6}(\.\d{1,6})?$/, 'must be a decimal rate with at most 6 decimals')
-      .optional(),
-  )
-    .default(def)
-    .refine((v) => Number(v) > 0, 'must be greater than 0');
+const rate6Optional = unsetIfEmpty(
+  z
+    .string()
+    .trim()
+    .regex(/^\d{1,6}(\.\d{1,6})?$/, 'must be a decimal rate with at most 6 decimals')
+    .optional(),
+).refine((v) => v === undefined || Number(v) > 0, 'must be greater than 0');
+const rate6 = (def: string) => rate6Optional.transform((v) => v ?? def);
 /** Cost table entry: account-currency minor units per seat-month, one number or new/renewal prices. */
 const costMinor = z.number().int().min(0).max(100_000_000);
 const costEntry = z.union([costMinor, z.strictObject({ new: costMinor, renewal: costMinor })]);
@@ -170,6 +167,55 @@ const mailbox = z
   .string()
   .max(300)
   .refine((v) => parseEmailAddress(v) !== null, 'must be an e-mail address (optionally "Name <address>")');
+
+/**
+ * Fictitious defaults for development and tests (example hosts, made-up figures). Production has NO default
+ * for these: each one is required there when the feature that uses it is enabled (see the production check
+ * in the schema), so real hosts and business figures live only in the deployment's environment.
+ */
+export const NON_PRODUCTION_DEFAULTS = {
+  ANALYTICS_RELAY_ORIGINS: ['https://example.com', 'https://www.example.com'],
+  PUBLIC_WEB_BASE_URL: 'https://www.example.com',
+  WEB_ALLOWED_ORIGINS: ['https://www.example.com', 'https://example.com'],
+  WEB_ALLOWED_ORIGIN_PATTERN: '^https://[a-z0-9-]+\\.example\\.pages\\.dev$',
+  VOICE_MONTHLY_CAP_MINUTES: 120,
+  OT_RC_BALANCE_MARGIN_PCT: 10,
+  OT_RC_MAX_ORDER_USD: 100,
+  OT_RC_MAX_DAY_USD: 400,
+  OT_RC_LIMITS_CEILING_ORDER_USD: 900,
+  OT_RC_LIMITS_CEILING_DAY_USD: 1900,
+  OT_RC_LOW_BALANCE: '1500',
+  OT_RC_FX_USD_BOB_FALLBACK: '10.00',
+} as const;
+type NonProductionDefaulted = keyof typeof NON_PRODUCTION_DEFAULTS;
+
+/** Fills the unset NON_PRODUCTION_DEFAULTS keys (production has already failed if a required one is unset). */
+function withNonProductionDefaults<T extends { [K in NonProductionDefaulted]?: unknown }>(c: T) {
+  const d = NON_PRODUCTION_DEFAULTS;
+  return {
+    ...c,
+    ANALYTICS_RELAY_ORIGINS: (c.ANALYTICS_RELAY_ORIGINS as string[] | undefined) ?? [
+      ...d.ANALYTICS_RELAY_ORIGINS,
+    ],
+    PUBLIC_WEB_BASE_URL: (c.PUBLIC_WEB_BASE_URL as string | undefined) ?? d.PUBLIC_WEB_BASE_URL,
+    WEB_ALLOWED_ORIGINS: (c.WEB_ALLOWED_ORIGINS as string[] | undefined) ?? [...d.WEB_ALLOWED_ORIGINS],
+    WEB_ALLOWED_ORIGIN_PATTERN:
+      (c.WEB_ALLOWED_ORIGIN_PATTERN as string | undefined) ?? d.WEB_ALLOWED_ORIGIN_PATTERN,
+    VOICE_MONTHLY_CAP_MINUTES:
+      (c.VOICE_MONTHLY_CAP_MINUTES as number | undefined) ?? d.VOICE_MONTHLY_CAP_MINUTES,
+    OT_RC_BALANCE_MARGIN_PCT:
+      (c.OT_RC_BALANCE_MARGIN_PCT as number | undefined) ?? d.OT_RC_BALANCE_MARGIN_PCT,
+    OT_RC_MAX_ORDER_USD: (c.OT_RC_MAX_ORDER_USD as number | undefined) ?? d.OT_RC_MAX_ORDER_USD,
+    OT_RC_MAX_DAY_USD: (c.OT_RC_MAX_DAY_USD as number | undefined) ?? d.OT_RC_MAX_DAY_USD,
+    OT_RC_LIMITS_CEILING_ORDER_USD:
+      (c.OT_RC_LIMITS_CEILING_ORDER_USD as number | undefined) ?? d.OT_RC_LIMITS_CEILING_ORDER_USD,
+    OT_RC_LIMITS_CEILING_DAY_USD:
+      (c.OT_RC_LIMITS_CEILING_DAY_USD as number | undefined) ?? d.OT_RC_LIMITS_CEILING_DAY_USD,
+    OT_RC_LOW_BALANCE: (c.OT_RC_LOW_BALANCE as string | undefined) ?? d.OT_RC_LOW_BALANCE,
+    OT_RC_FX_USD_BOB_FALLBACK:
+      (c.OT_RC_FX_USD_BOB_FALLBACK as string | undefined) ?? d.OT_RC_FX_USD_BOB_FALLBACK,
+  };
+}
 
 const schema = z
   .object({
@@ -280,21 +326,23 @@ const schema = z
     ANALYTICS_SWEEP_SECONDS: int(300, 30, 86_400),
     /** Public landing relay (POST /public/analytics/event); active only when PostHog key + host are set. */
     ANALYTICS_RELAY_ENABLED: bool.default(true),
-    /** Exact origins only (deliberately no pages.dev pattern, independent of WEB_ALLOWED_ORIGINS). */
+    /**
+     * Exact origins only (deliberately no pages.dev pattern, independent of WEB_ALLOWED_ORIGINS). Required in
+     * production while the relay is active.
+     */
     ANALYTICS_RELAY_ORIGINS: csv
       .pipe(
         z.array(
           httpsUrl.refine((u) => URL.canParse(u) && new URL(u).origin === u, 'must be a bare https origin'),
         ),
       )
-      .default(['https://oliveratech.com', 'https://www.oliveratech.com']),
+      .optional(),
     ANALYTICS_RELAY_RATE_PER_MINUTE: int(120, 1, 10_000),
     ANALYTICS_RELAY_MAX_BODY_BYTES: int(4096, 256, 65_536),
 
     // Web agent (ElevenLabs chat + voice), WhatsApp → web handoff and voice limits.
-    PUBLIC_WEB_BASE_URL: httpsUrl
-      .refine((u) => !u.endsWith('/'), 'must not end with a slash')
-      .default('https://www.oliveratech.com'),
+    /** Public website (handoff links, portal CSP). Required in production with WhatsApp, ElevenLabs or the portal. */
+    PUBLIC_WEB_BASE_URL: httpsUrl.refine((u) => !u.endsWith('/'), 'must not end with a slash').optional(),
     HANDOFF_TTL_HOURS: int(24, 1, 72),
     HANDOFF_RESUME_FAILURES_PER_MINUTE: int(10, 1, 1000),
     ELEVENLABS_ENABLED: bool.default(false),
@@ -308,9 +356,10 @@ const schema = z
     ELEVENLABS_API_KEY: unsetIfEmpty(z.string().min(16).max(256).optional()),
     /** HMAC key for the web visitor subject key; falls back to ANALYTICS_PSEUDONYM_KEY. */
     WEB_SUBJECT_PEPPER: unsetIfEmpty(z.string().min(32, 'must be at least 32 characters').optional()),
+    /** Web widget origins (and the preview pattern below); required in production with ElevenLabs. */
     WEB_ALLOWED_ORIGINS: csv
       .pipe(z.array(httpsUrl.refine((u) => new URL(u).origin === u, 'must be a bare https origin')))
-      .default(['https://www.oliveratech.com', 'https://oliveratech.com']),
+      .optional(),
     WEB_ALLOWED_ORIGIN_PATTERN: unsetIfEmpty(
       z
         .string()
@@ -325,11 +374,12 @@ const schema = z
           }
         }, 'must be a valid anchored regular expression (^…$) without |')
         .optional(),
-    ).default('^https://[a-z0-9-]+\\.oliveratech\\.pages\\.dev$'),
+    ),
     PUBLIC_STATUS_RATE_LIMIT_PER_MINUTE: int(30, 1, 10_000),
     /** Use the last X-Forwarded-For address (appended by our proxy) for the public IP rate limit. */
     TRUST_PROXY: bool.default(false),
-    VOICE_MONTHLY_CAP_MINUTES: int(120, 0, 1_000_000),
+    /** Business policy; required in production with ElevenLabs. */
+    VOICE_MONTHLY_CAP_MINUTES: z.coerce.number().int().min(0).max(1_000_000).optional(),
     VOICE_MAX_CALL_SECONDS: int(480, 30, 7200),
     VOICE_WARN_AT_SECONDS: int(420, 10, 7200),
     CHAT_MAX_SESSION_SECONDS: int(1200, 60, 14_400),
@@ -429,12 +479,15 @@ const schema = z
 
     // Wholesaler (reseller provider) balance gate — docs/reseller-provider-balance.md. Inert unless OT_RC_ENABLED=true.
     OT_RC_ENABLED: bool.default(false),
-    /** Must be overridable: calls must leave from the IP allow-listed at RC (e.g. via a proxy). */
+    /**
+     * Must be overridable: calls must leave from the IP allow-listed at the reseller provider (e.g. via a
+     * proxy).
+     */
     OT_RC_API_BASE_URL: unsetIfEmpty(httpsUrl.optional()).default('https://httpapi.com'),
     /**
      * Forward proxy for reseller provider calls only (fixed egress IP), `http://user:pass@host:3128`. Secret.
-     * Unset in production with OT_RC_ENABLED=true: the app boots, but every RC call fails closed
-     * (`rc_proxy_not_configured`) and an alert is raised.
+     * Unset in production with OT_RC_ENABLED=true: the app boots, but every reseller provider call fails
+     * closed (`rc_proxy_not_configured`) and an alert is raised.
      */
     OT_RC_PROXY_URL: unsetIfEmpty(
       z
@@ -455,17 +508,20 @@ const schema = z
     OT_RC_AUTH_USERID: unsetIfEmpty(
       z
         .string()
-        .regex(/^\d{1,20}$/, 'must be the numeric RC reseller id')
+        .regex(/^\d{1,20}$/, 'must be the numeric reseller id')
         .optional(),
     ),
-    /** `reseller-id` of the balance read (required by RC); unset = OT_RC_AUTH_USERID. */
+    /** `reseller-id` of the balance read (required by the reseller provider); unset = OT_RC_AUTH_USERID. */
     OT_RC_RESELLER_ID: unsetIfEmpty(
       z
         .string()
-        .regex(/^\d{1,20}$/, 'must be the numeric RC reseller id')
+        .regex(/^\d{1,20}$/, 'must be the numeric reseller id')
         .optional(),
     ),
-    /** Currency RC bills the wallet in (account/selling currency). Every RC-side amount uses it. */
+    /**
+     * Currency the reseller provider bills the wallet in (account/selling currency). Every provider-side
+     * amount uses it.
+     */
     OT_RC_ACCOUNT_CURRENCY: unsetIfEmpty(
       z
         .string()
@@ -476,34 +532,39 @@ const schema = z
     OT_RC_REGION: unsetIfEmpty(
       z
         .string()
-        .regex(/^[a-z]{2,8}$/, 'RC region path segment (e.g. gbl)')
+        .regex(/^[a-z]{2,8}$/, 'reseller provider region path segment (e.g. gbl)')
         .optional(),
     ).default('gbl'),
     OT_RC_CUSTOMER_ID: unsetIfEmpty(
       z
         .string()
-        .regex(/^\d{1,20}$/, 'must be the numeric RC customer id')
+        .regex(/^\d{1,20}$/, 'must be the numeric customer id at the reseller provider')
         .optional(),
     ),
-    /** SKU → RC plan id, e.g. {"ws-starter":"1234"}. */
+    /** SKU → reseller provider plan id, e.g. {"ws-starter":"1234"}. */
     OT_RC_PLAN_MAP_JSON: jsonEnv(z.record(skuKey, z.string().regex(/^[A-Za-z0-9_-]{1,40}$/))),
     /**
-     * SKU → wholesale cost in ACCOUNT-currency minor units (e.g. BOB centavos) per seat per month, from RC's
-     * reseller-price.json: a number for every operation or `{"new":n,"renewal":n}`. Deployment config; never
-     * committed.
+     * SKU → wholesale cost in ACCOUNT-currency minor units (e.g. BOB centavos) per seat per month, from the
+     * reseller provider's reseller-price.json: a number for every operation or `{"new":n,"renewal":n}`.
+     * Deployment config; never committed.
      */
     OT_RC_COST_TABLE_JSON: jsonEnv(z.record(skuKey, costEntry)),
-    OT_RC_BALANCE_MARGIN_PCT: z.coerce.number().min(0).max(100).multipleOf(0.01).default(10),
+    // Business policy figures below: required in production with OT_RC_ENABLED=true (set by the operator).
+    /** Safety margin over the wholesale cost, in percent. */
+    OT_RC_BALANCE_MARGIN_PCT: z.coerce.number().min(0).max(100).multipleOf(0.01).optional(),
     /** Default caps in USD (business policy), used while no DB row exists; converted with the FX rate. */
-    OT_RC_MAX_ORDER_USD: usdAmount('100'),
-    OT_RC_MAX_DAY_USD: usdAmount('400'),
+    OT_RC_MAX_ORDER_USD: usdAmount,
+    OT_RC_MAX_DAY_USD: usdAmount,
     /** Hard ceilings (USD) for caps changed through the admin endpoint / CLI. */
-    OT_RC_LIMITS_CEILING_ORDER_USD: usdAmount('900'),
-    OT_RC_LIMITS_CEILING_DAY_USD: usdAmount('1900'),
-    /** Low-balance threshold in the ACCOUNT currency; unset → 2 × 12 months of ws-standard, else USD 100. */
+    OT_RC_LIMITS_CEILING_ORDER_USD: usdAmount,
+    OT_RC_LIMITS_CEILING_DAY_USD: usdAmount,
+    /** Low-balance alert threshold in the ACCOUNT currency. */
     OT_RC_LOW_BALANCE: unsetIfEmpty(decimal2.optional()),
-    /** USD → account-currency rate used until a stored rate exists (and as the first ±10 % reference). */
-    OT_RC_FX_USD_BOB_FALLBACK: rate6('10.00'),
+    /**
+     * USD → account-currency rate (official BCB rate, set by the operator) used until a stored rate exists,
+     * and as the first ±10 % reference. Required in production when the account currency is not USD.
+     */
+    OT_RC_FX_USD_BOB_FALLBACK: rate6Optional,
     /** Absolute bounds of any stored/fallback rate (applied even with force). */
     OT_RC_FX_MIN: rate6('3'),
     OT_RC_FX_MAX: rate6('20'),
@@ -534,6 +595,45 @@ const schema = z
       if (!cond) ctx.addIssue({ code: 'custom', path: [path], message });
     };
     const prod = c.NODE_ENV === 'production';
+    // No production defaults (real hosts and business figures stay out of the repo): required when used.
+    if (prod) {
+      const need = (on: boolean, keys: readonly NonProductionDefaulted[], when: string) => {
+        if (on) for (const k of keys) req(c[k] !== undefined, k, `required in production when ${when}`);
+      };
+      need(
+        c.WHATSAPP_ENABLED || c.ELEVENLABS_ENABLED || c.ACCOUNT_PORTAL_ENABLED,
+        ['PUBLIC_WEB_BASE_URL'],
+        'WHATSAPP_ENABLED, ELEVENLABS_ENABLED or ACCOUNT_PORTAL_ENABLED is true',
+      );
+      need(
+        c.ELEVENLABS_ENABLED,
+        ['WEB_ALLOWED_ORIGINS', 'WEB_ALLOWED_ORIGIN_PATTERN', 'VOICE_MONTHLY_CAP_MINUTES'],
+        'ELEVENLABS_ENABLED=true',
+      );
+      need(
+        c.ANALYTICS_RELAY_ENABLED && !!c.POSTHOG_API_KEY && !!c.POSTHOG_HOST,
+        ['ANALYTICS_RELAY_ORIGINS'],
+        'the analytics relay is active (ANALYTICS_RELAY_ENABLED with POSTHOG_API_KEY and POSTHOG_HOST)',
+      );
+      need(
+        c.OT_RC_ENABLED,
+        [
+          'OT_RC_BALANCE_MARGIN_PCT',
+          'OT_RC_MAX_ORDER_USD',
+          'OT_RC_MAX_DAY_USD',
+          'OT_RC_LIMITS_CEILING_ORDER_USD',
+          'OT_RC_LIMITS_CEILING_DAY_USD',
+          'OT_RC_LOW_BALANCE',
+        ],
+        'OT_RC_ENABLED=true',
+      );
+      need(
+        c.OT_RC_ENABLED && c.OT_RC_ACCOUNT_CURRENCY !== 'USD',
+        ['OT_RC_FX_USD_BOB_FALLBACK'],
+        'OT_RC_ENABLED=true and OT_RC_ACCOUNT_CURRENCY is not USD',
+      );
+    }
+    const d = withNonProductionDefaults(c);
     if (c.STORAGE === 'postgres') req(!!c.DATABASE_URL, 'DATABASE_URL', 'required when STORAGE=postgres');
     if (prod) {
       req(c.STORAGE === 'postgres', 'STORAGE', 'production requires STORAGE=postgres');
@@ -656,10 +756,10 @@ const schema = z
       // Own origin: scripts of the public website (widgets, analytics, any XSS) must not reach /cuenta.
       if (c.ACCOUNT_PORTAL_ORIGIN) {
         const portal = c.ACCOUNT_PORTAL_ORIGIN;
-        const pattern = c.WEB_ALLOWED_ORIGIN_PATTERN ? new RegExp(c.WEB_ALLOWED_ORIGIN_PATTERN) : null;
+        const pattern = d.WEB_ALLOWED_ORIGIN_PATTERN ? new RegExp(d.WEB_ALLOWED_ORIGIN_PATTERN) : null;
         req(
-          portal !== new URL(c.PUBLIC_WEB_BASE_URL).origin &&
-            !c.WEB_ALLOWED_ORIGINS.includes(portal) &&
+          portal !== new URL(d.PUBLIC_WEB_BASE_URL).origin &&
+            !d.WEB_ALLOWED_ORIGINS.includes(portal) &&
             !(pattern?.test(portal) ?? false),
           'ACCOUNT_PORTAL_ORIGIN',
           'must be its own origin (not the public website or a widget origin)',
@@ -714,25 +814,25 @@ const schema = z
         req(c[k] !== undefined, k, 'required when OT_RC_ENABLED=true in production');
     }
     req(
-      c.OT_RC_MAX_ORDER_USD <= c.OT_RC_MAX_DAY_USD,
+      d.OT_RC_MAX_ORDER_USD <= d.OT_RC_MAX_DAY_USD,
       'OT_RC_MAX_ORDER_USD',
       'must not exceed OT_RC_MAX_DAY_USD',
     );
     req(
-      c.OT_RC_MAX_ORDER_USD <= c.OT_RC_LIMITS_CEILING_ORDER_USD,
+      d.OT_RC_MAX_ORDER_USD <= d.OT_RC_LIMITS_CEILING_ORDER_USD,
       'OT_RC_MAX_ORDER_USD',
       'must not exceed OT_RC_LIMITS_CEILING_ORDER_USD',
     );
     req(
-      c.OT_RC_MAX_DAY_USD <= c.OT_RC_LIMITS_CEILING_DAY_USD,
+      d.OT_RC_MAX_DAY_USD <= d.OT_RC_LIMITS_CEILING_DAY_USD,
       'OT_RC_MAX_DAY_USD',
       'must not exceed OT_RC_LIMITS_CEILING_DAY_USD',
     );
     const rateNum = (v: string) => Number(v);
     req(rateNum(c.OT_RC_FX_MIN) < rateNum(c.OT_RC_FX_MAX), 'OT_RC_FX_MIN', 'must be lower than OT_RC_FX_MAX');
     req(
-      rateNum(c.OT_RC_FX_USD_BOB_FALLBACK) >= rateNum(c.OT_RC_FX_MIN) &&
-        rateNum(c.OT_RC_FX_USD_BOB_FALLBACK) <= rateNum(c.OT_RC_FX_MAX),
+      rateNum(d.OT_RC_FX_USD_BOB_FALLBACK) >= rateNum(c.OT_RC_FX_MIN) &&
+        rateNum(d.OT_RC_FX_USD_BOB_FALLBACK) <= rateNum(c.OT_RC_FX_MAX),
       'OT_RC_FX_USD_BOB_FALLBACK',
       'must be within OT_RC_FX_MIN..OT_RC_FX_MAX',
     );
@@ -754,7 +854,8 @@ const schema = z
         'EMBEDDINGS_DIM',
         'the pgvector column is vector(256); add a migration to change it',
       );
-  });
+  })
+  .transform(withNonProductionDefaults);
 
 export type Config = z.infer<typeof schema>;
 

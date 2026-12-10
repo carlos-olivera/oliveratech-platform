@@ -16,13 +16,16 @@ const SCAN_LIMIT = 200;
 export interface ReleaseResult {
   status: 'ok' | 'rc_unavailable';
   dry_run: boolean;
-  /** Currency of every amount below (the RC account currency, e.g. BOB). */
+  /** Currency of every amount below (the reseller provider account currency, e.g. BOB). */
   currency: string;
   /** Refs only (order ids), never customer data. */
   activated: Array<{ ref: string; required: string; rc_order_id: string | null }>;
-  /** Claimed but the RC order failed (board task created; humans check RC before any retry). */
+  /**
+   * Claimed but the reseller provider order failed (board task created; humans check the reseller provider
+   * before any retry).
+   */
   failed: Array<{ ref: string; reason: string }>;
-  /** Moved to human review (over the per-order cap, or an RC order was already attempted). */
+  /** Moved to human review (over the per-order cap, or a reseller provider order was already attempted). */
   held: Array<{ ref: string; reason: string }>;
   /** Still awaiting balance, FIFO; `blocked` when something other than the balance stops them. */
   remaining: Array<{ ref: string; required: string; blocked?: 'data_not_confirmed' | 'day_cap' }>;
@@ -37,7 +40,7 @@ export interface ReleaseResult {
  * reconciliation view. The release re-reads the REAL balance, locks the waiting orders (FIFO by payment
  * time, FOR UPDATE SKIP LOCKED) and activates them through the idempotent activation path while the
  * balance and the caps allow. Concurrent runs cannot double-activate: claims are serialized on the
- * balance-state row and each order has a unique RC attempt row.
+ * balance-state row and each order has a unique reseller provider attempt row.
  */
 export class RcReleaseService {
   constructor(
@@ -278,7 +281,10 @@ export class RcReleaseService {
     return { notified };
   }
 
-  /** Finance read: live balance vs reservations, awaiting orders, RC ledger totals and the caps in force. */
+  /**
+   * Finance read: live balance vs reservations, awaiting orders, reseller provider ledger totals and the caps
+   * in force.
+   */
   async reconcile() {
     const limits = await this.rc.limits.effective();
     const snap = await this.rc.snapshot();
@@ -311,8 +317,8 @@ export class RcReleaseService {
         day_cap: dec(limits.caps.maxDayMinor),
       },
       notice:
-        `Amounts in ${this.rc.currency} (RC account currency) computed by code; caps are USD converted at fx_rate. ` +
-        'rc_debit = amount RC reported (or the estimated cost when it reports none); reconcile against the RC ' +
+        `Amounts in ${this.rc.currency} (reseller provider account currency) computed by code; caps are USD converted at fx_rate. ` +
+        'rc_debit = amount the reseller provider reported (or the estimated cost when it reports none); reconcile against the reseller provider ' +
         'statement. Top-ups and refunds are done by humans outside the system.',
     };
   }

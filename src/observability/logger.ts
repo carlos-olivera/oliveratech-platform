@@ -20,7 +20,8 @@ const SENSITIVE_KEY_PARTS = [
   'apikey',
   'api_key',
   'api-key',
-  // reseller provider reseller id (auth-userid), finance webhook HMAC values, the RC forward proxy URL.
+  // Reseller provider account id (auth-userid), finance webhook HMAC values, the reseller provider forward
+  // proxy URL.
   'userid',
   'hmac',
   'proxy',
@@ -72,7 +73,7 @@ const SAFE_KEYS = new Set([
 ]);
 
 const PATTERNS: Array<[RegExp, string]> = [
-  // reseller provider-style credentials in query strings / form bodies: api-key=…, auth-userid=…
+  // Reseller-provider-style credentials in query strings / form bodies: api-key=…, auth-userid=…
   [/\b(api-key|auth-userid)=[^&\s"']+/gi, '$1=[REDACTED]'],
   // Credentials embedded in connection strings: scheme://user:password@host
   [/\b([a-z][a-z0-9+.-]*:\/\/)[^:/@\s]+:[^@\s]+@/gi, '$1[REDACTED_CREDENTIALS]@'],

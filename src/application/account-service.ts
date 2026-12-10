@@ -734,7 +734,7 @@ export class AccountService {
         (s) => s.status !== 'cancelled',
       );
       const vendorRefs = vendorOrderRefs(subs);
-      refs.action = 'cancel_at_vendor_reseller-provider_then_subscription_cancel_then_erase_subject';
+      refs.action = 'cancel_at_vendor_reseller_provider_then_subscription_cancel_then_erase_subject';
       if (subs.length) refs.subscriptionIds = subs.map((s) => s.id).join(',');
       if (vendorRefs.length) refs.vendorOrderRefs = vendorRefs.join(',');
     }

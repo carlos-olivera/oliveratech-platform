@@ -26,10 +26,15 @@ import { availableOf, type BalanceSnapshot, RcAlerts } from './rc-alerts.js';
 import { RcLimitsService } from './rc-limits-service.js';
 
 const ACTOR = 'system:rc-balance';
-/** Board-task reason / error code: RC auto-renew reported ON for an order placed with auto-renew=false. */
+/**
+ * Board-task reason / error code: reseller provider auto-renew reported ON for an order placed with
+ * auto-renew=false.
+ */
 export const RC_AUTORENEW_ON = 'rc_autorenew_on';
 
-/** Figures computed before the quote transaction (the RC balance is read outside any DB lock). */
+/**
+ * Figures computed before the quote transaction (the reseller provider balance is read outside any DB lock).
+ */
 export type RcQuotePrep =
   | { kind: 'cost_unknown' }
   | {
@@ -50,10 +55,10 @@ export type ActivationClaim =
   { kind: 'claimed'; order: Order; balanceBeforeMinor: number } | { kind: 'not_claimed'; order: Order };
 
 /**
- * reseller provider balance gate (OT_RC_ENABLED=true only). Decides at quote time whether an order is covered
- * by the available RC balance (reservation) or must be sold with the pending-balance notice; claims
- * activations race-safely (DB lock on the balance-state row + in-process serialization), writes the RC
- * ledger and raises finance alerts. Never moves money and never takes amounts from agents.
+ * Reseller provider balance gate (OT_RC_ENABLED=true only). Decides at quote time whether an order is covered
+ * by the available reseller provider balance (reservation) or must be sold with the pending-balance notice;
+ * claims activations race-safely (DB lock on the balance-state row + in-process serialization), writes the
+ * reseller provider ledger and raises finance alerts. Never moves money and never takes amounts from agents.
  */
 export class RcBalanceService {
   readonly alerts: RcAlerts;
@@ -76,7 +81,7 @@ export class RcBalanceService {
     return this.settings.accountCurrency;
   }
 
-  /** OT_RC_LOW_BALANCE, else 2 × 12 months of ws-standard, else USD 100 at the current rate. */
+  /** OT_RC_LOW_BALANCE, else derived (2 × 12 months of ws-standard, else a USD fallback at the current rate). */
   lowThresholdMinor(): number {
     return (
       this.settings.lowBalanceMinor ??
@@ -104,7 +109,7 @@ export class RcBalanceService {
   }
 
   /**
-   * Live RC balance in account-currency minor units, or null when unreadable (logged as
+   * Live reseller provider balance in account-currency minor units, or null when unreadable (logged as
    * rc_balance_unavailable). A balance in another currency than OT_RC_ACCOUNT_CURRENCY is never compared:
    * it fails closed as unavailable (`rc_currency_mismatch`).
    */
@@ -213,9 +218,10 @@ export class RcBalanceService {
   }
 
   /**
-   * RC reported auto-renew ON although we sent auto-renew=false: the board task is already recorded (per
-   * order, in the provisioning transaction); finance e-mail + `rc.order.autorenew_on` webhook at most once
-   * per alert interval. Nothing calls RC to change it (no verified endpoint): humans turn it off at RC.
+   * The reseller provider reported auto-renew ON although we sent auto-renew=false: the board task is already
+   * recorded (per order, in the provisioning transaction); finance e-mail + `rc.order.autorenew_on` webhook
+   * at most once per alert interval. Nothing calls the reseller provider to change it (no verified endpoint):
+   * humans turn it off at the reseller provider.
    */
   raiseAutoRenewOn(order: Order, rcOrderId: string): void {
     this.ctx.logger.error('reseller provider reported auto-renew ON for a new order', {
@@ -274,8 +280,9 @@ export class RcBalanceService {
 
   /**
    * Inside the quote transaction (callers wrap it in `serialize`). Over a USD cap → human review; covered
-   * by the available balance (RC balance − active reservations) → reservation until the quote/QR expires;
-   * otherwise (or balance unreadable: fail closed) → pending_balance with the customer notice.
+   * by the available balance (reseller provider balance − active reservations) → reservation until the
+   * quote/QR expires; otherwise (or balance unreadable: fail closed) → pending_balance with the customer
+   * notice.
    */
   async decideAtQuote(tx: Repos, order: Order, quote: Quote, prep: RcQuotePrep): Promise<RcQuoteDecision> {
     if (prep.kind === 'cost_unknown') return { kind: 'cap', reason: 'rc_cost_unknown' };
@@ -678,7 +685,10 @@ export class RcBalanceService {
     return held;
   }
 
-  /** Inside the provisioning finalize transaction: reservation consumed/released and the RC ledger. */
+  /**
+   * Inside the provisioning finalize transaction: reservation consumed/released and the reseller provider
+   * ledger.
+   */
   async onProvisionedIn(
     tx: Repos,
     order: Order,
@@ -745,8 +755,8 @@ export class RcBalanceService {
   }
 
   /**
-   * Post-commit after an RC call: auto-renew anomaly alert, balance snapshot row and the low-balance check.
-   * Never throws.
+   * Post-commit after a reseller provider call: auto-renew anomaly alert, balance snapshot row and the
+   * low-balance check. Never throws.
    */
   async afterProvisioned(
     order: Order,
@@ -828,6 +838,6 @@ export class RcBalanceService {
 }
 
 export function requireRc(rc: RcBalanceService | null): RcBalanceService {
-  if (!rc) throw notFound('reseller provider balance gate (OT_RC_ENABLED=false)');
+  if (!rc) throw notFound('Reseller provider balance gate (OT_RC_ENABLED=false)');
   return rc;
 }

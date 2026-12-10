@@ -368,8 +368,8 @@ describe('GET /public/web-agent/status', () => {
         webhookMaxBodyBytes: 8 * 1024,
         webhookPath: '/webhooks/payments/kaia-pay',
         publicStatus: {
-          allowedOrigins: ['https://www.oliveratech.com', 'https://oliveratech.com'],
-          originPattern: /^https:\/\/[a-z0-9-]+\.oliveratech\.pages\.dev$/,
+          allowedOrigins: ['https://www.example.com', 'https://example.com'],
+          originPattern: /^https:\/\/[a-z0-9-]+\.example\.pages\.dev$/,
           ratePerMinute: opts.rate ?? 100,
           trustProxy: false,
         },
@@ -384,9 +384,9 @@ describe('GET /public/web-agent/status', () => {
   it('returns availability and limits only, no-store, with CORS for allowed origins', async () => {
     const { base, close } = await start();
     try {
-      const res = await fetch(`${base}?sid=${SID}`, { headers: { origin: 'https://www.oliveratech.com' } });
+      const res = await fetch(`${base}?sid=${SID}`, { headers: { origin: 'https://www.example.com' } });
       expect(res.status).toBe(200);
-      expect(res.headers.get('access-control-allow-origin')).toBe('https://www.oliveratech.com');
+      expect(res.headers.get('access-control-allow-origin')).toBe('https://www.example.com');
       expect(res.headers.get('cache-control')).toBe('no-store');
       expect(await res.json()).toEqual({
         chat_enabled: true,
@@ -404,11 +404,9 @@ describe('GET /public/web-agent/status', () => {
         voice_calls_today: 0,
       });
       const preview = await fetch(`${base}?sid=${SID}`, {
-        headers: { origin: 'https://feature-x.oliveratech.pages.dev' },
+        headers: { origin: 'https://feature-x.example.pages.dev' },
       });
-      expect(preview.headers.get('access-control-allow-origin')).toBe(
-        'https://feature-x.oliveratech.pages.dev',
-      );
+      expect(preview.headers.get('access-control-allow-origin')).toBe('https://feature-x.example.pages.dev');
       // No Origin (server-to-server): served without CORS headers.
       const plain = await fetch(`${base}?sid=${SID}`);
       expect(plain.status).toBe(200);
@@ -423,15 +421,15 @@ describe('GET /public/web-agent/status', () => {
     try {
       for (const origin of [
         'https://evil.example.test',
-        'http://www.oliveratech.com',
-        'https://x.oliveratech.pages.dev.evil.test',
-        'https://a.b.oliveratech.pages.dev',
+        'http://www.example.com',
+        'https://x.example.pages.dev.evil.test',
+        'https://a.b.example.pages.dev',
       ]) {
         const r = await fetch(`${base}?sid=${SID}`, { headers: { origin } });
         expect({ origin, status: r.status }).toEqual({ origin, status: 403 });
         expect(r.headers.get('access-control-allow-origin')).toBeNull();
       }
-      const pre = await fetch(base, { method: 'OPTIONS', headers: { origin: 'https://oliveratech.com' } });
+      const pre = await fetch(base, { method: 'OPTIONS', headers: { origin: 'https://example.com' } });
       expect(pre.status).toBe(204);
       expect(pre.headers.get('access-control-allow-methods')).toBe('GET, OPTIONS');
       expect(

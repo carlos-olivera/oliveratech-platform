@@ -78,8 +78,8 @@ body with a timestamp tolerance and deduplicate by `X-OT-Delivery`. The finance 
 Bearer token is compared in constant time and the route is rate-limited per IP. The caps/FX admin endpoints
 `GET/POST /admin/rc/limits` and `GET/POST /admin/rc/fx-rate` exist only with `OT_RC_ENABLED=true` and their own
 `OT_RC_LIMITS_ADMIN_TOKEN` (never the release token, and vice versa); same constant-time check and per-IP rate
-limit before authentication, strict bodies, audited changes bounded by env ceilings. reseller provider credentials are never
-logged (the RC balance read carries them in the query string: put only a CONNECT-tunnelling egress proxy in
+limit before authentication, strict bodies, audited changes bounded by env ceilings. Reseller provider credentials are never
+logged (the reseller provider balance read carries them in the query string: put only a CONNECT-tunnelling egress proxy in
 front). See [docs/reseller-provider-balance.md](docs/reseller-provider-balance.md).
 
 ## Customer portal ("Mi cuenta")

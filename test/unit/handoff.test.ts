@@ -66,7 +66,7 @@ describe('handoff tokens (domain)', () => {
 
   it('summary text drops earlier handoff links, redacts contact data and is capped at 300 chars', () => {
     const t = summarizeText(
-      `mira https://www.oliveratech.com/?h=${'A'.repeat(43)} y escríbeme a cliente@example.com o al +00 000 0000 000`,
+      `mira https://www.example.com/?h=${'A'.repeat(43)} y escríbeme a cliente@example.com o al +00 000 0000 000`,
     );
     expect(t).toContain('[enlace]');
     expect(t).not.toContain('AAAA');
@@ -82,7 +82,7 @@ describe('create_handoff_link', () => {
     const { leadId, threadId } = await waConversation(h);
     const r = await issue(h, threadId);
     expect(r.handoff_id).toMatch(/^hof_/);
-    expect(r.url).toMatch(/^https:\/\/www\.oliveratech\.com\/\?h=[A-Za-z0-9_-]{43}$/);
+    expect(r.url).toMatch(/^https:\/\/www\.example\.com\/\?h=[A-Za-z0-9_-]{43}$/);
     expect(r.expires_at).toBe(new Date(h.clock.now().getTime() + 24 * 3_600_000).toISOString());
     const token = tokenOf(r.url);
     const stored = await h.repos.handoffs.get(r.handoff_id);
