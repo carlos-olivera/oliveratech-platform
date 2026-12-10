@@ -41,7 +41,13 @@ const proxied: Array<{ kind: 'connect' | 'forward'; target: string; auth: string
 const rcServer = createServer((req, res) => {
   rcHits.push(req.url ?? '');
   res.writeHead(200, { 'content-type': 'application/json' });
-  res.end(JSON.stringify({ sellingcurrencybalance: '42.00', lockedbalance: '0' }));
+  res.end(
+    JSON.stringify({
+      sellingcurrencysymbol: 'BOB',
+      sellingcurrencybalance: 42.0,
+      sellingcurrencylockedbalance: 0.0,
+    }),
+  );
 });
 const proxyServer = createServer((req, res) => {
   // Absolute-form request (plain-HTTP proxying).
@@ -98,7 +104,7 @@ describe('reseller provider forward proxy (OT_RC_PROXY_URL)', () => {
     const { lines, logger } = recordingLogger();
     const c = client({ proxyUrl: proxyUrl(), requireProxy: true, logger });
     expect(c.usesProxy).toBe(true);
-    expect(await c.getBalance()).toEqual({ availableUsdMinor: 4200 });
+    expect(await c.getBalance()).toEqual({ availableMinor: 4200, currency: 'BOB' });
     expect(proxied).toHaveLength(1);
     expect(proxied[0]?.target).toContain(`127.0.0.1:${rcPort}`);
     expect(proxied[0]?.auth).toBe(`Basic ${Buffer.from(`${PROXY_USER}:${PROXY_PASS}`).toString('base64')}`);
@@ -153,11 +159,11 @@ describe('reseller provider forward proxy (OT_RC_PROXY_URL)', () => {
       occurred_at: new Date().toISOString(),
       order: null,
       balance: {
-        rc_balance_usd: null,
-        reserved_usd: '0.00',
-        available_usd: null,
-        shortfall_usd: null,
-        low_threshold_usd: '48.00',
+        rc_balance: null,
+        reserved: '0.00',
+        available: null,
+        shortfall: null,
+        low_threshold: '48.00',
       },
       billing_name: null,
     });
@@ -183,7 +189,15 @@ describe('reseller provider forward proxy (OT_RC_PROXY_URL)', () => {
     const inits: Array<RequestInit & { dispatcher?: unknown }> = [];
     const spy = (async (_u: string | URL, init?: RequestInit) => {
       inits.push((init ?? {}) as RequestInit & { dispatcher?: unknown });
-      return new Response(JSON.stringify({ availablebalance: '1.00', entityid: '9' }), { status: 200 });
+      return new Response(
+        JSON.stringify({
+          sellingcurrencysymbol: 'BOB',
+          sellingcurrencybalance: '1.00',
+          sellingcurrencylockedbalance: 0,
+          entityid: '9',
+        }),
+        { status: 200 },
+      );
     }) as typeof fetch;
     const c = client({ proxyUrl: proxyUrl(), fetchImpl: spy });
     await c.getBalance();
@@ -199,7 +213,7 @@ describe('reseller provider forward proxy (OT_RC_PROXY_URL)', () => {
     expect(inits[1]?.dispatcher).toBe(inits[0]?.dispatcher);
     // Non-production direct path (no proxy): plain request, no dispatcher.
     const direct = client({ fetchImpl: spy });
-    expect(await direct.getBalance()).toEqual({ availableUsdMinor: 100 });
+    expect(await direct.getBalance()).toEqual({ availableMinor: 100, currency: 'BOB' });
     expect(inits[2]).not.toHaveProperty('dispatcher');
   });
 
