@@ -1,27 +1,39 @@
 import { randomUUID } from 'node:crypto';
 import type { Order } from '../domain/model.js';
 import {
+  accountToUsdMinorFloor,
+  dec,
   type FinanceWebhookEvent,
+  type FinanceWebhookFx,
+  type FinanceWebhookLimits,
   type FinanceWebhookPayload,
   type RcOrderGate,
-  usd,
 } from '../domain/rc-balance.js';
 import { accountsOf, type AppContext, type RcSettings } from './context.js';
 
-/** Balance figures at the time of an alert (USD minor; balance null = unreadable). */
+/** Balance figures at the time of an alert (account-currency minor; balance null = unreadable). */
 export interface BalanceSnapshot {
-  balanceUsdMinor: number | null;
-  reservedUsdMinor: number;
+  balanceMinor: number | null;
+  reservedMinor: number;
 }
 
 export const availableOf = (s: BalanceSnapshot): number | null =>
-  s.balanceUsdMinor === null ? null : s.balanceUsdMinor - s.reservedUsdMinor;
+  s.balanceMinor === null ? null : s.balanceMinor - s.reservedMinor;
+
+/** Dynamic figures the alerts need (they follow the stored FX rate). */
+export interface RcAlertHooks {
+  /** Low-balance threshold in account-currency minor units. */
+  lowThresholdMinor(): number;
+  /** Current USD→account rate (micros), for the USD equivalents shown in e-mails. */
+  usdRateMicros(): bigint;
+}
 
 /**
  * Finance alerts: e-mail to OT_FINANCE_ALERT_EMAIL (existing Resend notices sender) and the signed finance
  * webhook. Never on the money path: callers fire them after commit through `track`, failures are logged by
- * delivery id and never thrown. Content: order ref, SKU, quantity, term, USD figures and the razón social
- * only — never NIT, customer e-mail or phone.
+ * delivery id and never thrown. Content: order ref, SKU, quantity, term, amounts in the RC account currency
+ * (with the USD equivalent in e-mails) and the razón social only — never NIT, customer e-mail, phone or
+ * any secret.
  */
 export class RcAlerts {
   private readonly pending = new Set<Promise<unknown>>();
@@ -29,6 +41,7 @@ export class RcAlerts {
   constructor(
     private readonly ctx: AppContext,
     private readonly rc: RcSettings,
+    private readonly hooks: RcAlertHooks,
   ) {}
 
   /** Runs `fn` detached; errors are logged. `flush()` waits for everything started so far. */
@@ -43,36 +56,44 @@ export class RcAlerts {
     while (this.pending.size > 0) await Promise.allSettled([...this.pending]);
   }
 
+  /** `BOB 2.10 (≈ USD 0.17)`; plain `USD 2.10` for a USD account. */
+  money(minor: number): string {
+    const cur = this.rc.accountCurrency;
+    if (cur === 'USD') return `USD ${dec(minor)}`;
+    return `${cur} ${dec(minor)} (≈ USD ${dec(accountToUsdMinorFloor(minor, this.hooks.usdRateMicros()))})`;
+  }
+
   private payload(
     event: FinanceWebhookEvent,
     snap: BalanceSnapshot,
     order: { order: Order; gate: RcOrderGate } | null,
     billingName: string | null,
-    shortfallUsdMinor: number | null,
+    shortfallMinor: number | null,
   ): FinanceWebhookPayload {
     const available = availableOf(snap);
     return {
       event,
       delivery_id: randomUUID(),
       occurred_at: this.ctx.clock.now().toISOString(),
+      currency: this.rc.accountCurrency,
       order: order
         ? {
             ref: order.order.id,
             sku: order.order.sku,
             quantity: order.order.quantity,
             term_months: order.order.termMonths,
-            required_usd: usd(order.gate.requiredUsdMinor),
+            required: dec(order.gate.requiredMinor),
             cost_source: order.gate.costSource,
             paid_at: order.gate.paidAt?.toISOString() ?? null,
             sla_due_at: order.gate.slaDueAt?.toISOString() ?? null,
           }
         : null,
       balance: {
-        rc_balance_usd: snap.balanceUsdMinor === null ? null : usd(snap.balanceUsdMinor),
-        reserved_usd: usd(snap.reservedUsdMinor),
-        available_usd: available === null ? null : usd(available),
-        shortfall_usd: shortfallUsdMinor === null ? null : usd(Math.max(0, shortfallUsdMinor)),
-        low_threshold_usd: usd(this.rc.lowBalanceUsdMinor),
+        rc_balance: snap.balanceMinor === null ? null : dec(snap.balanceMinor),
+        reserved: dec(snap.reservedMinor),
+        available: available === null ? null : dec(available),
+        shortfall: shortfallMinor === null ? null : dec(Math.max(0, shortfallMinor)),
+        low_threshold: dec(this.hooks.lowThresholdMinor()),
       },
       billing_name: billingName,
     };
@@ -109,17 +130,17 @@ export class RcAlerts {
 
   private orderLines(order: Order, gate: RcOrderGate, snap: BalanceSnapshot, billingName: string | null) {
     const available = availableOf(snap);
-    const shortfall = available === null ? gate.requiredUsdMinor : gate.requiredUsdMinor - available;
+    const shortfall = available === null ? gate.requiredMinor : gate.requiredMinor - available;
     return [
       `Pedido: ${order.id}`,
       `Plan: ${order.sku}`,
       `Cantidad: ${order.quantity}`,
       `Plazo: ${order.termMonths ?? '-'} meses`,
-      `Costo requerido (incluye margen): USD ${usd(gate.requiredUsdMinor)} (${gate.costSource})`,
-      `Saldo RC actual: ${snap.balanceUsdMinor === null ? 'no disponible' : `USD ${usd(snap.balanceUsdMinor)}`}`,
-      `Reservado: USD ${usd(snap.reservedUsdMinor)}`,
-      `Disponible: ${available === null ? 'no disponible' : `USD ${usd(available)}`}`,
-      `Faltante: USD ${usd(Math.max(0, shortfall))}`,
+      `Costo requerido (incluye margen): ${this.money(gate.requiredMinor)} (${gate.costSource})`,
+      `Saldo RC actual: ${snap.balanceMinor === null ? 'no disponible' : this.money(snap.balanceMinor)}`,
+      `Reservado: ${this.money(snap.reservedMinor)}`,
+      `Disponible: ${available === null ? 'no disponible' : this.money(available)}`,
+      `Faltante: ${this.money(Math.max(0, shortfall))}`,
       `Razón social: ${billingName ?? '(pendiente)'}`,
       `Pagado: ${gate.paidAt?.toISOString() ?? '-'}`,
       `SLA de activación: ${gate.slaDueAt?.toISOString() ?? '-'}`,
@@ -128,7 +149,7 @@ export class RcAlerts {
 
   async awaitingBalance(order: Order, gate: RcOrderGate, snap: BalanceSnapshot, billingName: string | null) {
     const available = availableOf(snap);
-    const shortfall = available === null ? gate.requiredUsdMinor : gate.requiredUsdMinor - available;
+    const shortfall = available === null ? gate.requiredMinor : gate.requiredMinor - available;
     await Promise.all([
       this.financeEmail('rc_awaiting_balance', `[RC] Pedido pagado en espera de saldo: ${order.id}`, [
         'Un pedido pagado espera saldo en ResellerClub para activarse.',
@@ -146,7 +167,7 @@ export class RcAlerts {
 
   async slaBreached(order: Order, gate: RcOrderGate, snap: BalanceSnapshot, billingName: string | null) {
     const available = availableOf(snap);
-    const shortfall = available === null ? gate.requiredUsdMinor : gate.requiredUsdMinor - available;
+    const shortfall = available === null ? gate.requiredMinor : gate.requiredMinor - available;
     await Promise.all([
       this.financeEmail('rc_sla_breached', `[RC] SLA de activación vencido: ${order.id}`, [
         'Un pedido pagado superó el plazo de activación prometido al cliente.',
@@ -165,24 +186,19 @@ export class RcAlerts {
 
   async balanceLow(snap: BalanceSnapshot) {
     const available = availableOf(snap);
+    const threshold = this.hooks.lowThresholdMinor();
     await Promise.all([
       this.financeEmail('rc_balance_low', '[RC] Saldo bajo en ResellerClub', [
         'El saldo disponible en ResellerClub bajó del umbral.',
         '',
-        `Saldo RC actual: ${snap.balanceUsdMinor === null ? 'no disponible' : `USD ${usd(snap.balanceUsdMinor)}`}`,
-        `Reservado: USD ${usd(snap.reservedUsdMinor)}`,
-        `Disponible: ${available === null ? 'no disponible' : `USD ${usd(available)}`}`,
-        `Umbral: USD ${usd(this.rc.lowBalanceUsdMinor)}`,
+        `Saldo RC actual: ${snap.balanceMinor === null ? 'no disponible' : this.money(snap.balanceMinor)}`,
+        `Reservado: ${this.money(snap.reservedMinor)}`,
+        `Disponible: ${available === null ? 'no disponible' : this.money(available)}`,
+        `Umbral: ${this.money(threshold)}`,
       ]),
       this.webhook(
         'rc.balance.low',
-        this.payload(
-          'rc.balance.low',
-          snap,
-          null,
-          null,
-          available === null ? null : this.rc.lowBalanceUsdMinor - available,
-        ),
+        this.payload('rc.balance.low', snap, null, null, available === null ? null : threshold - available),
       ),
     ]);
   }
@@ -195,17 +211,97 @@ export class RcAlerts {
         'No se hace ninguna llamada directa. Los pedidos nuevos quedan en espera de saldo (pending_balance /',
         'awaiting_balance) hasta que se configure el proxy y se ejecute la liberación.',
         '',
-        `Reservado: USD ${usd(snap.reservedUsdMinor)}`,
+        `Reservado: ${this.money(snap.reservedMinor)}`,
         'Código: rc_proxy_not_configured',
       ]),
       this.webhook('rc.proxy.missing', this.payload('rc.proxy.missing', snap, null, null, null)),
     ]);
   }
 
-  async releaseCompleted(snap: BalanceSnapshot, shortfallUsdMinor: number) {
+  async releaseCompleted(snap: BalanceSnapshot, shortfallMinor: number) {
     await this.webhook(
       'rc.release.completed',
-      this.payload('rc.release.completed', snap, null, null, shortfallUsdMinor),
+      this.payload('rc.release.completed', snap, null, null, shortfallMinor),
     );
+  }
+
+  // ---------------------------------------------------------------- caps and FX changes
+
+  /** Caps changed (admin endpoint / CLI) or a temporary raise expired and was reverted. */
+  async limitsChanged(limits: FinanceWebhookLimits, reservedMinor: number) {
+    const reverted = limits.kind === 'limits_revert_expired';
+    const event: FinanceWebhookEvent = reverted ? 'rc.limits.reverted' : 'rc.limits.changed';
+    const cur = this.rc.accountCurrency;
+    const until = (v: string | null) => (v ? ` (temporal hasta ${v})` : '');
+    await Promise.all([
+      this.financeEmail(
+        reverted ? 'rc_limits_reverted' : 'rc_limits_changed',
+        reverted
+          ? '[RC] Venció el aumento temporal de topes: se restauraron los anteriores'
+          : '[RC] Topes de compra automática modificados',
+        [
+          reverted
+            ? 'Un aumento temporal de los topes de compra en ResellerClub venció; rigen otra vez los permanentes.'
+            : 'Se modificaron los topes de compra automática en ResellerClub (definidos en USD).',
+          '',
+          `Tope por pedido: USD ${limits.old.max_order_usd} → USD ${limits.new.max_order_usd}`,
+          `Tope por día: USD ${limits.old.max_day_usd} → USD ${limits.new.max_day_usd}${until(limits.new.effective_until)}`,
+          `Equivalente con el tipo de cambio ${limits.fx_rate}: ${cur} ${limits.order_cap} por pedido, ${cur} ${limits.day_cap} por día`,
+          `Pedido por: ${limits.requested_by}`,
+          `Motivo: ${limits.reason}`,
+          `Request id: ${limits.request_id}`,
+          `Origen: ${limits.actor}`,
+          '',
+          'Para revertir: POST /admin/rc/limits con los valores anteriores (o pnpm rc:limits set).',
+        ],
+      ),
+      this.webhook(event, {
+        ...this.payload(event, { balanceMinor: null, reservedMinor }, null, null, null),
+        limits,
+      }),
+    ]);
+  }
+
+  async fxChanged(fx: FinanceWebhookFx, reservedMinor: number) {
+    await Promise.all([
+      this.financeEmail(
+        'rc_fx_rate_changed',
+        `[RC] Tipo de cambio ${fx.pair} actualizado: ${fx.old_rate} → ${fx.rate}`,
+        [
+          `Se actualizó el tipo de cambio ${fx.pair} usado para convertir los topes (USD) a la moneda de la cuenta RC.`,
+          '',
+          `Tipo de cambio: ${fx.old_rate ?? '-'} → ${fx.rate} (${fx.change_pct ?? '-'} %)${fx.forced ? ' — FORZADO (fuera de ±10 %)' : ''}`,
+          `Fuente: ${fx.source_url ?? '-'}`,
+          `Fecha del tipo de cambio: ${fx.rate_date ?? '-'}`,
+          `Pedido por: ${fx.requested_by ?? '-'}`,
+          `Motivo: ${fx.reason ?? '-'}`,
+          `Request id: ${fx.request_id ?? '-'}`,
+          `Origen: ${fx.actor ?? '-'}`,
+        ],
+      ),
+      this.webhook('rc.fx_rate.changed', {
+        ...this.payload('rc.fx_rate.changed', { balanceMinor: null, reservedMinor }, null, null, null),
+        fx,
+      }),
+    ]);
+  }
+
+  /** The stored rate is older than 72 h: it still applies (sales continue), finance should refresh it. */
+  async fxStale(fx: FinanceWebhookFx, reservedMinor: number) {
+    await Promise.all([
+      this.financeEmail('rc_fx_rate_stale', `[RC] Tipo de cambio ${fx.pair} desactualizado`, [
+        `El tipo de cambio ${fx.pair} guardado tiene más de 72 horas. Se sigue usando (las ventas continúan),`,
+        'pero hay que actualizarlo con la cotización oficial del BCB (runbook docs/runbooks/cambiar-limites-rc.md).',
+        '',
+        `Tipo de cambio: ${fx.rate}`,
+        `Fecha del tipo de cambio: ${fx.rate_date ?? '-'}`,
+        `Última actualización: ${fx.updated_at ?? '-'} (${fx.age_hours ?? '-'} h)`,
+        `Fuente: ${fx.source_url ?? '-'}`,
+      ]),
+      this.webhook('rc.fx_rate.stale', {
+        ...this.payload('rc.fx_rate.stale', { balanceMinor: null, reservedMinor }, null, null, null),
+        fx,
+      }),
+    ]);
   }
 }

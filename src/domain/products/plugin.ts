@@ -44,8 +44,8 @@ export type ProvisioningOutcome =
   | {
       status: 'succeeded';
       externalRef: string;
-      /** Amount the wholesaler reported debiting (USD minor), when it reports one. */
-      vendorDebitUsdMinor?: number;
+      /** Amount the wholesaler reported debiting (RC account-currency minor units), when it reports one. */
+      vendorDebitMinor?: number;
     }
   | { status: 'failed'; reason: string };
 

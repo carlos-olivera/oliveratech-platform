@@ -33,6 +33,13 @@ import type {
   Subscription,
 } from '../../domain/accounts.js';
 import type { RcLedgerEntry, RcOrderGate, RcReservation } from '../../domain/rc-balance.js';
+import {
+  type RcAdminAuditEntry,
+  type RcFxRateRow,
+  type RcLimitsRow,
+  parseRateMicros6,
+  rateToFixed6,
+} from '../../domain/rc-limits.js';
 import type { Repos, TransactionRunner } from '../../ports/repositories.js';
 import type { Queryable } from './db.js';
 
@@ -210,8 +217,9 @@ const toWebConversation = (r: Row): WebConversationRecord => ({
 const toGate = (r: Row): RcOrderGate => ({
   orderId: r.order_id,
   mode: r.mode,
-  costUsdMinor: num(r.cost_usd_minor),
-  requiredUsdMinor: num(r.required_usd_minor),
+  currency: r.currency,
+  costMinor: num(r.cost_minor),
+  requiredMinor: num(r.required_minor),
   costSource: r.cost_source,
   eta: r.eta,
   noticeAcceptedAt: dn(r.notice_accepted_at),
@@ -228,7 +236,7 @@ const toGate = (r: Row): RcOrderGate => ({
 const toReservation = (r: Row): RcReservation => ({
   id: r.id,
   orderId: r.order_id,
-  amountUsdMinor: num(r.amount_usd_minor),
+  amountMinor: num(r.amount_minor),
   status: r.status,
   expiresAt: dn(r.expires_at),
   createdAt: d(r.created_at),
@@ -240,10 +248,11 @@ const toRcLedger = (r: Row): RcLedgerEntry => ({
   id: r.id,
   orderId: r.order_id,
   kind: r.kind,
-  amountUsdMinor: num(r.amount_usd_minor),
+  currency: r.currency,
+  amountMinor: num(r.amount_minor),
   rcOrderId: r.rc_order_id,
-  balanceBeforeUsdMinor: nn(r.balance_before_usd_minor),
-  balanceAfterUsdMinor: nn(r.balance_after_usd_minor),
+  balanceBeforeMinor: nn(r.balance_before_minor),
+  balanceAfterMinor: nn(r.balance_after_minor),
   detail: r.detail,
   createdBy: r.created_by,
   createdAt: d(r.created_at),
@@ -262,9 +271,47 @@ const GATE_PATCH_COLUMNS: Record<string, string> = {
 const RESERVATION_PATCH_COLUMNS: Record<string, string> = {
   status: 'status',
   expiresAt: 'expires_at',
-  amountUsdMinor: 'amount_usd_minor',
+  amountMinor: 'amount_minor',
   updatedAt: 'updated_at',
 };
+
+const toLimits = (r: Row): RcLimitsRow => ({
+  maxOrderUsdMinor: num(r.max_order_usd_minor),
+  maxDayUsdMinor: num(r.max_day_usd_minor),
+  effectiveUntil: dn(r.effective_until),
+  previousOrderUsdMinor: nn(r.previous_order_usd_minor),
+  previousDayUsdMinor: nn(r.previous_day_usd_minor),
+  updatedAt: d(r.updated_at),
+  auditId: r.audit_id,
+});
+
+const toFxRate = (r: Row): RcFxRateRow => {
+  const micros = parseRateMicros6(String(r.rate));
+  if (micros === null) throw new Error('rc_fx_rate.rate is not a positive 6-decimal number');
+  return {
+    pair: r.pair,
+    rateMicros: micros,
+    sourceUrl: r.source_url,
+    rateDate: r.rate_date_text,
+    updatedAt: d(r.updated_at),
+    auditId: r.audit_id,
+  };
+};
+
+const toAdminAudit = (r: Row): RcAdminAuditEntry => ({
+  id: r.id,
+  requestId: r.request_id,
+  kind: r.kind,
+  oldValue: r.old_value,
+  newValue: r.new_value,
+  forced: r.forced,
+  effectiveUntil: dn(r.effective_until),
+  requestedBy: r.requested_by,
+  reason: r.reason,
+  actor: r.actor,
+  requestHash: r.request_hash,
+  createdAt: d(r.created_at),
+});
 
 /** `SET a = $2, b = $3` for an allow-listed patch; params start after `offset`. */
 function setClause(patch: Record<string, unknown>, columns: Record<string, string>, offset: number) {
@@ -2294,14 +2341,16 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
       },
       async insertGate(g) {
         await q(
-          `INSERT INTO rc_order_gates (order_id, mode, cost_usd_minor, required_usd_minor, cost_source, eta, notice_accepted_at,
-             paid_at, sla_due_at, awaiting_since, sla_breached_at, activated_at, released_at, created_at, updated_at)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
+          `INSERT INTO rc_order_gates (order_id, mode, currency, cost_minor, required_minor, cost_source, eta,
+             notice_accepted_at, paid_at, sla_due_at, awaiting_since, sla_breached_at, activated_at, released_at,
+             created_at, updated_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
           [
             g.orderId,
             g.mode,
-            g.costUsdMinor,
-            g.requiredUsdMinor,
+            g.currency,
+            g.costMinor,
+            g.requiredMinor,
             g.costSource,
             g.eta,
             g.noticeAcceptedAt,
@@ -2329,11 +2378,11 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
         );
         return r.rowCount === 1;
       },
-      async sumRequiredCreatedBetween(from, to) {
+      async sumRequiredCreatedBetween(from, to, currency) {
         const r = await q(
-          `SELECT COALESCE(SUM(required_usd_minor), 0) AS s FROM rc_order_gates
-           WHERE released_at IS NULL AND created_at >= $1 AND created_at < $2`,
-          [from, to],
+          `SELECT COALESCE(SUM(required_minor), 0) AS s FROM rc_order_gates
+           WHERE released_at IS NULL AND created_at >= $1 AND created_at < $2 AND currency = $3`,
+          [from, to, currency],
         );
         return num(r.rows[0]?.s ?? 0);
       },
@@ -2366,9 +2415,9 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
         ),
       async insertReservation(r) {
         await q(
-          `INSERT INTO rc_reservations (id, order_id, amount_usd_minor, status, expires_at, created_at, updated_at)
+          `INSERT INTO rc_reservations (id, order_id, amount_minor, status, expires_at, created_at, updated_at)
            VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-          [r.id, r.orderId, r.amountUsdMinor, r.status, r.expiresAt, r.createdAt, r.updatedAt],
+          [r.id, r.orderId, r.amountMinor, r.status, r.expiresAt, r.createdAt, r.updatedAt],
         );
       },
       getReservation: (id) => one('SELECT * FROM rc_reservations WHERE order_id = $1', [id], toReservation),
@@ -2383,7 +2432,7 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
       },
       async sumActiveReservations(at, exclude = null) {
         const r = await q(
-          `SELECT COALESCE(SUM(amount_usd_minor), 0) AS s FROM rc_reservations
+          `SELECT COALESCE(SUM(amount_minor), 0) AS s FROM rc_reservations
            WHERE status = 'active' AND (expires_at IS NULL OR expires_at > $1)
              AND ($2::text IS NULL OR order_id <> $2)`,
           [at, exclude],
@@ -2400,16 +2449,16 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
       reservationTotals: async () =>
         (
           await q(
-            `SELECT status, COUNT(*) AS n, COALESCE(SUM(amount_usd_minor), 0) AS s
+            `SELECT status, COUNT(*) AS n, COALESCE(SUM(amount_minor), 0) AS s
              FROM rc_reservations GROUP BY status ORDER BY status`,
           )
-        ).rows.map((r) => ({ status: r.status, count: num(r.n), sumUsdMinor: num(r.s) })),
+        ).rows.map((r) => ({ status: r.status, count: num(r.n), sumMinor: num(r.s) })),
       async awaitingBalanceTotals() {
         const r = await q(
-          `SELECT COUNT(*) AS n, COALESCE(SUM(g.required_usd_minor), 0) AS s
+          `SELECT COUNT(*) AS n, COALESCE(SUM(g.required_minor), 0) AS s
            FROM rc_order_gates g JOIN orders o ON o.id = g.order_id WHERE o.state = 'awaiting_balance'`,
         );
-        return { count: num(r.rows[0]?.n ?? 0), sumRequiredUsdMinor: num(r.rows[0]?.s ?? 0) };
+        return { count: num(r.rows[0]?.n ?? 0), sumRequiredMinor: num(r.rows[0]?.s ?? 0) };
       },
       async claimAlert(kind, at, minIntervalMs) {
         const r = await q(
@@ -2422,20 +2471,21 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
         return r.rowCount === 1;
       },
       appendLedger: async (e, at) => {
-        if (!Number.isSafeInteger(e.amountUsdMinor))
+        if (!Number.isSafeInteger(e.amountMinor))
           throw new DomainError('invalid_input', 'RC ledger amount must be integer');
         const r = await q(
-          `INSERT INTO rc_ledger (id, order_id, kind, amount_usd_minor, rc_order_id, balance_before_usd_minor,
-             balance_after_usd_minor, detail, created_by, created_at)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
+          `INSERT INTO rc_ledger (id, order_id, kind, currency, amount_minor, rc_order_id, balance_before_minor,
+             balance_after_minor, detail, created_by, created_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
           [
             e.id,
             e.orderId,
             e.kind,
-            e.amountUsdMinor,
+            e.currency,
+            e.amountMinor,
             e.rcOrderId,
-            e.balanceBeforeUsdMinor,
-            e.balanceAfterUsdMinor,
+            e.balanceBeforeMinor,
+            e.balanceAfterMinor,
             e.detail,
             e.createdBy,
             at,
@@ -2452,17 +2502,96 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
       ledgerTotals: async () =>
         (
           await q(
-            `SELECT kind, COUNT(*) AS n, COALESCE(SUM(amount_usd_minor), 0) AS s FROM rc_ledger GROUP BY kind ORDER BY kind`,
+            `SELECT kind, currency, COUNT(*) AS n, COALESCE(SUM(amount_minor), 0) AS s FROM rc_ledger
+             GROUP BY kind, currency ORDER BY kind, currency`,
           )
-        ).rows.map((r) => ({ kind: r.kind, count: num(r.n), sumUsdMinor: num(r.s) })),
-      async sumLedgerBetween(kind, from, to) {
+        ).rows.map((r) => ({ kind: r.kind, currency: r.currency, count: num(r.n), sumMinor: num(r.s) })),
+      async sumLedgerBetween(kind, from, to, currency) {
         const r = await q(
-          `SELECT COALESCE(SUM(amount_usd_minor), 0) AS s FROM rc_ledger
-           WHERE kind = $1 AND created_at >= $2 AND created_at < $3`,
-          [kind, from, to],
+          `SELECT COALESCE(SUM(amount_minor), 0) AS s FROM rc_ledger
+           WHERE kind = $1 AND created_at >= $2 AND created_at < $3 AND currency = $4`,
+          [kind, from, to, currency],
         );
         return num(r.rows[0]?.s ?? 0);
       },
+      getLimits: () => one('SELECT * FROM rc_limits WHERE id = 1', [], toLimits),
+      async upsertLimits(l) {
+        await q(
+          `INSERT INTO rc_limits (id, max_order_usd_minor, max_day_usd_minor, effective_until,
+             previous_order_usd_minor, previous_day_usd_minor, updated_at, audit_id)
+           VALUES (1, $1, $2, $3, $4, $5, $6, $7)
+           ON CONFLICT (id) DO UPDATE SET max_order_usd_minor = EXCLUDED.max_order_usd_minor,
+             max_day_usd_minor = EXCLUDED.max_day_usd_minor, effective_until = EXCLUDED.effective_until,
+             previous_order_usd_minor = EXCLUDED.previous_order_usd_minor,
+             previous_day_usd_minor = EXCLUDED.previous_day_usd_minor, updated_at = EXCLUDED.updated_at,
+             audit_id = EXCLUDED.audit_id`,
+          [
+            l.maxOrderUsdMinor,
+            l.maxDayUsdMinor,
+            l.effectiveUntil,
+            l.previousOrderUsdMinor,
+            l.previousDayUsdMinor,
+            l.updatedAt,
+            l.auditId,
+          ],
+        );
+      },
+      async revertExpiredLimits(at, auditId) {
+        const r = await q(
+          `UPDATE rc_limits SET max_order_usd_minor = previous_order_usd_minor,
+             max_day_usd_minor = previous_day_usd_minor, effective_until = NULL, previous_order_usd_minor = NULL,
+             previous_day_usd_minor = NULL, updated_at = $1, audit_id = $2
+           WHERE id = 1 AND effective_until IS NOT NULL AND effective_until <= $1
+             AND previous_order_usd_minor IS NOT NULL AND previous_day_usd_minor IS NOT NULL`,
+          [at, auditId],
+        );
+        return r.rowCount === 1;
+      },
+      getFxRate: (pair) =>
+        one(
+          `SELECT pair, rate::text AS rate, source_url, to_char(rate_date, 'YYYY-MM-DD') AS rate_date_text,
+             updated_at, audit_id FROM rc_fx_rate WHERE pair = $1`,
+          [pair],
+          toFxRate,
+        ),
+      async upsertFxRate(f) {
+        await q(
+          `INSERT INTO rc_fx_rate (pair, rate, source_url, rate_date, updated_at, audit_id)
+           VALUES ($1, $2::numeric, $3, $4::date, $5, $6)
+           ON CONFLICT (pair) DO UPDATE SET rate = EXCLUDED.rate, source_url = EXCLUDED.source_url,
+             rate_date = EXCLUDED.rate_date, updated_at = EXCLUDED.updated_at, audit_id = EXCLUDED.audit_id`,
+          [f.pair, rateToFixed6(f.rateMicros), f.sourceUrl, f.rateDate, f.updatedAt, f.auditId],
+        );
+      },
+      async insertAdminAudit(e) {
+        await q(
+          `INSERT INTO rc_admin_audit (id, request_id, kind, old_value, new_value, forced, effective_until,
+             requested_by, reason, actor, request_hash, created_at)
+           VALUES ($1,$2,$3,$4::jsonb,$5::jsonb,$6,$7,$8,$9,$10,$11,$12)`,
+          [
+            e.id,
+            e.requestId,
+            e.kind,
+            e.oldValue === null ? null : JSON.stringify(e.oldValue),
+            JSON.stringify(e.newValue),
+            e.forced,
+            e.effectiveUntil,
+            e.requestedBy,
+            e.reason,
+            e.actor,
+            e.requestHash,
+            e.createdAt,
+          ],
+        );
+      },
+      getAdminAuditByRequestId: (requestId) =>
+        one('SELECT * FROM rc_admin_audit WHERE request_id = $1', [requestId], toAdminAudit),
+      listAdminAudit: (kinds, limit) =>
+        many(
+          'SELECT * FROM rc_admin_audit WHERE kind = ANY($1::text[]) ORDER BY seq DESC LIMIT $2',
+          [[...kinds], limit],
+          toAdminAudit,
+        ),
     },
   };
 }

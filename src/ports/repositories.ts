@@ -53,6 +53,7 @@ import type {
   RcReservation,
   ReservationStatus,
 } from '../domain/rc-balance.js';
+import type { RcAdminAuditEntry, RcAdminAuditKind, RcFxRateRow, RcLimitsRow } from '../domain/rc-limits.js';
 
 /**
  * Persistence ports. Two adapters implement them: in-memory (unit tests / dev) and Postgres.
@@ -521,8 +522,8 @@ export interface RcBalanceRepo {
   ): Promise<void>;
   /** Sets sla_breached_at only if still null; true only for the caller that set it (once per order). */
   markSlaBreached(orderId: string, at: Date): Promise<boolean>;
-  /** Sum of required USD of gates created in [from, to) that still count (released_at null). */
-  sumRequiredCreatedBetween(from: Date, to: Date): Promise<number>;
+  /** Sum of `required` of `currency` gates created in [from, to) that still count (released_at null). */
+  sumRequiredCreatedBetween(from: Date, to: Date, currency: string): Promise<number>;
   /**
    * Gates of orders in `awaiting_balance`, FIFO by paid_at (then created_at). With `lock` (inside a
    * transaction) the order rows are locked with FOR UPDATE SKIP LOCKED.
@@ -542,15 +543,15 @@ export interface RcBalanceRepo {
    */
   updateReservation(
     orderId: string,
-    patch: Partial<Pick<RcReservation, 'status' | 'expiresAt' | 'amountUsdMinor' | 'updatedAt'>>,
+    patch: Partial<Pick<RcReservation, 'status' | 'expiresAt' | 'amountMinor' | 'updatedAt'>>,
     onlyIf?: readonly ReservationStatus[],
   ): Promise<boolean>;
   /** Sum of active reservations not expired at `at` (pinned ones included), optionally excluding one order. */
   sumActiveReservations(at: Date, excludeOrderId?: string | null): Promise<number>;
   /** Active reservations with expires_at <= at become `expired`; returns them. */
   expireDue(at: Date): Promise<RcReservation[]>;
-  reservationTotals(): Promise<Array<{ status: ReservationStatus; count: number; sumUsdMinor: number }>>;
-  awaitingBalanceTotals(): Promise<{ count: number; sumRequiredUsdMinor: number }>;
+  reservationTotals(): Promise<Array<{ status: ReservationStatus; count: number; sumMinor: number }>>;
+  awaitingBalanceTotals(): Promise<{ count: number; sumRequiredMinor: number }>;
 
   /** True (and records `at`) when the alert was never sent or last sent at or before `at − minIntervalMs`. */
   claimAlert(kind: RcAlertKind, at: Date, minIntervalMs: number): Promise<boolean>;
@@ -559,8 +560,25 @@ export interface RcBalanceRepo {
   appendLedger(e: RcLedgerEntryInput & { id: string }, at: Date): Promise<RcLedgerEntry>;
   hasLedgerEntry(orderId: string, kind: RcLedgerKind): Promise<boolean>;
   listLedgerForOrder(orderId: string): Promise<RcLedgerEntry[]>;
-  ledgerTotals(): Promise<Array<{ kind: RcLedgerKind; count: number; sumUsdMinor: number }>>;
-  sumLedgerBetween(kind: RcLedgerKind, from: Date, to: Date): Promise<number>;
+  ledgerTotals(): Promise<Array<{ kind: RcLedgerKind; currency: string; count: number; sumMinor: number }>>;
+  sumLedgerBetween(kind: RcLedgerKind, from: Date, to: Date, currency: string): Promise<number>;
+
+  // ---- caps and FX (migration 009); writes happen inside a transaction holding `lockState()`
+  getLimits(): Promise<RcLimitsRow | null>;
+  /** Insert-or-replace of the single caps row. */
+  upsertLimits(row: RcLimitsRow): Promise<void>;
+  /**
+   * Restores the permanent caps of an expired temporary raise (effective_until <= at) and points the row at
+   * `auditId`. True only for the caller that reverted it.
+   */
+  revertExpiredLimits(at: Date, auditId: string): Promise<boolean>;
+  getFxRate(pair: string): Promise<RcFxRateRow | null>;
+  upsertFxRate(row: RcFxRateRow): Promise<void>;
+  /** Append-only. `conflict` when the request id already exists. */
+  insertAdminAudit(e: RcAdminAuditEntry): Promise<void>;
+  getAdminAuditByRequestId(requestId: string): Promise<RcAdminAuditEntry | null>;
+  /** Newest first. */
+  listAdminAudit(kinds: readonly RcAdminAuditKind[], limit: number): Promise<RcAdminAuditEntry[]>;
 }
 
 export interface AgentRepo {

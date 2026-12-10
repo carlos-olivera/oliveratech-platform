@@ -24,7 +24,8 @@ import { HttpFinanceWebhookSender } from './adapters/resellerclub/finance-webhoo
 import { HttpResellerClubClient } from './adapters/resellerclub/http-client.js';
 import { ResellerClubWorkspaceWholesaler } from './adapters/resellerclub/workspace-wholesaler.js';
 import { parseOpeningWindow, weeklyCalendar } from './domain/business-calendar.js';
-import { defaultLowBalanceUsdMinor, usdToMinor } from './domain/rc-balance.js';
+import { amountToMinor } from './domain/rc-balance.js';
+import { parseRateMicros6 } from './domain/rc-limits.js';
 import type { ResellerClubClient } from './ports/resellerclub.js';
 import { AnalyticsEmitter } from './application/analytics.js';
 import type { AccountSettings, AppContext, RcSettings, WebAgentSettings } from './application/context.js';
@@ -73,6 +74,7 @@ export function buildRcSettings(config: Config, logger: Logger, now: () => Date)
       baseUrl: config.OT_RC_API_BASE_URL,
       authUserId: config.OT_RC_AUTH_USERID,
       apiKey: config.OT_RC_API_KEY,
+      resellerId: config.OT_RC_RESELLER_ID ?? config.OT_RC_AUTH_USERID,
       region: config.OT_RC_REGION,
       proxyUrl: config.OT_RC_PROXY_URL ?? null,
       requireProxy,
@@ -90,18 +92,32 @@ export function buildRcSettings(config: Config, logger: Logger, now: () => Date)
     client = new FakeResellerClubClient(0);
   }
   const costTable = config.OT_RC_COST_TABLE_JSON ?? {};
+  const rate = (v: string) => {
+    const micros = parseRateMicros6(v);
+    if (micros === null) throw new RangeError('invalid FX rate in configuration');
+    return micros;
+  };
   return {
     client,
     productType: 'workspace',
+    accountCurrency: config.OT_RC_ACCOUNT_CURRENCY,
     costTable,
     marginPct: config.OT_RC_BALANCE_MARGIN_PCT,
-    maxOrderUsdMinor: usdToMinor(config.OT_RC_MAX_ORDER_USD),
-    maxDayUsdMinor: usdToMinor(config.OT_RC_MAX_DAY_USD),
-    lowBalanceUsdMinor:
-      config.OT_RC_LOW_BALANCE_USD !== undefined
-        ? usdToMinor(config.OT_RC_LOW_BALANCE_USD)
-        : defaultLowBalanceUsdMinor(costTable),
+    maxOrderUsdMinor: amountToMinor(config.OT_RC_MAX_ORDER_USD),
+    maxDayUsdMinor: amountToMinor(config.OT_RC_MAX_DAY_USD),
+    ceilingOrderUsdMinor: amountToMinor(config.OT_RC_LIMITS_CEILING_ORDER_USD),
+    ceilingDayUsdMinor: amountToMinor(config.OT_RC_LIMITS_CEILING_DAY_USD),
+    lowBalanceMinor:
+      config.OT_RC_LOW_BALANCE !== undefined ? amountToMinor(Number(config.OT_RC_LOW_BALANCE)) : null,
     lowBalanceAlertIntervalMs: 12 * 3_600_000,
+    fx: {
+      fallbackRateMicros: rate(config.OT_RC_FX_USD_BOB_FALLBACK),
+      minRateMicros: rate(config.OT_RC_FX_MIN),
+      maxRateMicros: rate(config.OT_RC_FX_MAX),
+      staleAfterMs: 72 * 3_600_000,
+      maxChangePct: 10,
+    },
+    limitsCacheMs: 5_000,
     calendar: weeklyCalendar(
       parseOpeningWindow(config.OT_BUSINESS_HOURS_WEEKDAY),
       config.OT_BUSINESS_HOURS_SATURDAY === 'closed'

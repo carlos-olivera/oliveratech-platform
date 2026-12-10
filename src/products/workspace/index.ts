@@ -41,8 +41,8 @@ export interface WorkspaceWholesaler {
     | {
         ok: true;
         subscriptionRef: string;
-        /** What the wholesaler reported it debited (USD minor). */
-        vendorDebitUsdMinor?: number;
+        /** What the wholesaler reported it debited (RC account-currency minor units). */
+        vendorDebitMinor?: number;
       }
     | { ok: false; reason: string }
   >;
@@ -87,7 +87,7 @@ class WorkspaceProvisioner implements Provisioner {
     return {
       status: 'succeeded',
       externalRef: res.subscriptionRef,
-      ...(res.vendorDebitUsdMinor !== undefined ? { vendorDebitUsdMinor: res.vendorDebitUsdMinor } : {}),
+      ...(res.vendorDebitMinor !== undefined ? { vendorDebitMinor: res.vendorDebitMinor } : {}),
     };
   }
 }

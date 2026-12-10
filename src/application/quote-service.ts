@@ -194,6 +194,7 @@ export class QuoteService {
           sku: price.sku,
           quantity: price.quantity,
           termMonths: price.termMonths,
+          operation: input.operation,
           quote,
         })
       : null;

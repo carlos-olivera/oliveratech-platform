@@ -31,16 +31,24 @@ export interface RcWorkspaceOrderRequest {
 }
 
 export type RcOrderResult =
-  | { ok: true; rcOrderId: string; debitUsdMinor?: number }
+  /** `debitMinor`: what RC reported debiting, in the account currency (minor units), when it reports it. */
+  | { ok: true; rcOrderId: string; debitMinor?: number }
   /**
    * `rc_unavailable`: no answer (timeout, 5xx, unparseable) — the order MAY have been placed; humans check
    * RC before any retry. Anything else: RC refused the order.
    */
   | { ok: false; reason: string };
 
+/** Balance read: available = balance − locked (≥ 0), in `currency` minor units (floored). */
+export interface RcBalance {
+  availableMinor: number;
+  /** ISO 4217 code RC reports (`sellingcurrencysymbol`); compared with OT_RC_ACCOUNT_CURRENCY by callers. */
+  currency: string;
+}
+
 export interface ResellerClubClient {
-  /** Available balance in USD minor units. Throws RcUnavailableError when it cannot be read. */
-  getBalance(): Promise<{ availableUsdMinor: number; raw?: never }>;
+  /** Throws RcUnavailableError when it cannot be read. */
+  getBalance(): Promise<RcBalance>;
   addWorkspaceOrder(req: RcWorkspaceOrderRequest): Promise<RcOrderResult>;
 }
 
