@@ -7,6 +7,17 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+### Changed (ResellerClub pending-balance notice × invoice choice)
+
+- The pending-balance activation notice announces the invoice only when one will be issued: «Tu factura está
+  siendo emitida, te llega por correo apenas la emita nuestro proveedor.» for orders with NIT/CI and razón
+  social, no invoice sentence for "sin factura" orders (same rule as invoicing at payment). The previous invoice
+  sentence is gone. The billing identity is recorded before the notice: with `INVOICE_REQUIRE_BILLING_IDENTITY`
+  on, `create_quote` returns `activation_notice: null` until `set_billing_details` (which returns the worded
+  notice) and `accept_activation_notice` refuses with `datos_facturacion_faltantes`; a later change of the
+  invoice choice that changes the wording clears the acceptance. "Mi cuenta" re-shows the notice when the
+  submitted billing form changes it. See [docs/resellerclub-balance.md §3](docs/resellerclub-balance.md).
+
 ### Changed (ResellerClub gate × SIAT invoicing — merge of #12)
 
 - **Tax invoicing wired in both gate paths.** The placeholder `InvoiceEnqueuer` port (no-op adapter, post-commit

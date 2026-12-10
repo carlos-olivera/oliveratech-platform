@@ -99,13 +99,20 @@ export const ACTIVATION_ETA_ES = {
 
 /**
  * Notice the agent reads to the customer BEFORE the QR when the wholesaler balance does not cover the
- * order right now (fulfillment_mode = pending_balance). Exact board-approved text; only the ETA phrase
- * changes when the quote is made outside business hours.
+ * order right now (fulfillment_mode = pending_balance). Exact board-approved text: the ETA phrase changes
+ * when the quote is made outside business hours, and the invoice sentence is said only when an invoice
+ * will be issued (`withInvoice` = false for an order recorded "sin factura").
  */
-export function pendingBalanceNoticeEs(eta: keyof typeof ACTIVATION_ETA_ES): string {
+export function pendingBalanceNoticeEs(o: {
+  eta: keyof typeof ACTIVATION_ETA_ES;
+  withInvoice: boolean;
+}): string {
   return (
-    `Tu licencia se activa ${ACTIVATION_ETA_ES[eta]} (lunes a viernes y sábados hasta las 16:00). ` +
-    'Tu factura te llega hoy. ¿Querés continuar?'
+    `Tu licencia se activa ${ACTIVATION_ETA_ES[o.eta]} (lunes a viernes y sábados hasta las 16:00). ` +
+    (o.withInvoice
+      ? 'Tu factura está siendo emitida, te llega por correo apenas la emita nuestro proveedor. '
+      : '') +
+    '¿Querés continuar?'
   );
 }
 

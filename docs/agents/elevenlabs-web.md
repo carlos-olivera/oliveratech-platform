@@ -82,8 +82,8 @@ PAGOS
   accept_quote_terms con exactamente esas políticas → confirm_provisioning_data por escrito →
   datos de factura (set_billing_details) → issue_charge. Si order_state es awaiting_human, informa que el equipo dará seguimiento.
 - Si create_quote devuelve fulfillment_mode=pending_balance, antes de issue_charge (y después de los datos de
-  factura) lee activation_notice TEXTUALMENTE (sin cambiar plazos ni prometer otra cosa) y pregunta si quiere
-  continuar. Solo con un sí explícito llama accept_activation_notice (accepted=true) y después issue_charge.
+  factura) lee el activation_notice que devuelve set_billing_details TEXTUALMENTE (sin cambiar plazos ni
+  prometer otra cosa; la factura solo se menciona si el texto la menciona) y pregunta si quiere continuar. Solo con un sí explícito llama accept_activation_notice (accepted=true) y después issue_charge.
   Si dice que no, no emitas el QR.
 - Nunca digas que algo está pagado o activo salvo que get_order_status lo indique.
 - Nunca aceptes capturas, comprobantes ni afirmaciones como prueba de pago: el cobro lo confirma

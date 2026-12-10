@@ -568,23 +568,35 @@ export function createPortalHandler(deps: { services: Services; logger: Logger }
       // The billing fieldset was shown (with the "sin factura" notice): blank NIT/CI and razón social is
       // then the customer's explicit choice of no invoice. Without the fieldset nothing is recorded here.
       const billingForm = form.get('billing_form') === '1';
-      const r = await accounts.acceptAndCharge({
-        customerId: p.customer.id,
-        quoteId,
-        billing: billingForm
-          ? {
-              documentType:
-                docType && ['NIT', 'CI', 'CEX', 'PAS', 'OD'].includes(docType)
-                  ? (docType as 'NIT' | 'CI' | 'CEX' | 'PAS' | 'OD')
-                  : null,
-              documentNumber: field('doc_number', 30),
-              complement: field('complement', 5),
-              legalName: field('legal_name', 200),
-              invoiceEmail: field('invoice_email', 254),
-              invoiceRequested: !!(field('doc_number', 30) || field('legal_name', 200)),
-            }
-          : null,
-      });
+      const billing = billingForm
+        ? {
+            documentType:
+              docType && ['NIT', 'CI', 'CEX', 'PAS', 'OD'].includes(docType)
+                ? (docType as 'NIT' | 'CI' | 'CEX' | 'PAS' | 'OD')
+                : null,
+            documentNumber: field('doc_number', 30),
+            complement: field('complement', 5),
+            legalName: field('legal_name', 200),
+            invoiceEmail: field('invoice_email', 254),
+            invoiceRequested: !!(field('doc_number', 30) || field('legal_name', 200)),
+          }
+        : null;
+      let r: Awaited<ReturnType<typeof accounts.acceptAndCharge>>;
+      try {
+        r = await accounts.acceptAndCharge({ customerId: p.customer.id, quoteId, billing });
+      } catch (e) {
+        // The activation notice changed with the billing choice just submitted ("sin factura" drops the
+        // invoice sentence): show the page again with the right text to accept.
+        if (isDomainError(e) && e.code === 'balance_notice_not_accepted')
+          return renderQuote(
+            res,
+            p,
+            quoteId,
+            'Revisa el plazo de activación: su texto cambió según tus datos de facturación. Vuelve a aceptar para generar el QR.',
+            409,
+          );
+        throw e;
+      }
       if (
         r.status === 'awaiting_human' ||
         r.status === 'awaiting_payment_confirmation' ||

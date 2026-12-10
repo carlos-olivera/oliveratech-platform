@@ -357,7 +357,7 @@ export class ChargeService {
   /** Wholesaler gate view (mode, notice, acceptance, SLA); empty when the order is not gated. */
   private async fulfillmentView(order: Order) {
     if (!this.rc?.appliesTo(order.productType)) return {};
-    const view = this.rc.present(await this.rc.getGate(order.id));
+    const view = await this.rc.present(await this.rc.getGate(order.id));
     return view ? { fulfillment: view } : {};
   }
 

@@ -2,6 +2,7 @@ import { addBusinessHours, isOpen } from '../domain/business-calendar.js';
 import { normalizeEmail } from '../domain/accounts.js';
 import { pendingBalanceNoticeEs } from '../domain/customer-copy.js';
 import { DomainError, notFound } from '../domain/errors.js';
+import { BILLING_ERRORS, type BillingIdentity, isSinFactura } from '../domain/invoicing.js';
 import type { Order, Quote } from '../domain/model.js';
 import type { ProvisioningOutcome } from '../domain/products/plugin.js';
 import {
@@ -19,7 +20,7 @@ import {
 import { boliviaDay, boliviaDayRange } from '../domain/time.js';
 import { RC_PROXY_NOT_CONFIGURED, RcUnavailableError } from '../ports/resellerclub.js';
 import type { Repos } from '../ports/repositories.js';
-import { type AppContext, createBoardTask, type RcSettings } from './context.js';
+import { type AppContext, createBoardTask, invoicingOf, type RcSettings } from './context.js';
 import { loadOrder, transitionOrder } from './orders.js';
 import { availableOf, type BalanceSnapshot, RcAlerts } from './rc-alerts.js';
 import { RcLimitsService } from './rc-limits-service.js';
@@ -351,10 +352,43 @@ export class RcBalanceService {
     };
   }
 
-  /** Customer-facing notice for a pending_balance gate (null otherwise). */
-  noticeFor(gate: RcOrderGate | null): string | null {
+  /**
+   * Customer-facing notice for a pending_balance gate (null otherwise). Its invoice sentence follows the
+   * order's billing identity the way invoicing at payment does (invoice-enqueue): only the explicit "sin
+   * factura" choice drops it; with no identity recorded the invoice is still owed, so the sentence stays.
+   * When the identity is required before the QR (INVOICE_REQUIRE_BILLING_IDENTITY) and not recorded yet,
+   * the wording is not known: null. The identity step comes first, then the notice, then the QR.
+   */
+  async noticeFor(gate: RcOrderGate | null): Promise<string | null> {
     if (!gate || gate.mode !== 'pending_balance') return null;
-    return pendingBalanceNoticeEs(gate.eta ?? 'within_business_hours');
+    const billing = await this.ctx.repos.billingIdentities.get(gate.orderId);
+    if (!billing && invoicingOf(this.ctx).requireBillingIdentity) return null;
+    return this.noticeText(gate, billing);
+  }
+
+  /** The notice for a given (possibly not yet recorded) billing identity; null = unknown → with invoice. */
+  noticeText(gate: RcOrderGate, billing: Pick<BillingIdentity, 'invoiceRequested'> | null): string {
+    return pendingBalanceNoticeEs({
+      eta: gate.eta ?? 'within_business_hours',
+      withInvoice: !isSinFactura(billing),
+    });
+  }
+
+  /**
+   * After set_billing_details (before the QR): when the new invoice choice changed the wording of a notice
+   * the customer already accepted, the acceptance is cleared so they hear and accept the new text.
+   */
+  async afterBillingChange(orderId: string, previousNotice: string | null) {
+    const gate = await this.ctx.repos.rc.getGate(orderId);
+    const notice = await this.noticeFor(gate);
+    if (!gate || notice === null) return { notice, reacceptRequired: false };
+    const changed = gate.noticeAcceptedAt !== null && previousNotice !== null && previousNotice !== notice;
+    if (changed)
+      await this.ctx.repos.rc.updateGate(orderId, {
+        noticeAcceptedAt: null,
+        updatedAt: this.ctx.clock.now(),
+      });
+    return { notice, reacceptRequired: gate.noticeAcceptedAt === null || changed };
   }
 
   async getGate(orderId: string): Promise<RcOrderGate | null> {
@@ -375,9 +409,16 @@ export class RcBalanceService {
       throw new DomainError('conflict', 'This order has no activation notice to accept');
     if (order.state !== 'quoted' && order.state !== 'charge_issued')
       throw new DomainError('quote_not_chargeable', `Order is ${order.state}`);
+    // The notice says whether an invoice is issued: the invoice choice is recorded first.
+    const notice = await this.noticeFor(gate);
+    if (notice === null)
+      throw new DomainError(
+        BILLING_ERRORS.missing,
+        'Record the invoice choice first (set_billing_details); its result carries the activation_notice to read',
+      );
     const at = gate.noticeAcceptedAt ?? clock.now();
     if (!gate.noticeAcceptedAt) await repos.rc.updateGate(order.id, { noticeAcceptedAt: at, updatedAt: at });
-    return { orderId: order.id, acceptedAt: at, notice: this.noticeFor(gate) as string };
+    return { orderId: order.id, acceptedAt: at, notice };
   }
 
   /** issue_charge precondition: a pending_balance order needs the recorded notice acceptance. */
@@ -387,7 +428,7 @@ export class RcBalanceService {
       throw new DomainError(
         'balance_notice_not_accepted',
         'Read the activation_notice to the customer and record the explicit acceptance (accept_activation_notice) before issue_charge',
-        { notice: this.noticeFor(gate) },
+        { notice: await this.noticeFor(gate) },
       );
     }
   }
@@ -770,11 +811,11 @@ export class RcBalanceService {
   }
 
   /** Read view for get_order_status / create_quote (no balance figures for customer-facing roles). */
-  present(gate: RcOrderGate | null) {
+  async present(gate: RcOrderGate | null) {
     if (!gate) return null;
     return {
       fulfillment_mode: gate.mode,
-      activation_notice: this.noticeFor(gate),
+      activation_notice: await this.noticeFor(gate),
       activation_notice_accepted: gate.mode === 'pending_balance' ? gate.noticeAcceptedAt !== null : null,
       activation_sla_due_at: gate.slaDueAt?.toISOString() ?? null,
     };
