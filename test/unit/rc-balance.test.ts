@@ -116,7 +116,10 @@ describe('RC gate: pure rules', () => {
       costMinor: 3600,
       costSource: 'cost_table',
     });
-    expect(wholesaleCost(table, { ...o, sku: 'ws-plus' }, null)).toEqual({ costMinor: 32_400, costSource: 'cost_table' });
+    expect(wholesaleCost(table, { ...o, sku: 'ws-plus' }, null)).toEqual({
+      costMinor: 32_400,
+      costSource: 'cost_table',
+    });
     expect(wholesaleCost(table, { ...o, sku: 'ws-plus', operation: 'renewal' }, null)).toEqual({
       costMinor: 28_800,
       costSource: 'cost_table',
@@ -131,11 +134,20 @@ describe('RC gate: pure rules', () => {
 
   it('fallback: the quote amount in the account currency (exact integer conversion)', () => {
     const rate = 12_050_000n;
-    const base = { amountMinor: 1600, currency: 'BOB', billableUnits: 2, listCurrency: 'USD', listUnitPriceMinor: 111, fx: null };
+    const base = {
+      amountMinor: 1600,
+      currency: 'BOB',
+      billableUnits: 2,
+      listCurrency: 'USD',
+      listUnitPriceMinor: 111,
+      fx: null,
+    };
     // Charged in BOB (the account currency): the charged amount as is.
     expect(quoteAccountEquivalentMinor(base, 'BOB', rate)).toBe(1600);
     // Charged in USD: × 12.05, rounded up (222 × 12.05 = 2675.1 → 2676).
-    expect(quoteAccountEquivalentMinor({ ...base, currency: 'USD', amountMinor: 222 }, 'BOB', rate)).toBe(2676);
+    expect(quoteAccountEquivalentMinor({ ...base, currency: 'USD', amountMinor: 222 }, 'BOB', rate)).toBe(
+      2676,
+    );
     // USD account: the old rule (USD list total, or BOB charged amount converted back at the table rate).
     expect(quoteAccountEquivalentMinor(base, 'USD', 1_000_000n)).toBe(222);
     expect(
@@ -151,7 +163,11 @@ describe('RC gate: pure rules', () => {
       ),
     ).toBe(229);
     expect(
-      quoteAccountEquivalentMinor({ ...base, listCurrency: 'BOB', listUnitPriceMinor: 800, currency: 'EUR' }, 'BOB', rate),
+      quoteAccountEquivalentMinor(
+        { ...base, listCurrency: 'BOB', listUnitPriceMinor: 800, currency: 'EUR' },
+        'BOB',
+        rate,
+      ),
     ).toBe(1600);
     expect(
       quoteAccountEquivalentMinor({ ...base, listCurrency: 'EUR', currency: 'GBP' }, 'BOB', rate),
