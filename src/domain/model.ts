@@ -110,6 +110,11 @@ export const BOARD_TASK_KINDS = [
   'channel_alert',
   /** Customer accounts: billing data to complete, subscription conflicts, account change requests. */
   'account_review',
+  /**
+   * Wholesaler balance gate: a paid order missed its activation SLA; the board decides whether to offer
+   * the customer a refund (manual, outside the system — nothing moves money here).
+   */
+  'refund_option',
 ] as const;
 export type BoardTaskKind = (typeof BOARD_TASK_KINDS)[number];
 

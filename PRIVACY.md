@@ -41,6 +41,7 @@ its jurisdiction.
 | Sign-in codes            | `auth_otp_challenges`                                        | HMAC of the e-mail, code and IP only (keyed with `AUTH_CODE_PEPPER`)                                                                            | passwordless sign-in, rate limits                          |
 | Portal sessions          | `customer_sessions`                                          | customer/contact ids, method, timestamps, sha256 of the cookie token                                                                            | authentication                                             |
 | Renewal reminders        | `renewal_reminders` (+ `outbox`)                             | subscription, milestone, channel, contact id; the message body lives in `outbox`                                                                | renewal notices (approved by the board by default)         |
+| Wholesaler balance gate  | `rc_*` tables (see docs/reseller-provider-balance.md)             | none: order ids, USD amounts, timestamps, reason codes, reseller provider order ids                                                                  | buying licences at the wholesaler, reconciliation          |
 
 **Web agent (ElevenLabs).** The post-call webhook never stores the transcript or audio (enable only the
 transcription event in ElevenLabs, never audio). The conversation summary produced by ElevenLabs is stored
@@ -155,6 +156,13 @@ Depending on configuration:
   delivery ids after 7 days; accepted rows stay with the fiscal record.
 - **Google (sign-in)** only with `AUTH_GOOGLE_ENABLED=true`: the customer authenticates at Google; we receive an
   ID token and keep nothing from it except the session (e-mail and `hd` are only compared, never stored).
+- **reseller provider** (only with `OT_RC_ENABLED=true`): receives the order's domain, seats, term and plan to place
+  the Workspace order under our RC customer id; it may need the administrator e-mail during setup at RC (out of
+  scope here).
+- **Finance alerts** (only when configured): the finance e-mail address (`OT_FINANCE_ALERT_EMAIL`, via Resend)
+  and the finance agent webhook receive the order id, SKU, quantity, term, amounts in the RC account currency (BOB) and the customer's razón
+  social — never NIT, e-mail, phone or domain. The customer receives "licencia activa" / delay notices at their
+  e-mail on file (transactional, about their own paid order).
 - **Hosting and database provider** chosen by the deployer.
 
 ## Security of processing

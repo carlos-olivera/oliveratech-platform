@@ -151,7 +151,7 @@ describe('H5 policy acceptance cannot be satisfied by repeating one policy', () 
       product_type: 'workspace',
       sku: 'ws-starter',
       quantity: 1,
-      term_months: 1,
+      term_months: 12,
       facts: { domain: 'example-customer.test' },
     });
     const first = q.data.quote.policies_to_disclose[0];
@@ -382,14 +382,14 @@ describe('M3 reversed entries are excluded from reconciliation', () => {
     const rev = await h.services.finance.reverseEntry(entry.id, 'test', 'board:test');
     expect(rev.refs.paymentProvider).toBe('kaia-pay');
     expect(await h.repos.ledgerReader.reconciliationTotals('kaia-pay', 'BOB')).toMatchObject({
-      paymentsGrossMinor: 1593,
+      paymentsGrossMinor: 19115,
       paymentsCount: 1,
     });
     await h.services.paymentEvents.ingest(
       kaiaWebhook({
         eventId: 'evt_m3s',
         type: 'settlement.confirmed',
-        data: { dispersionId: 'd_m3', grossCents: 1593, commissionCents: 20, netCents: 1573, count: 1 },
+        data: { dispersionId: 'd_m3', grossCents: 19115, commissionCents: 20, netCents: 19095, count: 1 },
         at: h.clock.now(),
       }),
     );
@@ -552,7 +552,7 @@ describe('M7 RRF ordering and linter coverage', () => {
 describe('M8 provider limits cache accounts for charges issued in the window', () => {
   it('M8: second charge within the cache TTL is held when the cached remaining window is used up', async () => {
     const h = await createHarness();
-    h.provider.limits = { perChargeMaxMinor: 100_000, windowRemainingMinor: 2_000, source: 'fixture' };
+    h.provider.limits = { perChargeMaxMinor: 100_000, windowRemainingMinor: 20_000, source: 'fixture' };
     const first = await quoteAndCharge(h);
     expect(first.charge.data.status).toBe('charge_issued');
     const second = await quoteAndCharge(h);
@@ -605,7 +605,7 @@ describe('LOW findings', () => {
       product_type: 'workspace',
       sku: 'ws-starter',
       quantity: 1,
-      term_months: 1,
+      term_months: 12,
       facts: { domain: 'existing-tenant.test' },
     });
     expect(q.data.order_state).toBe('awaiting_human');

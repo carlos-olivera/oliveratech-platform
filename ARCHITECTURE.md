@@ -28,7 +28,9 @@ src/
     web-agent.ts             handoff tokens, voice availability under the monthly cap, channel alarms
     accounts.ts              customers, contacts, subscriptions (never auto-renew), terms in La Paz months,
                              reminder milestones, OTP/session/CSRF hashing helpers
-    time.ts                  America/La_Paz display, calendar days/months, business hours
+    time.ts                  America/La_Paz display, calendar days/months, business hours (voice)
+    business-calendar.ts     wholesaler activation calendar: isOpen, nextOpening, addBusinessHours
+    rc-balance.ts            reseller provider gate rules: cost/margin, USD caps, webhook payload + HMAC signing
     rate-limit.ts            token bucket (per agent / per IP)
     ledger.ts                hash-chain function
     invoicing.ts             SIAT billing identity (nominativity), invoice draft (v2/v3 VAT), amount in
@@ -37,27 +39,32 @@ src/
     products/                ProductTypePlugin contract + registry
   ports/           Interfaces: repositories, PaymentProvider, PaymentEventVerifier, embeddings, channels, DNS,
                    WhatsAppClient + WhatsAppWebhookVerifier, PostCallWebhookVerifier + ElevenLabsAccount,
-                   EmailSender, DocumentStorage, GoogleOidcClient (accounts.ts), InvoicingProvider (invoicing.ts)
+                   EmailSender, DocumentStorage, GoogleOidcClient (accounts.ts), InvoicingProvider (invoicing.ts),
+                   ResellerProviderClient, FinanceWebhookSender, LicenseActiveWhatsAppHook (reseller-provider.ts)
   application/     Use cases: quote, charge, payment events, fulfillment, messaging, CRM, KB, KB sync,
                    privacy, finance, board, channel gateway (WhatsApp inbound) + WhatsApp outbound,
                    analytics (metrics, KB gaps, abandonment sweep), WhatsApp → web handoff,
                    web conversations (post-call webhook, public status), channel usage,
                    customer accounts (account, customer auth, renewal reminders),
                    SIAT invoicing (billing identity, invoice request worker, provider replies)
+                   reseller provider balance gate (rc-balance-service, rc-release-service, rc-alerts)
   adapters/        postgres/ (pg + pgvector), memory/, payments/fake-provider.ts,
                    payments/kaia-pay/{rest-provider,webhook-verifier}.ts, embeddings/, file price table,
                    recording channel gateway, whatsapp/{graph-client,webhook,fake-client}.ts,
                    analytics/ (no-op and PostHog sinks), elevenlabs/{webhook,account}.ts,
                    email/ (Resend sender, Resend Inbound client, Svix webhook verifier, fakes), storage/
                    (not configured + memory), postgres/fiscal-documents.ts, invoicing/ (not-configured, e-mail
-                   provider, mock), google/oidc.ts
+                   provider, mock, no-op WhatsApp licence hook), google/oidc.ts,
+                   reseller-provider/{http-client,fake-client,workspace-wholesaler,finance-webhook}.ts
   products/        workspace plugin + stub plugins (virtual-card, mobile-topup, software-subscription)
   mcp/             tools.ts (catalogue), roles.ts (allow-lists), capabilities.ts (forbidden list),
                    executor.ts (authz → rate limit → validation → handler → audit), auth.ts, rate-limit.ts
   http/            node:http server: POST /mcp, POST <WEBHOOK_PATH>, GET+POST <WHATSAPP_WEBHOOK_PATH>,
                    POST /webhooks/elevenlabs/post-call, GET /public/web-agent/status, GET /healthz,
-                   /cuenta/* ("Mi cuenta" portal, server-rendered, portal.ts + portal-views.ts)
-  cli/             board, migrate, kb-sync, kb-lint, privacy-purge, stdio (dev MCP)
+                   /cuenta/* ("Mi cuenta" portal, server-rendered, portal.ts + portal-views.ts),
+                   POST /admin/rc/release-pending (finance release, Bearer token; 404 when disabled)
+  cli/             board, migrate, kb-sync, kb-lint, privacy-purge, stdio (dev MCP),
+                   rc-release, rc-sla-check, rc-reconcile
   config/env.ts    zod-validated environment, boot rules
   observability/   JSON logger with mandatory redaction
   app.ts           composition root (wires adapters to ports from config)
@@ -67,7 +74,7 @@ src/
 Dependencies point inwards: `domain` imports nothing outside itself; `application` depends on `domain`
 and `ports`; adapters implement ports; `app.ts` is the only place that chooses implementations
 (`STORAGE`, `PAYMENT_PROVIDER`, `PRICE_SOURCE`, `EMBEDDINGS_PROVIDER`, `AUTH_MODE`, `DNS_RESOLVER`,
-PostHog analytics sink).
+PostHog analytics sink, `OT_RC_ENABLED`).
 
 ### Request path for a tool call
 
@@ -180,8 +187,13 @@ stateDiagram-v2
   charge_issued --> awaiting_human
   paid --> data_confirmed
   paid --> awaiting_human
+  paid --> awaiting_balance: RC gate, pending_balance sale
   data_confirmed --> provisioning
   data_confirmed --> awaiting_human
+  data_confirmed --> awaiting_balance: RC gate, balance re-check fails
+  awaiting_balance --> provisioning: finance release
+  awaiting_balance --> awaiting_human
+  awaiting_balance --> cancelled: board cancel
   provisioning --> active
   provisioning --> failed
   provisioning --> awaiting_human
@@ -195,7 +207,7 @@ stateDiagram-v2
 ```
 
 - Terminal states: `active`, `cancelled`. "Paid or later": `paid`, `data_confirmed`, `provisioning`, `active`,
-  `failed` (failed is only reachable after a verified payment). Whether an order is paid is computed by
+  `failed`, `awaiting_balance` (failed and awaiting_balance are only reachable after a verified payment). Whether an order is paid is computed by
   `isOrderPaid` (paid-or-later state, or its charge marked paid by a verified webhook — covers orders
   held in `awaiting_human` after payment).
 - `charge.paid` is accepted only with `status` = `paid` | `paid_late`. ANY verified payment received at or
@@ -349,6 +361,17 @@ via Resend, optional Google OIDC) at `/cuenta`, renew through the existing quote
 web agent with a customer-scoped single-use link whose tools act on that customer only. Sensitive changes are
 cases for humans. Renewal reminders (30/15/7/1 days) are outbox items waiting for board approval by default.
 Details: [docs/customer-accounts.md](docs/customer-accounts.md).
+
+### Wholesaler balance gate (reseller provider)
+
+Inert unless `OT_RC_ENABLED=true`. At quote time code compares the order's wholesale cost (+ margin) with the live
+reseller provider balance minus active reservations: covered → a reservation (serialized on a locked DB row) and
+automatic activation after payment; not covered (or balance unreadable) → `pending_balance`, the agent must read a
+fixed notice and record the customer's acceptance before the QR. Paid pending orders wait in `awaiting_balance`
+(finance e-mail + signed webhook, SLA of 2 business hours) until finance releases them. USD caps per order and per
+day send everything else to humans; an `rc_order_attempt` row (unique per order) is written before every RC call,
+so nothing is bought twice. Nothing moves money (no top-ups, no refunds). Tax invoicing is not a gate step: the
+verified payment transaction enqueues it once per charge in both paths (SIAT invoicing below). Details: [docs/reseller-provider-balance.md](docs/reseller-provider-balance.md).
 
 ### SIAT invoicing
 

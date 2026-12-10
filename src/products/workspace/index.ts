@@ -31,13 +31,23 @@ export interface WorkspaceSubscriptionRequest {
   seats: number;
   termMonths: number | null;
   idempotencyKey: string;
+  /** Our order id (wholesalers without idempotency keys are guarded by the order, see reseller provider). */
+  orderId?: string;
 }
 
 /** Generic wholesaler port. Funding / top-ups of the wholesaler balance are deliberately absent. */
 export interface WorkspaceWholesaler {
-  createSubscription(
-    req: WorkspaceSubscriptionRequest,
-  ): Promise<{ ok: true; subscriptionRef: string } | { ok: false; reason: string }>;
+  createSubscription(req: WorkspaceSubscriptionRequest): Promise<
+    | {
+        ok: true;
+        subscriptionRef: string;
+        /** What the wholesaler reported it debited (RC account-currency minor units). */
+        vendorDebitMinor?: number;
+        /** Auto-renew state the wholesaler reported, if any (we always request it off). */
+        vendorAutoRenew?: boolean;
+      }
+    | { ok: false; reason: string }
+  >;
 }
 
 /** Default adapter until a real wholesaler integration exists: fails, so the order escalates. */
@@ -73,10 +83,15 @@ class WorkspaceProvisioner implements Provisioner {
       seats: order.quantity,
       termMonths: order.termMonths,
       idempotencyKey,
+      orderId: order.id,
     });
-    return res.ok
-      ? { status: 'succeeded', externalRef: res.subscriptionRef }
-      : { status: 'failed', reason: res.reason };
+    if (!res.ok) return { status: 'failed', reason: res.reason };
+    return {
+      status: 'succeeded',
+      externalRef: res.subscriptionRef,
+      ...(res.vendorDebitMinor !== undefined ? { vendorDebitMinor: res.vendorDebitMinor } : {}),
+      ...(res.vendorAutoRenew !== undefined ? { vendorAutoRenew: res.vendorAutoRenew } : {}),
+    };
   }
 }
 
@@ -108,7 +123,8 @@ export function createWorkspacePlugin(opts: WorkspacePluginOptions): ProductType
         sku: 'ws-starter',
         title: 'Starter seat',
         pricingUnit: 'per_unit_month',
-        termsMonths: [1, 12],
+        // 12 months only until monthly billing exists: RC's monthly cost exceeds 1/12 of the annual price.
+        termsMonths: [12],
         minQuantity: 1,
         maxQuantity: 300,
       },
@@ -116,17 +132,18 @@ export function createWorkspacePlugin(opts: WorkspacePluginOptions): ProductType
         sku: 'ws-standard',
         title: 'Standard seat',
         pricingUnit: 'per_unit_month',
-        termsMonths: [1, 12],
+        // 12 months only until monthly billing exists: RC's monthly cost exceeds 1/12 of the annual price.
+        termsMonths: [12],
         minQuantity: 1,
         maxQuantity: 300,
       },
       // Listed for invoicing (provider product codes) and quotes; without a price entry in the active
-      // table they stay non-quotable (`price_not_configured`).
+      // table they stay non-quotable (`price_not_configured`). 12 months only, like every workspace SKU.
       {
         sku: 'ws-plus',
         title: 'Business Plus seat',
         pricingUnit: 'per_unit_month',
-        termsMonths: [1, 12],
+        termsMonths: [12],
         minQuantity: 1,
         maxQuantity: 300,
       },
@@ -134,7 +151,7 @@ export function createWorkspacePlugin(opts: WorkspacePluginOptions): ProductType
         sku: 'ws-enterprise',
         title: 'Enterprise Plus seat',
         pricingUnit: 'per_unit_month',
-        termsMonths: [1, 12],
+        termsMonths: [12],
         minQuantity: 1,
         maxQuantity: 300,
       },

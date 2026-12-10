@@ -84,8 +84,12 @@ function define<S extends z.ZodObject>(def: ToolDefinition<S>): ToolDefinition {
   return def as unknown as ToolDefinition;
 }
 
-/** create_quote / request_renewal_quote result: figures computed by code only. */
-function presentCreatedQuote(r: CreateQuoteResult) {
+/**
+ * create_quote / request_renewal_quote result: figures computed by code only. `notice` is the pending-balance
+ * notice (RcBalanceService.noticeFor): null while the invoice choice that decides its wording is missing.
+ */
+function presentCreatedQuote(r: CreateQuoteResult, notice: string | null) {
+  const pending = r.rcGate?.mode === 'pending_balance';
   return {
     order_id: r.order.id,
     order_state: r.order.state,
@@ -103,10 +107,23 @@ function presentCreatedQuote(r: CreateQuoteResult) {
       })),
     },
     eligibility_notes: r.eligibility.reasons,
+    // Wholesaler balance gate (only when enabled): how the licence will be activated.
+    ...(r.rcGate
+      ? {
+          fulfillment_mode: r.rcGate.mode,
+          activation_notice: pending ? notice : null,
+        }
+      : {}),
     next_step:
-      r.order.state === 'quoted'
-        ? 'Disclose the policies (get_policy) and record acceptance with accept_quote_terms before issue_charge.'
-        : 'Order held for human review; tell the customer a team member will follow up.',
+      r.order.state !== 'quoted'
+        ? 'Order held for human review; tell the customer a team member will follow up.'
+        : pending
+          ? 'Disclose the policies (get_policy) and record acceptance with accept_quote_terms. Record the invoice choice ' +
+            '(set_billing_details) BEFORE the notice: activation_notice is worded from it (null until then) and ' +
+            'set_billing_details returns it. Then READ activation_notice to the customer word for word and ask whether ' +
+            'they want to continue; only after an explicit yes call accept_activation_notice, then issue_charge. ' +
+            'Never promise an earlier activation.'
+          : 'Disclose the policies (get_policy) and record acceptance with accept_quote_terms before issue_charge.',
   };
 }
 
@@ -368,7 +385,7 @@ export const TOOLS: readonly ToolDefinition[] = [
         locale: i.locale ?? null,
         agentId: c.identity.agentId,
       });
-      return presentCreatedQuote(r);
+      return presentCreatedQuote(r, r.rcGate && s.rc ? await s.rc.noticeFor(r.rcGate) : null);
     },
   }),
   define({
@@ -430,6 +447,28 @@ export const TOOLS: readonly ToolDefinition[] = [
         })),
       });
       return { order_id: r.orderId, accepted: r.acceptedPolicies.map((p) => `${p.docId}@${p.version}`) };
+    },
+  }),
+  define({
+    name: 'accept_activation_notice',
+    description:
+      'Only when create_quote returned fulfillment_mode=pending_balance, after the invoice choice (set_billing_details, ' +
+      'which returns the activation_notice worded from it): read activation_notice to the customer word ' +
+      'for word, ask whether they want to continue, and call this ONLY after their explicit yes (accepted=true). ' +
+      'issue_charge refuses (balance_notice_not_accepted) until it is recorded. Never paraphrase the notice into ' +
+      'a different promise.',
+    capabilities: ['terms:record'],
+    readOnly: false,
+    input: z.strictObject({ order_id: id('ord'), quote_id: id('quo'), accepted: z.literal(true) }),
+    handler: async (i, _c, s) => {
+      if (!s.rc) throw new DomainError('conflict', 'This order has no activation notice to accept');
+      const r = await s.rc.acceptNotice({ orderId: i.order_id, quoteId: i.quote_id });
+      return {
+        order_id: r.orderId,
+        accepted_at: r.acceptedAt.toISOString(),
+        activation_notice: r.notice,
+        next_step: 'issue_charge(quote_id) once the policies were accepted (accept_quote_terms).',
+      };
     },
   }),
   define({
@@ -511,7 +550,9 @@ export const TOOLS: readonly ToolDefinition[] = [
     }),
     handler: async (i, c, s) => {
       const bound = await s.accounts.findBoundCustomer(c.identity, c.clientCorrelationId ?? null);
-      return s.billing.set({
+      const gate = s.rc ? await s.rc.getGate(i.order_id) : null;
+      const previousNotice = gate && s.rc ? await s.rc.noticeFor(gate) : null;
+      const r = await s.billing.set({
         orderId: i.order_id,
         data: {
           documentType: (i.document_type as (typeof SIAT_DOCUMENT_TYPE_NAMES)[number] | undefined) ?? null,
@@ -526,6 +567,21 @@ export const TOOLS: readonly ToolDefinition[] = [
         source: 'agent',
         customerId: bound?.id ?? null,
       });
+      // Pending-balance order: the activation notice is worded from this choice (invoice sentence or not).
+      if (!s.rc || gate?.mode !== 'pending_balance' || r.status === 'locked_case_opened') return r;
+      const n = await s.rc.afterBillingChange(i.order_id, previousNotice);
+      return {
+        ...r,
+        activation_notice: n.notice,
+        ...(n.reacceptRequired
+          ? {
+              next_step:
+                'Before issue_charge: READ activation_notice to the customer word for word and ask whether they want ' +
+                'to continue; only after an explicit yes call accept_activation_notice. ' +
+                r.next_step,
+            }
+          : {}),
+      };
     },
   }),
   define({
@@ -818,7 +874,7 @@ export const TOOLS: readonly ToolDefinition[] = [
         termMonths: i.term_months ?? null,
         agentId: c.identity.agentId,
       });
-      return presentCreatedQuote(r);
+      return presentCreatedQuote(r, r.rcGate && s.rc ? await s.rc.noticeFor(r.rcGate) : null);
     },
   }),
   define({
@@ -864,6 +920,17 @@ export const TOOLS: readonly ToolDefinition[] = [
     readOnly: true,
     input: z.strictObject({}),
     handler: async (_i, _c, s) => s.finance.settlementInfo(),
+  }),
+  define({
+    name: 'get_wholesaler_reconciliation',
+    description:
+      'Read-only (finance): live reseller provider figures vs reservations, paid orders awaiting the wholesaler, and RC ' +
+      'ledger totals in the RC account currency (BOB), plus the caps in force (USD converted at the stored FX ' +
+      'rate), computed by code. Never moves money.',
+    capabilities: ['finance:read'],
+    readOnly: true,
+    input: z.strictObject({}),
+    handler: async (_i, _c, s) => (s.rcRelease ? s.rcRelease.reconcile() : { enabled: false }),
   }),
   define({
     name: 'list_board_tasks',

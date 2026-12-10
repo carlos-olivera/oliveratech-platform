@@ -33,6 +33,56 @@ const httpsUrl = z
 /** Treats an empty variable (e.g. cleared in a hosting dashboard) as unset. */
 const unsetIfEmpty = <T extends z.ZodType>(s: T) => z.preprocess((v) => (v === '' ? undefined : v), s);
 
+/** JSON object from an env var; invalid JSON becomes a validation issue (never echoes the value). */
+const jsonEnv = <T extends z.ZodType>(inner: T) =>
+  unsetIfEmpty(
+    z
+      .string()
+      .max(8192)
+      .transform((v, ctx) => {
+        try {
+          return JSON.parse(v) as unknown;
+        } catch {
+          ctx.addIssue({ code: 'custom', message: 'must be valid JSON' });
+          return z.NEVER;
+        }
+      })
+      .pipe(inner)
+      .optional(),
+  );
+const skuKey = z.string().regex(/^[a-z0-9-]{2,40}$/, 'SKU keys are lowercase letters, digits and -');
+const openingHours = z
+  .string()
+  .regex(/^([01]\d|2[0-3]):[0-5]\d-([01]\d|2[0-4]):[0-5]\d$/, 'must look like HH:MM-HH:MM')
+  .refine((v) => {
+    const [a, b] = v.split('-').map((x) => Number(x.slice(0, 2)) * 60 + Number(x.slice(3, 5)));
+    return (b as number) > (a as number) && (b as number) <= 24 * 60;
+  }, 'must end after it starts');
+/** A positive decimal amount with at most 2 decimals (no exponent), e.g. `300` or `4000.50`. */
+const decimal2 = z
+  .string()
+  .trim()
+  .regex(/^\d{1,9}(\.\d{1,2})?$/, 'must be a decimal amount with at most 2 decimals');
+const usdAmount = (def: string) =>
+  unsetIfEmpty(decimal2.optional())
+    .default(def)
+    .transform((v) => Number(v))
+    .refine((v) => v > 0, 'must be greater than 0');
+/** A positive FX rate with at most 6 decimals, e.g. `10.00`; kept as the exact string. */
+const rate6 = (def: string) =>
+  unsetIfEmpty(
+    z
+      .string()
+      .trim()
+      .regex(/^\d{1,6}(\.\d{1,6})?$/, 'must be a decimal rate with at most 6 decimals')
+      .optional(),
+  )
+    .default(def)
+    .refine((v) => Number(v) > 0, 'must be greater than 0');
+/** Cost table entry: account-currency minor units per seat-month, one number or new/renewal prices. */
+const costMinor = z.number().int().min(0).max(100_000_000);
+const costEntry = z.union([costMinor, z.strictObject({ new: costMinor, renewal: costMinor })]);
+
 /** PostHog is used only with key + host + pseudonym key; otherwise analytics is a no-op. */
 export function analyticsMode(c: Config): 'posthog' | 'disabled' | 'disabled_missing_pseudonym_key' {
   if (!c.POSTHOG_API_KEY || !c.POSTHOG_HOST) return 'disabled';
@@ -376,6 +426,108 @@ const schema = z
         .regex(/^[a-z0-9_]{1,512}$/, 'WhatsApp template names are lowercase letters, digits and _')
         .optional(),
     ),
+
+    // Wholesaler (reseller provider) balance gate — docs/reseller-provider-balance.md. Inert unless OT_RC_ENABLED=true.
+    OT_RC_ENABLED: bool.default(false),
+    /** Must be overridable: calls must leave from the IP allow-listed at RC (e.g. via a proxy). */
+    OT_RC_API_BASE_URL: unsetIfEmpty(httpsUrl.optional()).default('https://httpapi.com'),
+    /**
+     * Forward proxy for reseller provider calls only (fixed egress IP), `http://user:pass@host:3128`. Secret.
+     * Unset in production with OT_RC_ENABLED=true: the app boots, but every RC call fails closed
+     * (`rc_proxy_not_configured`) and an alert is raised.
+     */
+    OT_RC_PROXY_URL: unsetIfEmpty(
+      z
+        .string()
+        .max(2048)
+        .refine((v) => {
+          if (!URL.canParse(v)) return false;
+          const u = new URL(v);
+          return (
+            (u.protocol === 'http:' || u.protocol === 'https:') &&
+            !!u.hostname &&
+            u.pathname === '/' &&
+            !u.search
+          );
+        }, 'must be an http(s)://[user:password@]host:port URL')
+        .optional(),
+    ),
+    OT_RC_AUTH_USERID: unsetIfEmpty(
+      z
+        .string()
+        .regex(/^\d{1,20}$/, 'must be the numeric RC reseller id')
+        .optional(),
+    ),
+    /** `reseller-id` of the balance read (required by RC); unset = OT_RC_AUTH_USERID. */
+    OT_RC_RESELLER_ID: unsetIfEmpty(
+      z
+        .string()
+        .regex(/^\d{1,20}$/, 'must be the numeric RC reseller id')
+        .optional(),
+    ),
+    /** Currency RC bills the wallet in (account/selling currency). Every RC-side amount uses it. */
+    OT_RC_ACCOUNT_CURRENCY: unsetIfEmpty(
+      z
+        .string()
+        .regex(/^[A-Z]{3}$/, 'must be an ISO 4217 code such as BOB')
+        .optional(),
+    ).default('BOB'),
+    OT_RC_API_KEY: unsetIfEmpty(z.string().min(16).max(256).optional()),
+    OT_RC_REGION: unsetIfEmpty(
+      z
+        .string()
+        .regex(/^[a-z]{2,8}$/, 'RC region path segment (e.g. gbl)')
+        .optional(),
+    ).default('gbl'),
+    OT_RC_CUSTOMER_ID: unsetIfEmpty(
+      z
+        .string()
+        .regex(/^\d{1,20}$/, 'must be the numeric RC customer id')
+        .optional(),
+    ),
+    /** SKU → RC plan id, e.g. {"ws-starter":"1234"}. */
+    OT_RC_PLAN_MAP_JSON: jsonEnv(z.record(skuKey, z.string().regex(/^[A-Za-z0-9_-]{1,40}$/))),
+    /**
+     * SKU → wholesale cost in ACCOUNT-currency minor units (e.g. BOB centavos) per seat per month, from RC's
+     * reseller-price.json: a number for every operation or `{"new":n,"renewal":n}`. Deployment config; never
+     * committed.
+     */
+    OT_RC_COST_TABLE_JSON: jsonEnv(z.record(skuKey, costEntry)),
+    OT_RC_BALANCE_MARGIN_PCT: z.coerce.number().min(0).max(100).multipleOf(0.01).default(10),
+    /** Default caps in USD (business policy), used while no DB row exists; converted with the FX rate. */
+    OT_RC_MAX_ORDER_USD: usdAmount('100'),
+    OT_RC_MAX_DAY_USD: usdAmount('400'),
+    /** Hard ceilings (USD) for caps changed through the admin endpoint / CLI. */
+    OT_RC_LIMITS_CEILING_ORDER_USD: usdAmount('900'),
+    OT_RC_LIMITS_CEILING_DAY_USD: usdAmount('1900'),
+    /** Low-balance threshold in the ACCOUNT currency; unset → 2 × 12 months of ws-standard, else USD 100. */
+    OT_RC_LOW_BALANCE: unsetIfEmpty(decimal2.optional()),
+    /** USD → account-currency rate used until a stored rate exists (and as the first ±10 % reference). */
+    OT_RC_FX_USD_BOB_FALLBACK: rate6('10.00'),
+    /** Absolute bounds of any stored/fallback rate (applied even with force). */
+    OT_RC_FX_MIN: rate6('3'),
+    OT_RC_FX_MAX: rate6('20'),
+    /** Bearer token of GET/POST /admin/rc/limits and /admin/rc/fx-rate; unset = endpoints disabled (404). */
+    OT_RC_LIMITS_ADMIN_TOKEN: unsetIfEmpty(
+      z.string().min(32, 'must be at least 32 characters').max(512).optional(),
+    ),
+    OT_RC_LIMITS_RATE_PER_MINUTE: int(10, 1, 600),
+    OT_BUSINESS_HOURS_WEEKDAY: unsetIfEmpty(openingHours.optional()).default('08:00-18:00'),
+    /** Saturday opening hours; `closed` = Saturday closed. Sunday is always closed. */
+    OT_BUSINESS_HOURS_SATURDAY: unsetIfEmpty(z.union([openingHours, z.literal('closed')]).optional()).default(
+      '08:00-16:00',
+    ),
+    /** Finance alerts (e-mail via the Resend notices sender). Unset → alert e-mails skipped (warn log). */
+    OT_FINANCE_ALERT_EMAIL: unsetIfEmpty(z.string().email().max(254).optional()),
+    OT_GROKBOT_FINANCE_WEBHOOK_URL: unsetIfEmpty(httpsUrl.optional()),
+    OT_GROKBOT_FINANCE_WEBHOOK_SECRET: unsetIfEmpty(
+      z.string().min(32, 'must be at least 32 characters').max(512).optional(),
+    ),
+    /** Bearer token of POST /admin/rc/release-pending; unset = endpoint disabled (404). */
+    OT_FINANCE_RELEASE_TOKEN: unsetIfEmpty(
+      z.string().min(32, 'must be at least 32 characters').max(512).optional(),
+    ),
+    OT_FINANCE_RELEASE_RATE_PER_MINUTE: int(6, 1, 600),
   })
   .superRefine((c, ctx) => {
     const req = (cond: boolean, path: string, message: string) => {
@@ -552,6 +704,50 @@ const schema = z
       'VOICE_WARN_AT_SECONDS',
       'must be lower than VOICE_MAX_CALL_SECONDS',
     );
+    if (c.OT_RC_ENABLED && prod) {
+      for (const k of [
+        'OT_RC_AUTH_USERID',
+        'OT_RC_API_KEY',
+        'OT_RC_CUSTOMER_ID',
+        'OT_RC_PLAN_MAP_JSON',
+      ] as const)
+        req(c[k] !== undefined, k, 'required when OT_RC_ENABLED=true in production');
+    }
+    req(
+      c.OT_RC_MAX_ORDER_USD <= c.OT_RC_MAX_DAY_USD,
+      'OT_RC_MAX_ORDER_USD',
+      'must not exceed OT_RC_MAX_DAY_USD',
+    );
+    req(
+      c.OT_RC_MAX_ORDER_USD <= c.OT_RC_LIMITS_CEILING_ORDER_USD,
+      'OT_RC_MAX_ORDER_USD',
+      'must not exceed OT_RC_LIMITS_CEILING_ORDER_USD',
+    );
+    req(
+      c.OT_RC_MAX_DAY_USD <= c.OT_RC_LIMITS_CEILING_DAY_USD,
+      'OT_RC_MAX_DAY_USD',
+      'must not exceed OT_RC_LIMITS_CEILING_DAY_USD',
+    );
+    const rateNum = (v: string) => Number(v);
+    req(rateNum(c.OT_RC_FX_MIN) < rateNum(c.OT_RC_FX_MAX), 'OT_RC_FX_MIN', 'must be lower than OT_RC_FX_MAX');
+    req(
+      rateNum(c.OT_RC_FX_USD_BOB_FALLBACK) >= rateNum(c.OT_RC_FX_MIN) &&
+        rateNum(c.OT_RC_FX_USD_BOB_FALLBACK) <= rateNum(c.OT_RC_FX_MAX),
+      'OT_RC_FX_USD_BOB_FALLBACK',
+      'must be within OT_RC_FX_MIN..OT_RC_FX_MAX',
+    );
+    // Separate credentials: the release token never opens the caps/FX endpoints and vice versa.
+    if (c.OT_RC_LIMITS_ADMIN_TOKEN && c.OT_RC_LIMITS_ADMIN_TOKEN === c.OT_FINANCE_RELEASE_TOKEN)
+      req(false, 'OT_RC_LIMITS_ADMIN_TOKEN', 'must differ from OT_FINANCE_RELEASE_TOKEN');
+    if (!!c.OT_GROKBOT_FINANCE_WEBHOOK_URL !== !!c.OT_GROKBOT_FINANCE_WEBHOOK_SECRET) {
+      req(
+        false,
+        c.OT_GROKBOT_FINANCE_WEBHOOK_URL
+          ? 'OT_GROKBOT_FINANCE_WEBHOOK_SECRET'
+          : 'OT_GROKBOT_FINANCE_WEBHOOK_URL',
+        'OT_GROKBOT_FINANCE_WEBHOOK_URL and OT_GROKBOT_FINANCE_WEBHOOK_SECRET must be set together',
+      );
+    }
     if (c.STORAGE === 'postgres')
       req(
         c.EMBEDDINGS_DIM === 256,

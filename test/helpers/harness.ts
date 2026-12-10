@@ -57,6 +57,14 @@ import type { WebhookRequest } from '../../src/ports/payments.js';
 import type { AnalyticsEvent, AnalyticsSink } from '../../src/ports/analytics.js';
 import { AnalyticsEmitter } from '../../src/application/analytics.js';
 import type { Repos, TransactionRunner } from '../../src/ports/repositories.js';
+import { FakeResellerProviderClient } from '../../src/adapters/reseller-provider/fake-client.js';
+import { HUMAN_INVOICE_TASK_REASON } from '../../src/application/invoice-enqueue.js';
+import { RecordingFinanceWebhookSender } from '../../src/adapters/reseller-provider/finance-webhook.js';
+import { ResellerProviderWorkspaceWholesaler } from '../../src/adapters/reseller-provider/workspace-wholesaler.js';
+import type { RcSettings } from '../../src/application/context.js';
+import { DEFAULT_BUSINESS_CALENDAR } from '../../src/domain/business-calendar.js';
+import type { LicenseActiveWhatsAppHook, ResellerProviderClient } from '../../src/ports/reseller-provider.js';
+import type { WorkspaceWholesaler } from '../../src/products/workspace/index.js';
 
 /** Fixture secret for HMAC tests only — not a real secret of any system. */
 export const TEST_WEBHOOK_SECRET = 'whsec_test_fixture_not_a_real_secret';
@@ -104,6 +112,26 @@ export class RecordingAnalyticsSink implements AnalyticsSink {
   }
 }
 
+/**
+ * Fictitious wholesale costs for tests (BOB centavos per seat per month) and the RC plan ids they map to.
+ * Not real prices of any business.
+ */
+export const TEST_RC_COSTS: Record<string, number> = { 'ws-starter': 100, 'ws-standard': 200 };
+export const TEST_RC_PLANS: Record<string, string> = {
+  'ws-starter': 'plan-fx-1',
+  'ws-standard': 'plan-fx-2',
+};
+export const TEST_RC_CUSTOMER_ID = '1000001';
+export const TEST_FINANCE_EMAIL = 'finanzas@example.com';
+
+/** Records the (no-op) WhatsApp licence-active hook calls. */
+export class RecordingWhatsAppHook implements LicenseActiveWhatsAppHook {
+  readonly orderIds: string[] = [];
+  async notifyLicenseActive(orderId: string) {
+    this.orderIds.push(orderId);
+  }
+}
+
 export const DEFAULT_RULES: BusinessRules = {
   quoteValidityHours: 24,
   caps: { maxQuantity: 50, maxAmountMinor: 500_000 },
@@ -133,6 +161,10 @@ export interface Harness {
   executor: ToolExecutor;
   logLines: string[];
   logger: Logger;
+  /** reseller provider fakes when the harness was created with `rc`, else null. */
+  rcClient: FakeResellerProviderClient | null;
+  financeWebhook: RecordingFinanceWebhookSender | null;
+  waHook: RecordingWhatsAppHook | null;
   as(role: AgentRole, agentId?: string): AgentIdentity;
   call(role: AgentRole, tool: string, args: unknown): Promise<{ ok: boolean; data?: any; error?: any }>;
 }
@@ -166,6 +198,18 @@ export async function createHarness(
       session?: Partial<AccountSettings['session']>;
       reminders?: Partial<AccountSettings['reminders']>;
     };
+    /**
+     * Enables the reseller provider balance gate with a fake RC client (balance in BOB centavos, default 0), a
+     * recording finance webhook (null = webhook not configured) and fixture costs/plans, plus overrides.
+     */
+    rc?: Partial<Omit<RcSettings, 'client' | 'webhook'>> & {
+      balanceMinor?: number;
+      webhook?: boolean;
+      /** Share one fake RC between harnesses (e.g. two service instances on one database). */
+      client?: FakeResellerProviderClient;
+      /** Use this RC client (e.g. the HTTP adapter with a fake fetch) instead of the fake. */
+      port?: ResellerProviderClient;
+    };
     /** SIAT invoicing: enabled with the mock provider and fixture issuer, plus overrides. */
     invoicing?: Partial<InvoicingSettings>;
     /** Price table (default: the fictitious example table). */
@@ -175,20 +219,43 @@ export async function createHarness(
   const clock = opts.clock ?? new ManualClock('2026-03-10T12:00:00.000Z');
   // A shared database outlives each harness: sequential ids would restart at 1 and collide.
   const ids = opts.ids ?? (opts.repos ? uuidIds : new SequentialIds());
-  const memory = opts.repos ? null : createMemoryRepos();
+  const memory = opts.repos ? null : createMemoryRepos({ seedAt: clock.now() });
   const repos = (opts.repos ?? memory) as Repos;
   const tx = opts.tx ?? memoryTx(repos);
   const logLines: string[] = [];
   const logger = createLogger({ level: 'debug', sink: (l) => logLines.push(l) });
   const provider = new FakePaymentProvider(() => clock.now());
   const wholesaler = opts.wholesaler ?? new FakeWholesaler();
+  const rcClient = opts.rc
+    ? (opts.rc.client ??
+      new FakeResellerProviderClient(opts.rc.balanceMinor ?? 0, (req) => {
+        const sku = Object.keys(TEST_RC_PLANS).find((k) => TEST_RC_PLANS[k] === req.planId) ?? '';
+        return (TEST_RC_COSTS[sku] ?? 0) * req.seats * req.months;
+      }))
+    : null;
+  const financeWebhook = opts.rc && opts.rc.webhook !== false ? new RecordingFinanceWebhookSender() : null;
+  const waHook = opts.rc ? new RecordingWhatsAppHook() : null;
+  const rcPort: ResellerProviderClient | null = opts.rc?.port ?? rcClient;
+  const workspaceWholesaler: WorkspaceWholesaler = rcPort
+    ? new ResellerProviderWorkspaceWholesaler({
+        client: rcPort,
+        customerId: TEST_RC_CUSTOMER_ID,
+        planMap: TEST_RC_PLANS,
+      })
+    : wholesaler;
   const dns = new StaticDnsResolver({
     'example-customer.test': { ns: ['ns1.example.test'], mx: ['mx.mailhost.test'] },
     'existing-tenant.test': { ns: ['ns1.example.test'], mx: ['aspmx.suite-provider.test'] },
     'other-customer.test': { ns: ['ns1.example.test'], mx: ['mx.mailhost.test'] },
   });
   const products = new ProductRegistry()
-    .register(createWorkspacePlugin({ dns, wholesaler, existingTenantMxSuffixes: ['suite-provider.test'] }))
+    .register(
+      createWorkspacePlugin({
+        dns,
+        wholesaler: workspaceWholesaler,
+        existingTenantMxSuffixes: ['suite-provider.test'],
+      }),
+    )
     .register(virtualCardPlugin)
     .register(mobileTopupPlugin)
     .register(softwareSubscriptionPlugin);
@@ -280,6 +347,41 @@ export async function createHarness(
       },
     },
     accounts,
+    rc:
+      opts.rc && rcPort && waHook
+        ? {
+            client: rcPort,
+            productType: 'workspace',
+            accountCurrency: 'BOB',
+            costTable: TEST_RC_COSTS,
+            marginPct: 5,
+            // USD 15 / USD 25 → Bs 150.00 / Bs 250.00 at the seeded 10.00 (small fixtures, same rules).
+            maxOrderUsdMinor: 15_00,
+            maxDayUsdMinor: 25_00,
+            ceilingOrderUsdMinor: 900_00,
+            ceilingDayUsdMinor: 1900_00,
+            lowBalanceMinor: 2 * 12 * (TEST_RC_COSTS['ws-standard'] as number),
+            lowBalanceAlertIntervalMs: 12 * 3_600_000,
+            fx: {
+              fallbackRateMicros: 12_050_000n,
+              minRateMicros: 3_000_000n,
+              maxRateMicros: 20_000_000n,
+              staleAfterMs: 72 * 3_600_000,
+              maxChangePct: 10,
+            },
+            limitsCacheMs: 5_000,
+            calendar: DEFAULT_BUSINESS_CALENDAR,
+            slaBusinessHours: 2,
+            financeAlertEmail: TEST_FINANCE_EMAIL,
+            whatsappHook: waHook,
+            ...Object.fromEntries(
+              Object.entries(opts.rc).filter(
+                ([k]) => !['balanceMinor', 'webhook', 'client', 'port'].includes(k),
+              ),
+            ),
+            webhook: financeWebhook,
+          }
+        : null,
     ...(invoicing ? { invoicing } : {}),
     ...(opts.analyticsSink
       ? {
@@ -323,6 +425,9 @@ export async function createHarness(
     executor,
     logLines,
     logger,
+    rcClient,
+    financeWebhook,
+    waHook,
     as,
     call: async (role, tool, args) =>
       executor.execute(as(role), tool, args, `test-${++n}`) as Promise<{
@@ -455,7 +560,7 @@ export async function quoteAndCharge(
     product_type: o.productType ?? 'workspace',
     sku: o.sku ?? 'ws-starter',
     quantity: o.quantity ?? 2,
-    term_months: o.productType && o.productType !== 'workspace' ? undefined : (o.termMonths ?? 1),
+    term_months: o.productType && o.productType !== 'workspace' ? undefined : (o.termMonths ?? 12),
     ...(o.operation ? { operation: o.operation } : {}),
     facts: o.facts ?? { domain: 'example-customer.test' },
   });
@@ -684,4 +789,18 @@ export async function cancelSubscriptionsOfLead(h: Harness, leadId: string) {
   if (!customer) return;
   for (const s of await h.repos.subscriptions.listForCustomer(customer.id))
     if (s.status !== 'cancelled') await h.services.accounts.cancelSubscription(s.id, 'board:test');
+}
+
+/**
+ * Tax-invoice trail of a quote's charge: invoice jobs (invoicing on) and open human `invoice_due` tasks
+ * (invoicing off). Exactly one of the two per paid charge, none for "sin factura".
+ */
+export async function invoiceTrail(h: Harness, quoteId: string) {
+  const charge = await h.repos.charges.getByQuote(quoteId);
+  if (!charge) return { jobs: 0, tasks: 0 };
+  const jobs = await h.repos.invoiceJobs.listForCharge(charge.id);
+  const tasks = (await h.repos.boardTasks.listOpen()).filter(
+    (t) => t.kind === 'invoice_due' && t.reason === HUMAN_INVOICE_TASK_REASON && t.orderId === charge.orderId,
+  );
+  return { jobs: jobs.length, tasks: tasks.length };
 }

@@ -11,6 +11,13 @@ import type { IssuerConfig } from '../domain/invoicing.js';
 import type { EmailWebhookVerifier, InboundEmailSource, InvoicingProvider } from '../ports/invoicing.js';
 import type { ChannelGateway } from '../ports/misc.js';
 import type { PaymentProvider } from '../ports/payments.js';
+import type {
+  FinanceWebhookSender,
+  LicenseActiveWhatsAppHook,
+  ResellerProviderClient,
+} from '../ports/reseller-provider.js';
+import type { BusinessCalendar } from '../domain/business-calendar.js';
+import type { RcCostTable } from '../domain/rc-balance.js';
 import type { Repos, TransactionRunner } from '../ports/repositories.js';
 import type { ElevenLabsAccount, PostCallWebhookVerifier } from '../ports/web-agent.js';
 import { type AnalyticsEmitter, disabledAnalytics } from './analytics.js';
@@ -117,6 +124,56 @@ export const DEFAULT_ACCOUNT_SETTINGS: AccountSettings = {
   otpMinResponseMs: 400,
 };
 
+/**
+ * Wholesaler (reseller provider) balance gate (docs/reseller-provider-balance.md). Present only when
+ * OT_RC_ENABLED=true; absent/null keeps the previous behaviour exactly.
+ */
+export interface RcSettings {
+  client: ResellerProviderClient;
+  /** Product type whose orders are gated (the RC-fulfilled product). */
+  productType: string;
+  /**
+   * RC account currency (OT_RC_ACCOUNT_CURRENCY, default BOB): every RC-side amount (balance, reservations,
+   * ledger, cost, required, converted caps, thresholds) is in its minor units.
+   */
+  accountCurrency: string;
+  /** SKU → account-currency minor per seat per month, one number or `{ new, renewal }` (OT_RC_COST_TABLE_JSON). */
+  costTable: RcCostTable;
+  marginPct: number;
+  /** Env DEFAULT caps in USD minor (OT_RC_MAX_ORDER_USD / _DAY_USD), used while no `rc_limits` row exists. */
+  maxOrderUsdMinor: number;
+  maxDayUsdMinor: number;
+  /** Hard ceilings (USD minor) for DB caps: changes above are refused, stored values above are clamped. */
+  ceilingOrderUsdMinor: number;
+  ceilingDayUsdMinor: number;
+  /** OT_RC_LOW_BALANCE in account-currency minor; null = derived (2 × 12 months ws-standard, else USD 100). */
+  lowBalanceMinor: number | null;
+  /** Minimum time between two throttled alerts of one kind (12 h): low balance, proxy missing, stale FX. */
+  lowBalanceAlertIntervalMs: number;
+  /** USD → account-currency FX rate (micros). Ignored when the account currency is USD (rate 1). */
+  fx: {
+    /** OT_RC_FX_USD_BOB_FALLBACK: used until a stored rate exists, and as the first ±10 % reference. */
+    fallbackRateMicros: bigint;
+    /** OT_RC_FX_MIN / OT_RC_FX_MAX: absolute bounds, applied even with `force`. */
+    minRateMicros: bigint;
+    maxRateMicros: bigint;
+    /** A stored rate older than this still applies but raises `rc.fx_rate.stale` (72 h). */
+    staleAfterMs: number;
+    /** Largest change accepted without `force` (10 %). */
+    maxChangePct: number;
+  };
+  /** Cache of the effective caps/FX (≤ 5 s; invalidated by every change in this process). */
+  limitsCacheMs: number;
+  calendar: BusinessCalendar;
+  /** Activation SLA after payment, in business hours (2). */
+  slaBusinessHours: number;
+  /** OT_FINANCE_ALERT_EMAIL; null → alert e-mails skipped (warn log). */
+  financeAlertEmail: string | null;
+  /** Signed finance webhook; null → skipped. */
+  webhook: FinanceWebhookSender | null;
+  whatsappHook: LicenseActiveWhatsAppHook;
+}
+
 /** Replies of the invoicing provider through Resend Inbound (docs/siat-invoicing.md §5). */
 export interface InvoiceInboundSettings {
   /** INVOICE_INBOUND_ENABLED and a webhook secret: the route exists and replies are processed. */
@@ -219,6 +276,8 @@ export interface AppContext {
   web?: WebAgentSettings;
   /** Customer accounts; absent = defaults (portal disabled, e-mail and storage not configured). */
   accounts?: AccountSettings;
+  /** Wholesaler balance gate; absent/null = disabled (OT_RC_ENABLED=false). */
+  rc?: RcSettings | null;
   /** SIAT invoicing; absent = defaults (off: invoice_due tasks for humans, as before). */
   invoicing?: InvoicingSettings;
 }

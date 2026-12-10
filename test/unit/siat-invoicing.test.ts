@@ -894,9 +894,11 @@ describe('worker: request e-mail sent at any hour, SLA in business hours', () =>
     expect((await openTasks(h)).map((t) => t.reason)).toEqual(['invoice_rejected:provider_refused:http_422']);
   });
 
-  it('monthly term or FX totals that do not reconcile → needs_review, nothing sent, no reference', async () => {
-    const h = await H();
-    const r = await requested(h, { termMonths: 1 });
+  it('no provider code or FX totals that do not reconcile → needs_review, nothing sent, no reference', async () => {
+    // No provider code for the SKU (workspace is sold for 12 months only, so an empty code map stands in for
+    // the former monthly-term case).
+    const h = await H({ productCodes: {} });
+    const r = await requested(h);
     expect(r.job).toMatchObject({
       status: 'needs_review',
       needsReviewReason: 'no_provider_product_code',
@@ -1073,8 +1075,8 @@ describe('board operations (CLI only)', () => {
     await providerReply(h, { ...r.job, requestMessageId: sub.messageId }, { subject: 'Factura adjunta' });
     expect((await jobOf(h, r.job.id)).status).toBe('validated');
     await expect(h.services.invoicing.resend(r.job.id, 'board:t')).rejects.toThrow(/only a sent/);
-    const h2 = await H();
-    const r2 = await requested(h2, { termMonths: 1 });
+    const h2 = await H({ productCodes: {} });
+    const r2 = await requested(h2);
     await expect(h2.services.invoicing.resend(r2.job.id, 'board:t')).rejects.toThrow(/only a sent/);
   });
 
@@ -1175,10 +1177,10 @@ describe('board operations (CLI only)', () => {
   });
 
   it('invoice-add-users: amount must equal the paid charge and divide exactly; GWS-ADD-USR line', async () => {
-    const h = await H();
-    // A charge paid while the order line cannot be invoiced (monthly term) → job needs review.
-    const r = await requested(h, { termMonths: 1, quantity: 2 });
-    const amount = r.charge.amountMinor; // 2 × 8300
+    // A charge paid while the order line cannot be invoiced (no provider code for the SKU) → job needs review.
+    const h = await H({ productCodes: {} });
+    const r = await requested(h, { quantity: 2 });
+    const amount = r.charge.amountMinor; // 2 × 12 × 8300
     await expect(
       h.services.invoicing.addUsers({
         chargeId: r.charge.id,
@@ -1190,7 +1192,7 @@ describe('board operations (CLI only)', () => {
     await expect(
       h.services.invoicing.addUsers({
         chargeId: r.charge.id,
-        quantity: 3,
+        quantity: 7, // 2 × 12 × 8300 is not a multiple of 7
         amountMinor: amount,
         boardActor: 'board:t',
       }),
@@ -1204,13 +1206,13 @@ describe('board operations (CLI only)', () => {
     expect(a.line).toEqual({
       productCode: 'GWS-ADD-USR',
       quantity: 2,
-      unitPriceMinor: 8300,
+      unitPriceMinor: 12 * 8300,
       subtotalMinor: amount,
     });
     expect((await jobOf(h, r.job.id)).status).toBe('cancelled');
     await h.services.invoicing.runOnce();
     expect(h.invoicer.submissions.at(-1)!.text).toContain(
-      'Código de producto: GWS-ADD-USR\nCantidad: 2\nPrecio unitario: Bs 83,00\nSubtotal: Bs 166,00',
+      'Código de producto: GWS-ADD-USR\nCantidad: 2\nPrecio unitario: Bs 996,00\nSubtotal: Bs 1.992,00',
     );
     await expect(
       h.services.invoicing.addUsers({

@@ -7,6 +7,9 @@ import { DomainError } from '../errors.js';
  *   draft → quoted → charge_issued → paid → data_confirmed → provisioning → active
  *                                                                        ↘ failed
  *   any non-terminal state may move to awaiting_human (caps, mismatches, escalations).
+ *
+ *   Wholesaler balance gate (docs/reseller-provider-balance.md, only with OT_RC_ENABLED=true):
+ *   paid | data_confirmed → awaiting_balance → provisioning (release) | awaiting_human | cancelled
  */
 export const ORDER_STATES = [
   'draft',
@@ -18,6 +21,8 @@ export const ORDER_STATES = [
   'active',
   'failed',
   'awaiting_human',
+  /** Paid, waiting for the wholesaler (reseller provider) balance to cover the activation. */
+  'awaiting_balance',
   'expired',
   'cancelled',
 ] as const;
@@ -29,8 +34,11 @@ const TRANSITIONS: Record<OrderState, readonly OrderState[]> = {
   quoted: ['charge_issued', 'expired', 'cancelled', 'awaiting_human'],
   // `paid` is reachable ONLY through PaymentEventService after a verified provider webhook.
   charge_issued: ['paid', 'expired', 'cancelled', 'awaiting_human'],
-  paid: ['data_confirmed', 'awaiting_human'],
-  data_confirmed: ['provisioning', 'awaiting_human'],
+  paid: ['data_confirmed', 'awaiting_balance', 'awaiting_human'],
+  data_confirmed: ['provisioning', 'awaiting_balance', 'awaiting_human'],
+  // Released (finance top-up + release run, or board decision); never reachable from an MCP tool.
+  // `cancelled` is a board decision (refund handled manually by humans).
+  awaiting_balance: ['provisioning', 'awaiting_human', 'cancelled'],
   provisioning: ['active', 'failed', 'awaiting_human'],
   active: [],
   failed: ['awaiting_human'],
@@ -46,7 +54,8 @@ export const TERMINAL_STATES: readonly OrderState[] = ['active', 'cancelled'];
 
 /**
  * States in which the business has verifiably received money for the order. `failed` is included:
- * it is reachable only via paid → data_confirmed → provisioning → failed. Orders in `awaiting_human`
+ * it is reachable only via paid → data_confirmed → provisioning → failed; `awaiting_balance` only via
+ * paid / data_confirmed. Orders in `awaiting_human`
  * may or may not be paid — use `isOrderPaid` (application/orders.ts), which also checks the charge.
  */
 export const PAID_OR_LATER: readonly OrderState[] = [
@@ -55,6 +64,7 @@ export const PAID_OR_LATER: readonly OrderState[] = [
   'provisioning',
   'active',
   'failed',
+  'awaiting_balance',
 ];
 
 export function canTransition(from: OrderState, to: OrderState): boolean {

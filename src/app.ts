@@ -32,8 +32,18 @@ import type {
   AccountSettings,
   AppContext,
   InvoicingSettings,
+  RcSettings,
   WebAgentSettings,
 } from './application/context.js';
+import { NoopLicenseActiveWhatsAppHook } from './adapters/invoicing/index.js';
+import { FakeResellerProviderClient } from './adapters/reseller-provider/fake-client.js';
+import { HttpFinanceWebhookSender } from './adapters/reseller-provider/finance-webhook.js';
+import { HttpResellerProviderClient } from './adapters/reseller-provider/http-client.js';
+import { ResellerProviderWorkspaceWholesaler } from './adapters/reseller-provider/workspace-wholesaler.js';
+import { parseOpeningWindow, weeklyCalendar } from './domain/business-calendar.js';
+import { amountToMinor } from './domain/rc-balance.js';
+import { parseRateMicros6 } from './domain/rc-limits.js';
+import type { ResellerProviderClient } from './ports/reseller-provider.js';
 import { KbService } from './application/kb-service.js';
 import { createServices, type Services } from './application/services.js';
 import { analyticsMode, type Config, issuerConfigFromJson, productCodesFromJson } from './config/env.js';
@@ -63,6 +73,85 @@ export interface App {
   pool: pg.Pool | null;
   analytics: AnalyticsEmitter;
   close(): Promise<void>;
+}
+
+/**
+ * reseller provider settings from validated config. Without credentials (non-production only — production
+ * config requires them) the in-memory fake client is used, with a warning: nothing is ever bought.
+ */
+export function buildRcSettings(config: Config, logger: Logger, now: () => Date): RcSettings {
+  let client: ResellerProviderClient;
+  if (config.OT_RC_AUTH_USERID && config.OT_RC_API_KEY) {
+    // RC calls (and only those) go through the forward proxy with the fixed egress IP. Production without it
+    // boots, but every RC call fails closed (rc_proxy_not_configured) and raises an alert.
+    const requireProxy = config.NODE_ENV === 'production';
+    client = new HttpResellerProviderClient({
+      baseUrl: config.OT_RC_API_BASE_URL,
+      authUserId: config.OT_RC_AUTH_USERID,
+      apiKey: config.OT_RC_API_KEY,
+      resellerId: config.OT_RC_RESELLER_ID ?? config.OT_RC_AUTH_USERID,
+      region: config.OT_RC_REGION,
+      proxyUrl: config.OT_RC_PROXY_URL ?? null,
+      requireProxy,
+      logger,
+    });
+    if (!config.OT_RC_PROXY_URL)
+      logger[requireProxy ? 'error' : 'warn'](
+        requireProxy
+          ? 'OT_RC_PROXY_URL not set: reseller provider calls are refused (rc_proxy_not_configured)'
+          : 'OT_RC_PROXY_URL not set: reseller provider calls go direct (non-production only)',
+        { errorCode: 'rc_proxy_not_configured' },
+      );
+  } else {
+    logger.warn('OT_RC_ENABLED without reseller provider credentials: using the fake client (development only)');
+    client = new FakeResellerProviderClient(0);
+  }
+  const costTable = config.OT_RC_COST_TABLE_JSON ?? {};
+  const rate = (v: string) => {
+    const micros = parseRateMicros6(v);
+    if (micros === null) throw new RangeError('invalid FX rate in configuration');
+    return micros;
+  };
+  return {
+    client,
+    productType: 'workspace',
+    accountCurrency: config.OT_RC_ACCOUNT_CURRENCY,
+    costTable,
+    marginPct: config.OT_RC_BALANCE_MARGIN_PCT,
+    maxOrderUsdMinor: amountToMinor(config.OT_RC_MAX_ORDER_USD),
+    maxDayUsdMinor: amountToMinor(config.OT_RC_MAX_DAY_USD),
+    ceilingOrderUsdMinor: amountToMinor(config.OT_RC_LIMITS_CEILING_ORDER_USD),
+    ceilingDayUsdMinor: amountToMinor(config.OT_RC_LIMITS_CEILING_DAY_USD),
+    lowBalanceMinor:
+      config.OT_RC_LOW_BALANCE !== undefined ? amountToMinor(Number(config.OT_RC_LOW_BALANCE)) : null,
+    lowBalanceAlertIntervalMs: 12 * 3_600_000,
+    fx: {
+      fallbackRateMicros: rate(config.OT_RC_FX_USD_BOB_FALLBACK),
+      minRateMicros: rate(config.OT_RC_FX_MIN),
+      maxRateMicros: rate(config.OT_RC_FX_MAX),
+      staleAfterMs: 72 * 3_600_000,
+      maxChangePct: 10,
+    },
+    limitsCacheMs: 5_000,
+    calendar: weeklyCalendar(
+      parseOpeningWindow(config.OT_BUSINESS_HOURS_WEEKDAY),
+      config.OT_BUSINESS_HOURS_SATURDAY === 'closed'
+        ? null
+        : parseOpeningWindow(config.OT_BUSINESS_HOURS_SATURDAY),
+    ),
+    slaBusinessHours: 2,
+    financeAlertEmail: config.OT_FINANCE_ALERT_EMAIL ?? null,
+    webhook:
+      config.OT_GROKBOT_FINANCE_WEBHOOK_URL && config.OT_GROKBOT_FINANCE_WEBHOOK_SECRET
+        ? new HttpFinanceWebhookSender({
+            url: config.OT_GROKBOT_FINANCE_WEBHOOK_URL,
+            secret: config.OT_GROKBOT_FINANCE_WEBHOOK_SECRET,
+            logger,
+            now,
+          })
+        : null,
+    whatsappHook: new NoopLicenseActiveWhatsAppHook(),
+  };
 }
 
 /** Composition root: wires adapters to ports according to validated configuration. */
@@ -118,12 +207,21 @@ export async function buildApp(config: Config, opts: { logger?: Logger } = {}): 
     toleranceSeconds: config.KAIA_PAY_WEBHOOK_TOLERANCE_SECONDS,
   });
 
+  // Wholesaler (reseller provider) balance gate: wired only with OT_RC_ENABLED=true (inert otherwise).
+  const rc = config.OT_RC_ENABLED ? buildRcSettings(config, logger, () => clock.now()) : null;
+
   const dns = config.DNS_RESOLVER === 'offline' ? new OfflineDevDnsResolver() : await createNodeDnsResolver();
   const products = new ProductRegistry()
     .register(
       createWorkspacePlugin({
         dns,
-        wholesaler: new UnconfiguredWorkspaceWholesaler(),
+        wholesaler: rc
+          ? new ResellerProviderWorkspaceWholesaler({
+              client: rc.client,
+              customerId: config.OT_RC_CUSTOMER_ID ?? '',
+              planMap: config.OT_RC_PLAN_MAP_JSON ?? {},
+            })
+          : new UnconfiguredWorkspaceWholesaler(),
         existingTenantMxSuffixes: config.WORKSPACE_EXISTING_TENANT_MX_SUFFIXES,
       }),
     )
@@ -345,6 +443,7 @@ export async function buildApp(config: Config, opts: { logger?: Logger } = {}): 
     analytics,
     web,
     accounts,
+    rc,
     invoicing,
   };
   const services = createServices(ctx, verifier);

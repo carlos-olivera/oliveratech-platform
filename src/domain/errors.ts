@@ -24,6 +24,10 @@ export type DomainErrorCode =
   | 'send_blocked'
   | 'not_implemented'
   | 'unauthenticated'
+  /** pending_balance order: the customer has not accepted the activation notice yet (no QR). */
+  | 'balance_notice_not_accepted'
+  /** The SKU is not sold with the requested term (e.g. workspace: 12 months only). */
+  | 'term_not_supported'
   /** Billing identity (SIAT invoice) missing before the QR; Spanish codes, relayed to the customer. */
   | 'datos_facturacion_faltantes'
   | 'datos_facturacion_invalidos'

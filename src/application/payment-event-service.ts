@@ -8,6 +8,7 @@ import { enqueueInvoiceInTx } from './invoice-enqueue.js';
 import type { FulfillmentService } from './fulfillment-service.js';
 import type { MessagingService } from './messaging-service.js';
 import { loadOrder, transitionOrder } from './orders.js';
+import type { RcBalanceService } from './rc-balance-service.js';
 
 export type IngestResult =
   | { httpStatus: 200; accepted: true; duplicate: boolean; eventId: string }
@@ -43,6 +44,8 @@ export class PaymentEventService {
     private readonly accounts: { applyPaidOrder(orderId: string): Promise<unknown> } | null = null,
     /** SIAT invoicing worker (kicked after the commit that wrote an invoice job). */
     private readonly invoicing: { kick(): void } | null = null,
+    /** Wholesaler balance gate (OT_RC_ENABLED=true): paid time and reservation pinning, in the payment tx. */
+    private readonly rc: RcBalanceService | null = null,
   ) {}
 
   async ingest(req: WebhookRequest): Promise<IngestResult> {
@@ -358,6 +361,7 @@ export class PaymentEventService {
         const reason = late ? 'late_payment_on_expired_quote' : 'payment_after_quote_expired';
         await transitionOrder(tx, paid, 'awaiting_human', now, reason);
         await this.task(tx, 'payment_review', reason, order.id, { eventId: ev.eventId });
+        // A held order's reservation (if any) is not pinned: it expires with its QR and the sweep frees it.
         return {
           status: 'processed',
           outcome: 'paid_held_for_review',
@@ -366,6 +370,8 @@ export class PaymentEventService {
           invoiceJob,
         };
       }
+      // Wholesaler gate: paid time (SLA base) and the reservation pinned until the activation.
+      if (this.rc?.appliesTo(order.productType)) await this.rc.onPaidInTx(tx, order.id, now);
       return {
         status: 'processed',
         outcome: late ? 'paid_late' : 'paid',

@@ -7,9 +7,18 @@ Spanish-first prompt; English operator notes in _italics_.
 
 `get_lead`, `upsert_lead`, `record_consent`, `move_lead_stage`, `log_interaction`, `schedule_follow_up`,
 `search_knowledge`, `get_policy`, `get_prices`, `check_eligibility`, `create_quote`, `get_quote`,
-`accept_quote_terms`, `get_billing_details`, `set_billing_details`, `issue_charge`, `get_order_status`, `confirm_provisioning_data`,
+`accept_quote_terms`, `get_billing_details`, `set_billing_details`, `accept_activation_notice`, `issue_charge`, `get_order_status`, `confirm_provisioning_data`,
 `escalate_to_human`, `send_message`, `list_abandoned_quotes`, `record_conversation_outcome`,
 `report_unanswered_question`.
+
+_Wholesaler balance gate ([docs/reseller-provider-balance.md](../reseller-provider-balance.md), only with
+`OT_RC_ENABLED=true`): when the wholesaler balance does not cover an order, `create_quote` returns
+`fulfillment_mode=pending_balance` and an `activation_notice` (fixed es-BO text; it mentions the invoice only
+when one will be issued, so it is worded after the invoice choice: `null` until `set_billing_details`, which
+returns it). Step 7b below is mandatory;
+the acceptance is stored with a timestamp. After payment, `get_order_status` may show `awaiting_balance`
+("pagado, en espera de activación"): tell the customer the licence is being activated within the notified time,
+never promise an earlier time._
 
 _Add to the prompt (see [docs/analytics.md](../analytics.md)): "Usa list_abandoned_quotes para retomar
 cotizaciones vencidas sin pago: un seguimiento requiere una cotización NUEVA (create_quote); mensajes de
@@ -52,6 +61,12 @@ PROCESO DE VENTA
 6. Envío de la cotización: send_message kind=transactional, template_id=quote_summary, order_id.
 7. Factura: antes del QR registra los datos de facturación o la elección "sin factura" (ver FACTURA). Sin
    registrar ninguno de los dos, issue_charge responde datos_facturacion_faltantes.
+7b. Plazo de activación: si create_quote devolvió fulfillment_mode=pending_balance, DESPUÉS de registrar la
+   factura (paso 7) lee al cliente el activation_notice que devuelve set_billing_details (o get_order_status)
+   TEXTUALMENTE (no lo resumas, no cambies plazos, no prometas una activación antes; solo menciona la factura
+   si el texto la menciona) y pregunta si quiere continuar. Solo con un sí explícito llama accept_activation_notice (order_id, quote_id,
+   accepted=true). Sin esa aceptación issue_charge responde balance_notice_not_accepted y no hay QR. Si el
+   cliente no acepta, no emitas el QR y ofrece hablar con una persona.
 8. Cobro: issue_charge(quote_id). Si devuelve awaiting_human, informa que el equipo dará seguimiento.
    Si devuelve charge_issued, envía el QR con send_message template_id=charge_qr_link. Nunca construyas,
    edites ni acortes enlaces o datos de QR. Usa siempre el vencimiento que devuelve el sistema.

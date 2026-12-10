@@ -25,12 +25,18 @@
     "board": "tsx src/cli/board.ts",
     "kb:sync": "tsx src/cli/kb-sync.ts",
     "kb:lint": "tsx src/cli/kb-lint.ts",
-    "privacy:purge": "tsx src/cli/privacy-purge.ts"
+    "privacy:purge": "tsx src/cli/privacy-purge.ts",
+    "rc:release": "tsx src/cli/rc-release.ts",
+    "rc:sla-check": "tsx src/cli/rc-sla-check.ts",
+    "rc:reconcile": "tsx src/cli/rc-reconcile.ts",
+    "rc:limits": "tsx src/cli/rc-limits.ts",
+    "rc:fx": "tsx src/cli/rc-fx.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
     "jose": "^6.2.19",
     "pg": "^8.23.1",
+    "undici": "~7.30.5",
     "yaml": "^2.9.1",
     "zod": "^4.6.7"
   },

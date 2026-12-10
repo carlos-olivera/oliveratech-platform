@@ -44,7 +44,9 @@ Core design answers:
   messages name variables, never values.
 - Secrets in scope: `KAIA_PAY_API_KEY`, `KAIA_PAY_WEBHOOK_SECRET`, `KAIA_PAY_WEBHOOK_SECRET_PREVIOUS`,
   `EMBEDDINGS_API_KEY`, `DATABASE_URL` credentials, agent bearer tokens, `BOARD_TOKEN`, `AUTH_CODE_PEPPER`,
-  `RESEND_API_KEY`, `RESEND_WEBHOOK_SECRET`, `GOOGLE_OAUTH_CLIENT_SECRET`. Keep them in a
+  `RESEND_API_KEY`, `RESEND_WEBHOOK_SECRET`, `GOOGLE_OAUTH_CLIENT_SECRET`, `OT_RC_API_KEY` (and `OT_RC_AUTH_USERID`),
+  `OT_RC_PROXY_URL`, `OT_GROKBOT_FINANCE_WEBHOOK_SECRET`, `OT_FINANCE_RELEASE_TOKEN`, `OT_RC_LIMITS_ADMIN_TOKEN` (must
+  differ from the release token). Keep them in a
   secret manager; never commit `.env`, real price tables or the private KB (all git-ignored).
 - Agent tokens are 256-bit random values shown once by `pnpm board create-agent`; only their SHA-256 is
   stored. The board credential is checked by comparing SHA-256(`BOARD_TOKEN`) with `BOARD_TOKEN_SHA256` in
@@ -64,6 +66,17 @@ Core design answers:
   polls never do. Screenshots or customer statements are never proof of payment.
 
 Details: [docs/payments-kaia-pay.md](docs/payments-kaia-pay.md).
+
+Outbound (we sign): the finance webhook (`OT_GROKBOT_FINANCE_WEBHOOK_URL`) carries
+`X-OT-Signature: t=<unix>,v1=<hex HMAC-SHA256(secret, "<t>.<raw body>")>`; receivers must verify it over the raw
+body with a timestamp tolerance and deduplicate by `X-OT-Delivery`. The finance release endpoint
+`POST /admin/rc/release-pending` exists only with `OT_RC_ENABLED=true` and `OT_FINANCE_RELEASE_TOKEN` set; the
+Bearer token is compared in constant time and the route is rate-limited per IP. The caps/FX admin endpoints
+`GET/POST /admin/rc/limits` and `GET/POST /admin/rc/fx-rate` exist only with `OT_RC_ENABLED=true` and their own
+`OT_RC_LIMITS_ADMIN_TOKEN` (never the release token, and vice versa); same constant-time check and per-IP rate
+limit before authentication, strict bodies, audited changes bounded by env ceilings. reseller provider credentials are never
+logged (the RC balance read carries them in the query string: put only a CONNECT-tunnelling egress proxy in
+front). See [docs/reseller-provider-balance.md](docs/reseller-provider-balance.md).
 
 ## Customer portal ("Mi cuenta")
 

@@ -376,6 +376,8 @@ export interface QuotePageModel {
     } | null;
   };
   policies: Array<{ title: string; version: number; content: string | null; current: boolean }>;
+  /** Wholesaler pending-balance notice (exact text), accepted with the same checkbox; null otherwise. */
+  activationNotice?: string | null;
   charge: {
     status: string;
     display: string;
@@ -468,7 +470,12 @@ ${m.policies
 <form method="post" action="${PORTAL_BASE}/cotizacion/${esc(m.quoteId)}/aceptar">
 ${csrfField(m.csrf)}
 ${billingFields(m)}
-<label class="check"><input type="checkbox" name="accept" value="yes" required> He leído y acepto estas condiciones.</label>
+${m.activationNotice ? `<h3>Activación</h3><p class="notice">${esc(m.activationNotice)}</p>` : ''}
+<label class="check"><input type="checkbox" name="accept" value="yes" required> ${
+          m.activationNotice
+            ? 'He leído y acepto estas condiciones y el plazo de activación.'
+            : 'He leído y acepto estas condiciones.'
+        }</label>
 <button type="submit">Aceptar y generar el QR</button>
 </form>`;
   } else if (
