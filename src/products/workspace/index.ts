@@ -123,7 +123,8 @@ export function createWorkspacePlugin(opts: WorkspacePluginOptions): ProductType
         sku: 'ws-starter',
         title: 'Starter seat',
         pricingUnit: 'per_unit_month',
-        termsMonths: [1, 12],
+        // 12 months only until monthly billing exists: RC's monthly cost exceeds 1/12 of the annual price.
+        termsMonths: [12],
         minQuantity: 1,
         maxQuantity: 300,
       },
@@ -131,7 +132,8 @@ export function createWorkspacePlugin(opts: WorkspacePluginOptions): ProductType
         sku: 'ws-standard',
         title: 'Standard seat',
         pricingUnit: 'per_unit_month',
-        termsMonths: [1, 12],
+        // 12 months only until monthly billing exists: RC's monthly cost exceeds 1/12 of the annual price.
+        termsMonths: [12],
         minQuantity: 1,
         maxQuantity: 300,
       },

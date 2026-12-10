@@ -123,6 +123,18 @@ export class QuoteService {
       throw new DomainError('invalid_input', `Operation ${input.operation} not supported for ${plugin.type}`);
     }
     const sku = this.ctx.products.sku(input.productType, input.sku);
+    if (
+      input.termMonths !== null &&
+      input.termMonths !== undefined &&
+      sku.termsMonths &&
+      !sku.termsMonths.includes(input.termMonths)
+    ) {
+      throw new DomainError(
+        'term_not_supported',
+        `Term of ${input.termMonths} months is not offered for ${sku.sku}; supported term: ${sku.termsMonths.join(', ')} months`,
+        { supported_terms_months: [...sku.termsMonths] },
+      );
+    }
 
     // 1. Eligibility is checked by code BEFORE any quote exists.
     let eligibility = await plugin.checkEligibility(facts);

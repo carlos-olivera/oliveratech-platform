@@ -25,7 +25,9 @@ export type DomainErrorCode =
   | 'not_implemented'
   | 'unauthenticated'
   /** pending_balance order: the customer has not accepted the activation notice yet (no QR). */
-  | 'balance_notice_not_accepted';
+  | 'balance_notice_not_accepted'
+  /** The SKU is not sold with the requested term (e.g. workspace: 12 months only). */
+  | 'term_not_supported';
 
 export class DomainError extends Error {
   constructor(
