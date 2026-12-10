@@ -12,7 +12,7 @@ configured `WorkspaceWholesaler` as before.
 ## 0. Currency model (read first)
 
 - **The RC account currency is BOB.** A live read-only call (through the proxy) returned
-  `{"sellingcurrencysymbol":"BOB","sellingcurrencybalance":1.23,"sellingcurrencylockedbalance":0.0}`: RC
+  `{"sellingcurrencysymbol":"BOB","sellingcurrencybalance":123.45,"sellingcurrencylockedbalance":0.0}`: RC
   keeps our wallet (accounting and selling currency) in bolivianos. Every RC-side amount — balance,
   reservations, ledger, cost, `required`, the converted caps, the low-balance threshold, webhook/e-mail amounts,
   release and reconciliation responses — is an integer number of minor units (centavos) of
@@ -350,7 +350,7 @@ fixed IP: `OT_RC_PROXY_URL=http://user:pass@host:3128` (secret).
 
 - `GET {base}/api/billing/reseller-balance.json?auth-userid=…&api-key=…&reseller-id=…` (**confirmed live**;
   `reseller-id` is required, same value as `auth-userid`) → `{"sellingcurrencysymbol":"BOB",
-"sellingcurrencybalance":1.23,"sellingcurrencylockedbalance":0.0}`. Available = balance − locked, clamped at
+"sellingcurrencybalance":123.45,"sellingcurrencylockedbalance":0.0}`. Available = balance − locked, clamped at
   0, computed in exact 1e-6 units and rounded DOWN to the centavo; all three fields are required (anything else
   fails closed). The currency is compared with `OT_RC_ACCOUNT_CURRENCY` (`rc_currency_mismatch`). The
   credentials travel in the query string (as documented by RC): URLs and query strings are never logged (logs
