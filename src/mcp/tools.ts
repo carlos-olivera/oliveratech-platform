@@ -837,7 +837,8 @@ export const TOOLS: readonly ToolDefinition[] = [
     name: 'get_wholesaler_reconciliation',
     description:
       'Read-only (finance): live reseller provider figures vs reservations, paid orders awaiting the wholesaler, and RC ' +
-      'ledger totals (USD, computed by code). Never moves money.',
+      'ledger totals in the RC account currency (BOB), plus the caps in force (USD converted at the stored FX ' +
+      'rate), computed by code. Never moves money.',
     capabilities: ['finance:read'],
     readOnly: true,
     input: z.strictObject({}),
