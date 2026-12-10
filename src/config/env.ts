@@ -1,5 +1,13 @@
 import { z } from 'zod';
-import { INVOICE_TAX_MODELS, type IssuerConfig } from '../domain/invoicing.js';
+import {
+  assertTimeZone,
+  BusinessHoursError,
+  parseBusinessHours,
+  parseHolidays,
+} from '../domain/business-hours.js';
+import { parseEmailAddress } from '../domain/inbound-email.js';
+import { DEFAULT_PROVIDER_PRODUCT_CODES, PRODUCT_CODE_RE } from '../domain/invoice-request.js';
+import type { IssuerConfig } from '../domain/invoicing.js';
 
 /**
  * Boot configuration from environment variables, validated with zod. Invalid or missing settings
@@ -36,33 +44,6 @@ const issuerConfigSchema = z.strictObject({
   nit: z.string().regex(/^\d{5,20}$/),
   legalName: z.string().min(1).max(200),
   tradeName: z.string().min(1).max(80).nullable().default(null),
-  municipality: z.string().min(1).max(100),
-  address: z.string().min(1).max(300),
-  phone: z.string().max(40).nullable().default(null),
-  branchCode: z.number().int().min(0).max(9999),
-  pointOfSaleCode: z.number().int().min(0).max(9999),
-  activityCode: z.string().regex(/^\d{1,10}$/),
-  defaultSinProductCode: z.string().regex(/^\d{1,10}$/),
-  unitCode: z.number().int().min(1).max(9999),
-  paymentMethodCode: z.number().int().min(1).max(999),
-  documentSectorCode: z.number().int().min(1).max(99).default(1),
-  legend: z.string().min(10).max(500),
-  skuOverrides: z
-    .record(
-      z.string().regex(/^[a-z0-9-]{2,40}\/[a-z0-9-]{2,40}$/),
-      z.strictObject({
-        activityCode: z
-          .string()
-          .regex(/^\d{1,10}$/)
-          .optional(),
-        sinProductCode: z
-          .string()
-          .regex(/^\d{1,10}$/)
-          .optional(),
-        unitCode: z.number().int().min(1).max(9999).optional(),
-      }),
-    )
-    .default({}),
 });
 
 /**
@@ -86,6 +67,59 @@ export function issuerConfigFromJson(
     };
   return { ok: true, value: r.data };
 }
+
+/**
+ * INVOICE_PRODUCT_CODES_JSON: `{ "<type>/<sku>": "<PROVIDER-CODE>" }`, merged over the defaults. Errors
+ * name keys only.
+ */
+export function productCodesFromJson(
+  raw: string | undefined,
+): { ok: true; value: Record<string, string> } | { ok: false; issues: string[] } {
+  if (!raw) return { ok: true, value: { ...DEFAULT_PROVIDER_PRODUCT_CODES } };
+  let json: unknown;
+  try {
+    json = JSON.parse(raw);
+  } catch {
+    return { ok: false, issues: ['not valid JSON'] };
+  }
+  if (!json || typeof json !== 'object' || Array.isArray(json))
+    return { ok: false, issues: ['must be a JSON object'] };
+  const issues: string[] = [];
+  const value: Record<string, string> = { ...DEFAULT_PROVIDER_PRODUCT_CODES };
+  for (const [k, v] of Object.entries(json as Record<string, unknown>)) {
+    if (!/^[a-z0-9-]{2,40}\/[a-z0-9-]{2,40}$/.test(k)) issues.push('a key is not "<productType>/<sku>"');
+    else if (typeof v !== 'string' || !PRODUCT_CODE_RE.test(v))
+      issues.push(`${k} has an invalid product code`);
+    else value[k] = v;
+  }
+  return issues.length ? { ok: false, issues } : { ok: true, value };
+}
+
+/** Validates the provider schedule variables; messages never echo values beyond the offending token. */
+export function providerScheduleIssues(c: {
+  INVOICE_PROVIDER_BUSINESS_HOURS: string;
+  INVOICE_PROVIDER_TIMEZONE: string;
+  INVOICE_PROVIDER_HOLIDAYS?: string | undefined;
+}): Array<[string, string]> {
+  const out: Array<[string, string]> = [];
+  const check = (key: string, f: () => unknown) => {
+    try {
+      f();
+    } catch (e) {
+      out.push([key, e instanceof BusinessHoursError ? e.message : 'invalid']);
+    }
+  };
+  check('INVOICE_PROVIDER_BUSINESS_HOURS', () => parseBusinessHours(c.INVOICE_PROVIDER_BUSINESS_HOURS));
+  check('INVOICE_PROVIDER_TIMEZONE', () => assertTimeZone(c.INVOICE_PROVIDER_TIMEZONE));
+  check('INVOICE_PROVIDER_HOLIDAYS', () => parseHolidays(c.INVOICE_PROVIDER_HOLIDAYS));
+  return out;
+}
+
+/** `Name <address>` or a bare address. */
+const mailbox = z
+  .string()
+  .max(300)
+  .refine((v) => parseEmailAddress(v) !== null, 'must be an e-mail address (optionally "Name <address>")');
 
 const schema = z
   .object({
@@ -293,23 +327,49 @@ const schema = z
     /** Every renewal reminder waits for board approval (default). */
     RENEWAL_REMINDERS_REQUIRE_APPROVAL: bool.default(true),
     /** Approved WhatsApp utility template for the 1-day reminder; unset = WhatsApp reminders skipped. */
-    // SIAT invoicing at payment (docs/siat-invoicing.md). Off by default: humans issue from invoice_due tasks.
+    // SIAT invoicing at payment through an e-mail provider (docs/siat-invoicing.md). Off by default:
+    // humans issue from invoice_due tasks.
     INVOICING_ENABLED: bool.default(false),
-    INVOICING_PROVIDER: z.enum(['none', 'mock', 'http']).default('none'),
-    INVOICING_API_BASE_URL: unsetIfEmpty(httpsUrl.optional()),
-    /** Secret of the authorized invoicing system's API (server-side only, redacted in logs). */
-    INVOICING_API_KEY: unsetIfEmpty(z.string().min(16).max(512).optional()),
-    INVOICE_TAX_MODEL: z.enum(INVOICE_TAX_MODELS).default('v2_included'),
-    /** Issuer NIT, legal name, branch/point-of-sale, activity, SIN product, unit, payment method, legend. */
+    INVOICING_PROVIDER: z.enum(['none', 'mock', 'email']).default('none'),
+    /** The provider's invoicing address (requests go there; replies are accepted from it). */
+    INVOICE_PROVIDER_EMAIL: unsetIfEmpty(mailbox.optional()),
+    /** Our sending identity for provider requests, e.g. `Facturación <facturacion@facturas.example.com>`. */
+    INVOICE_PROVIDER_FROM: unsetIfEmpty(mailbox.optional()),
+    /** Issuer NIT and legal name (+ optional trade name). */
     INVOICE_ISSUER_CONFIG_JSON: unsetIfEmpty(z.string().max(20_000).optional()),
+    /** Optional overrides of the provider product codes (`{"workspace/ws-starter":"…"}`). */
+    INVOICE_PRODUCT_CODES_JSON: unsetIfEmpty(z.string().max(20_000).optional()),
+    INVOICE_ADD_USERS_PRODUCT_CODE: z.string().regex(PRODUCT_CODE_RE).default('GWS-ADD-USR'),
     /** issue_charge refuses without a billing identity (NIT/CI + razón social, or anonymous ≤ Bs 1.000). */
     INVOICE_REQUIRE_BILLING_IDENTITY: bool.default(true),
     /** Delivery e-mail sent without board approval (documented exception). Default: waits for approval. */
     INVOICE_EMAIL_DIRECT_SEND: bool.default(false),
-    INVOICE_SLA_MINUTES: int(60, 5, 1440),
-    INVOICE_SAME_DAY_CUTOFF_HOUR: int(20, 0, 23),
+    INVOICE_PROVIDER_BUSINESS_HOURS: z.string().max(300).default('mon-fri 08:00-18:00; sat 08:00-16:00'),
+    INVOICE_PROVIDER_TIMEZONE: z.string().max(60).default('America/La_Paz'),
+    INVOICE_PROVIDER_HOLIDAYS: unsetIfEmpty(z.string().max(5000).optional()),
+    /** Open business minutes the provider has to reply before a human task. */
+    INVOICE_PROVIDER_SLA_MINUTES: int(120, 5, 10_080),
     INVOICE_MAX_ATTEMPTS: int(8, 1, 50),
     INVOICE_WORKER_INTERVAL_SECONDS: int(60, 10, 3600),
+    /** Resend Inbound webhook (POST /webhooks/email/resend); 404 unless true and the secret is set. */
+    INVOICE_INBOUND_ENABLED: bool.default(false),
+    /** Svix signing secret of the Resend webhook (`whsec_…`). */
+    RESEND_WEBHOOK_SECRET: unsetIfEmpty(
+      z
+        .string()
+        .regex(/^whsec_[A-Za-z0-9+/]{16,}={0,2}$/, 'must look like whsec_…')
+        .optional(),
+    ),
+    RESEND_WEBHOOK_MAX_BODY_BYTES: int(256 * 1024, 1024, 4 * 1024 * 1024),
+    /** Comma list of sender addresses accepted as provider replies; default INVOICE_PROVIDER_EMAIL. */
+    INVOICE_INBOUND_ALLOWED_SENDERS: unsetIfEmpty(csv.pipe(z.array(mailbox)).optional()),
+    INVOICE_INBOUND_REQUIRE_AUTH: bool.default(true),
+    INVOICE_PDF_REQUIRE_CONTENT_MATCH: bool.default(false),
+    /** Resend API base (tests point it elsewhere) and allowed host suffixes of attachment downloads. */
+    RESEND_API_BASE_URL: httpsUrl.default('https://api.resend.com'),
+    RESEND_DOWNLOAD_HOST_SUFFIXES: csv
+      .pipe(z.array(z.string().regex(/^[a-z0-9.-]{3,253}$/, 'host suffixes are lowercase DNS names')))
+      .default(['resend.app', 'resend.com']),
     RENEWAL_REMINDER_WA_TEMPLATE: unsetIfEmpty(
       z
         .string()
@@ -346,22 +406,42 @@ const schema = z
         'INVOICING_PROVIDER',
         'the mock invoicing provider is not allowed in production',
       );
-    if (c.INVOICING_ENABLED) {
+    const issuerRequired = c.INVOICING_ENABLED || c.INVOICING_PROVIDER === 'email';
+    if (c.INVOICING_ENABLED)
       req(
         c.INVOICING_PROVIDER !== 'none',
         'INVOICING_PROVIDER',
-        'required when INVOICING_ENABLED=true (mock or http)',
+        'required when INVOICING_ENABLED=true (email or mock)',
       );
-      if (!c.INVOICE_ISSUER_CONFIG_JSON)
-        req(false, 'INVOICE_ISSUER_CONFIG_JSON', 'required when INVOICING_ENABLED=true');
-      else {
-        const r = issuerConfigFromJson(c.INVOICE_ISSUER_CONFIG_JSON);
-        if (!r.ok) for (const i of r.issues) req(false, 'INVOICE_ISSUER_CONFIG_JSON', i);
-      }
+    if (c.INVOICE_ISSUER_CONFIG_JSON) {
+      const r = issuerConfigFromJson(c.INVOICE_ISSUER_CONFIG_JSON);
+      if (!r.ok) for (const i of r.issues) req(false, 'INVOICE_ISSUER_CONFIG_JSON', i);
+    } else if (issuerRequired)
+      req(
+        false,
+        'INVOICE_ISSUER_CONFIG_JSON',
+        'required when INVOICING_ENABLED=true or INVOICING_PROVIDER=email',
+      );
+    const codes = productCodesFromJson(c.INVOICE_PRODUCT_CODES_JSON);
+    if (!codes.ok) for (const i of codes.issues) req(false, 'INVOICE_PRODUCT_CODES_JSON', i);
+    for (const [k, m] of providerScheduleIssues(c)) req(false, k, m);
+    if (c.INVOICING_PROVIDER === 'email') {
+      for (const k of [
+        'RESEND_API_KEY',
+        'INVOICE_PROVIDER_EMAIL',
+        'INVOICE_PROVIDER_FROM',
+        'RESEND_WEBHOOK_SECRET',
+      ] as const)
+        req(!!c[k], k, 'required when INVOICING_PROVIDER=email');
     }
-    if (c.INVOICING_PROVIDER === 'http') {
-      req(!!c.INVOICING_API_BASE_URL, 'INVOICING_API_BASE_URL', 'required when INVOICING_PROVIDER=http');
-      req(!!c.INVOICING_API_KEY, 'INVOICING_API_KEY', 'required when INVOICING_PROVIDER=http');
+    if (c.INVOICE_INBOUND_ENABLED) {
+      for (const k of ['RESEND_API_KEY', 'RESEND_WEBHOOK_SECRET', 'INVOICE_PROVIDER_EMAIL'] as const)
+        req(!!c[k], k, 'required when INVOICE_INBOUND_ENABLED=true');
+      req(
+        c.INVOICING_PROVIDER !== 'none',
+        'INVOICE_INBOUND_ENABLED',
+        'requires INVOICING_PROVIDER=email (or mock)',
+      );
     }
     if (c.PAYMENT_PROVIDER === 'kaia-pay') {
       req(!!c.KAIA_PAY_BASE_URL, 'KAIA_PAY_BASE_URL', 'required when PAYMENT_PROVIDER=kaia-pay');

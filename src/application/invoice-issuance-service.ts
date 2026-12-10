@@ -1,31 +1,33 @@
 import { randomBytes } from 'node:crypto';
-import type { InvoiceStatus } from '../domain/accounts.js';
 import type { INVOICE_FAILURE_REASONS } from '../domain/analytics.js';
+import { businessDeadline } from '../domain/business-hours.js';
 import { DomainError, notFound } from '../domain/errors.js';
 import {
-  buildInvoiceDraft,
-  canVoid,
-  DraftRefused,
-  fiscalBillingSnapshot,
-  GRAPHIC_REPRESENTATION_LEGEND,
-  type InvoiceDraft,
-  type InvoiceJob,
+  addUsersRequestLines,
+  type InvoiceRequest,
+  newProviderReference,
+  orderRequestLines,
+  providerIdempotencyKey,
+  providerMessageId,
+} from '../domain/invoice-request.js';
+import {
   type BillingIdentityInput,
+  canVoid,
+  fiscalBillingSnapshot,
+  type InvoiceJob,
+  type InvoiceJobStatus,
+  isLiveJob,
+  issuerDisplayName,
   newInvoiceJob,
+  type PdfContentCheck,
   retryDelayMs,
-  slaBreach,
   VOID_REASON_CODES,
   voidDeadlineDay,
 } from '../domain/invoicing.js';
 import type { OutboxMessage } from '../domain/model.js';
 import { formatMoney } from '../domain/money.js';
-import { boliviaDay, formatBoliviaDateTime } from '../domain/time.js';
-import {
-  type FiscalDocumentResult,
-  InvoicingPermanentError,
-  InvoicingTransientError,
-  type StatusResult,
-} from '../ports/invoicing.js';
+import { boliviaDay } from '../domain/time.js';
+import type { SubmitResult } from '../ports/invoicing.js';
 import type { InvoiceJobPatch, Repos } from '../ports/repositories.js';
 import type { BillingIdentityService } from './billing-identity-service.js';
 import {
@@ -41,35 +43,48 @@ import type { MessagingService } from './messaging-service.js';
 
 const ACTOR = 'system:invoicing';
 const EMAIL_MAX_ATTEMPTS = 5;
+const REFERENCE_ATTEMPTS = 5;
+/** Transient results that prove the e-mail was NOT accepted (anything else may have left). */
+const NOT_SENT_CODES = new Set(['http_429', 'provider_unavailable', 'email_not_configured']);
+/** The e-mail service deduplicates an idempotency key for about 24 h; keep a margin. */
+const IDEMPOTENCY_WINDOW_MS = 23 * 3_600_000;
 
 type FailureReason = (typeof INVOICE_FAILURE_REASONS)[number];
 
 export interface InvoiceRunSummary {
   processed: number;
-  validated: number;
-  contingency: number;
+  sent: number;
+  needsReview: number;
   rejected: number;
   retrying: number;
   escalated: number;
   emailsRetried: number;
+  inboundProcessed: number;
 }
 
 class LeaseLost extends Error {}
 
+/** Statuses in which a reply of the provider can still become the job's invoice. */
+export const AWAITING_REPLY: readonly InvoiceJobStatus[] = ['sent_to_provider', 'needs_review'];
+
 /**
- * Automatic SIAT invoicing after a verified payment (docs/siat-invoicing.md). The payment transaction
- * writes an `invoice_jobs` row (outbox); this worker issues it through the InvoicingProvider port:
+ * Automatic SIAT invoicing through an e-mail provider (docs/siat-invoicing.md). The payment transaction
+ * writes an `invoice_jobs` row (outbox); this worker sends the request e-mail and the inbound path
+ * (InvoiceInboundService) brings the provider's PDF back:
  *
- *   queued → issuing → validated | contingency | rejected | failed_retryable (→ issuing …)
+ *   queued → sending → sent_to_provider → validated (reply accepted) → void_requested → voided
+ *                    ↘ failed_retryable (→ sending …)   ↘ needs_review (a human)   ↘ rejected
  *
- * Exactly one fiscal document per paid charge: the idempotency key is the charge id; every retry after
- * an unknown outcome first queries the provider by that key; workers hold a lease (FOR UPDATE SKIP
- * LOCKED). Anything the worker cannot finish (rejected, max attempts, SLA, same-day cutoff) becomes an
- * `invoice_due` task for a human and automatic issuance stops for that job. Voids and re-issues are board
- * operations only.
+ * Exactly one fiscal document per paid charge: one live job per charge (unique index), one reference per
+ * job, the same Message-ID and idempotency key on every retry of a send, acceptance of a reply is a
+ * compare-and-set on the job status, and a second PDF for a validated job is never delivered. Anything
+ * the worker cannot finish becomes an `invoice_due` task with a reason code. Resends, voids, re-issues
+ * and add-users lines are board operations only.
  */
 export class InvoiceIssuanceService {
   private draining: Promise<InvoiceRunSummary> | null = null;
+  /** Inbound processing (set by the composition root): pending replies and retention. */
+  inbound: { processPending(): Promise<number>; purge(): Promise<number> } | null = null;
 
   constructor(
     private readonly ctx: AppContext,
@@ -82,12 +97,12 @@ export class InvoiceIssuanceService {
     return invoicingOf(this.ctx);
   }
 
-  /** Signals the worker (after a payment commit). Errors are logged; jobs stay queued for the sweep. */
+  /** Signals the worker (after a payment commit or a received reply). Errors are logged; the sweep retries. */
   kick(): void {
     void this.runOnce().catch((err: unknown) => this.ctx.logger.error('invoice worker run failed', { err }));
   }
 
-  /** One pass: due jobs, SLA/cutoff escalations, delivery e-mail retries. Concurrent calls share a pass. */
+  /** One pass: due jobs, SLA escalations, received replies, delivery e-mail retries. Shared by concurrent calls. */
   runOnce(): Promise<InvoiceRunSummary> {
     if (!this.draining) {
       this.draining = this.drain().finally(() => {
@@ -100,12 +115,13 @@ export class InvoiceIssuanceService {
   private async drain(): Promise<InvoiceRunSummary> {
     const sum: InvoiceRunSummary = {
       processed: 0,
-      validated: 0,
-      contingency: 0,
+      sent: 0,
+      needsReview: 0,
       rejected: 0,
       retrying: 0,
       escalated: 0,
       emailsRetried: 0,
+      inboundProcessed: 0,
     };
     if (!this.settings.provider.configured) return sum;
     const seen = new Set<string>();
@@ -119,23 +135,29 @@ export class InvoiceIssuanceService {
         const r = await this.processJob(id);
         if (r === 'skipped') continue;
         sum.processed++;
-        if (r === 'validated') sum.validated++;
-        else if (r === 'contingency') sum.contingency++;
+        if (r === 'sent') sum.sent++;
+        else if (r === 'needs_review') sum.needsReview++;
         else if (r === 'rejected') sum.rejected++;
         else if (r === 'retrying') sum.retrying++;
         else if (r === 'escalated') sum.escalated++;
       }
     }
-    sum.escalated += await this.escalateOverdue();
+    sum.escalated += await this.escalateSla();
+    if (this.inbound) {
+      sum.inboundProcessed = await this.inbound.processPending();
+      await this.inbound
+        .purge()
+        .catch((err: unknown) => this.ctx.logger.warn('inbound purge failed', { err }));
+    }
     sum.emailsRetried += await this.retryEmails();
     return sum;
   }
 
-  // ---------------------------------------------------------------- one job
+  // ---------------------------------------------------------------- sending one request
 
   private async processJob(
     id: string,
-  ): Promise<'skipped' | 'validated' | 'contingency' | 'rejected' | 'retrying' | 'escalated' | 'polled'> {
+  ): Promise<'skipped' | 'sent' | 'needs_review' | 'rejected' | 'retrying' | 'escalated'> {
     const now = this.ctx.clock.now();
     const token = randomBytes(16).toString('hex');
     const job = await this.ctx.repos.invoiceJobs.claim(
@@ -146,321 +168,175 @@ export class InvoiceIssuanceService {
     );
     if (!job) return 'skipped';
     try {
-      if (job.status === 'contingency') return await this.pollContingency(job, token);
-      return await this.issueOrRecover(job, token);
+      return await this.sendRequest(job, token);
     } catch (err) {
       if (err instanceof LeaseLost) {
         this.ctx.logger.warn('invoice job lease lost; another worker took over', { jobId: job.id });
         return 'skipped';
       }
       this.ctx.logger.error('invoice job failed', { jobId: job.id, err });
-      // Outcome unknown: the next attempt queries the provider by the idempotency key first.
-      return this.afterTransient(job, token, 'internal_error').catch(() => 'skipped' as const);
+      // Outcome unknown: the next attempt reuses the same Message-ID and idempotency key. Once a reference
+      // exists the request may have left (conservative).
+      const fresh = await this.ctx.repos.invoiceJobs.get(job.id).catch(() => null);
+      return this.afterTransient(job, token, 'internal_error', !!fresh?.providerReference).catch(
+        () => 'skipped' as const,
+      );
     }
   }
 
-  private async buildDraft(job: InvoiceJob): Promise<InvoiceDraft> {
-    const { repos, products } = this.ctx;
-    const issuer = this.settings.issuer;
-    if (!issuer) throw new DraftRefused('issuer_not_configured');
+  /**
+   * The request of a job, built only from the paid charge, the quote snapshot, the billing identity and
+   * configuration. A problem a human must decide (no product code, amounts that do not reconcile, …) is
+   * returned as a reason code, never guessed around.
+   */
+  async buildRequest(
+    job: InvoiceJob,
+    reference: string,
+  ): Promise<{ ok: true; request: InvoiceRequest } | { ok: false; reason: string }> {
+    const { repos } = this.ctx;
+    const s = this.settings;
+    if (!s.issuer) return { ok: false, reason: 'issuer_not_configured' };
     const charge = await repos.charges.get(job.chargeId);
     if (!charge || charge.status !== 'paid' || charge.orderId !== job.orderId)
-      throw new DraftRefused('charge_not_paid');
+      return { ok: false, reason: 'charge_not_paid' };
     const quote = await repos.quotes.get(charge.quoteId);
-    if (!quote) throw new DraftRefused('quote_missing');
+    if (!quote) return { ok: false, reason: 'quote_missing' };
     const buyer = await repos.billingIdentities.get(job.orderId);
-    if (!buyer) throw new DraftRefused('billing_identity_missing');
-    let skuTitle = quote.sku;
-    try {
-      skuTitle = products.sku(quote.productType, quote.sku).title;
-    } catch {
-      // unknown SKU: keep the code
-    }
-    return buildInvoiceDraft({
-      externalReference: job.idempotencyKey,
-      taxModel: this.settings.taxModel,
-      issuer,
-      charge,
-      quote,
-      skuTitle,
-      buyer,
-      paidAt: job.paidAt,
-    });
-  }
-
-  private async issueOrRecover(job: InvoiceJob, token: string) {
-    const provider = this.settings.provider;
-    let r: StatusResult;
-    try {
-      // A previous attempt may have reached the provider (timeout, crash): never issue twice — ask first,
-      // before anything else (a draft that can no longer be built must not hide an issued document).
-      r =
-        job.attempts > 1
-          ? await provider.getStatus({ idempotencyKey: job.idempotencyKey })
-          : { status: 'not_found' };
-      if (r.status === 'not_found') {
-        let draft: InvoiceDraft;
-        try {
-          draft = await this.buildDraft(job);
-        } catch (e) {
-          if (e instanceof DraftRefused) return this.reject(job, token, `draft_${e.reason}`, 'draft_refused');
-          throw e;
-        }
-        r = await provider.issue(draft, job.idempotencyKey);
-      }
-    } catch (e) {
-      r =
-        e instanceof InvoicingPermanentError
-          ? { status: 'rejected', reasonCode: e.code }
-          : {
-              status: 'transient_error',
-              reasonCode: e instanceof InvoicingTransientError ? e.code : 'provider_exception',
-            };
-    }
-    switch (r.status) {
-      case 'validated':
-      case 'pending_contingency':
-        return this.onIssued(job, token, r.document, r.status === 'validated' ? 'validated' : 'contingency');
-      case 'rejected':
-        return this.reject(job, token, `provider_rejected:${r.reasonCode}`, 'rejected');
-      case 'transient_error':
-        return this.afterTransient(job, token, r.reasonCode);
-      default:
-        return this.afterTransient(job, token, 'unexpected_status');
-    }
-  }
-
-  /** Provider data must fit the fiscal columns; anything else is a human matter (the document may exist). */
-  private validDocument(doc: FiscalDocumentResult): boolean {
-    return (
-      /^\d{1,20}$/.test(doc.invoiceNumber) &&
-      /^[0-9A-Za-z]{10,100}$/.test(doc.cuf) &&
-      /^[\x21-\x7e]{1,120}$/.test(doc.providerRef)
-    );
-  }
-
-  private async storeDocuments(doc: FiscalDocumentResult, job: InvoiceJob) {
-    const storage = accountsOf(this.ctx).storage;
-    const out = {
-      pdfRef: job.pdfRef,
-      pdfSha256: job.pdfSha256,
-      xmlRef: job.xmlRef,
-      xmlSha256: job.xmlSha256,
+    if (!buyer) return { ok: false, reason: 'billing_identity_missing' };
+    const lines =
+      job.addUsersQuantity !== null
+        ? addUsersRequestLines(s.addUsersProductCode, job.addUsersQuantity, charge)
+        : orderRequestLines({ codes: s.productCodes, quote, charge });
+    if (!lines.ok) return { ok: false, reason: lines.reason };
+    return {
+      ok: true,
+      request: {
+        reference,
+        lines: lines.lines,
+        totalMinor: lines.totalMinor,
+        buyer: {
+          documentType: buyer.documentType,
+          documentNumber: buyer.documentNumber,
+          complement: buyer.complement,
+          legalName: buyer.legalName,
+          anonymous: buyer.anonymous,
+        },
+        customerEmail: await this.messaging.invoiceRecipient(job.orderId),
+        signature: issuerDisplayName(s.issuer),
+      },
     };
-    if (!storage.configured || !storage.put) {
-      this.ctx.logger.warn('document storage not configured; fiscal documents not stored', { jobId: job.id });
-      return out;
-    }
-    if (doc.pdf && !out.pdfRef) {
-      const r = await storage.put({ contentType: 'application/pdf', body: doc.pdf });
-      out.pdfRef = r.ref;
-      out.pdfSha256 = r.sha256;
-    }
-    if (doc.xml && !out.xmlRef) {
-      const r = await storage.put({ contentType: 'application/xml', body: doc.xml });
-      out.xmlRef = r.ref;
-      out.xmlSha256 = r.sha256;
-    }
-    return out;
   }
 
-  private async customerIdFor(orderId: string): Promise<string | null> {
-    let link = await this.ctx.repos.orderLinks.get(orderId);
-    if (!link) {
-      try {
-        await this.accounts.applyPaidOrder(orderId);
-      } catch (err) {
-        this.ctx.logger.warn('customer application before invoice failed', { orderId, err });
-      }
-      link = await this.ctx.repos.orderLinks.get(orderId);
-    }
-    return link?.customerId ?? null;
-  }
-
-  private async onIssued(
+  /** Reference + Message-ID are stored (under the lease) BEFORE the first send and reused on every retry. */
+  private async ensureReference(
     job: InvoiceJob,
     token: string,
-    doc: FiscalDocumentResult,
-    kind: 'validated' | 'contingency',
-  ) {
-    if (!this.validDocument(doc)) {
-      // The provider may have issued a real document we cannot record: keep the job LIVE (blocks re-issue
-      // and manual record) and hand it to a human.
-      const now = this.ctx.clock.now();
-      await this.ctx.tx.run(async (tx) => {
-        const ok = await tx.invoiceJobs.finish(job.id, token, {
-          status: 'failed_retryable',
-          lastErrorCode: 'provider_response_invalid',
-          escalatedAt: now,
-          escalationReason: 'provider_response_invalid',
-          updatedAt: now,
+  ): Promise<{ reference: string; messageId: string }> {
+    if (job.providerReference && job.requestMessageId)
+      return { reference: job.providerReference, messageId: job.requestMessageId };
+    for (let i = 0; i < REFERENCE_ATTEMPTS; i++) {
+      const reference = job.providerReference ?? newProviderReference();
+      const messageId = providerMessageId(reference, this.settings.messageIdDomain);
+      try {
+        const ok = await this.ctx.repos.invoiceJobs.patchLeased(job.id, token, {
+          providerReference: reference,
+          requestMessageId: messageId,
+          lastMessageId: messageId,
         });
         if (!ok) throw new LeaseLost();
-        await this.raiseTask(tx, job, 'invoice_not_issued:provider_response_invalid');
-      });
-      await this.failed(job, 'rejected', 'provider_response_invalid');
-      return 'escalated' as const;
+        return { reference, messageId };
+      } catch (e) {
+        // A reference collision (unique index): draw another one.
+        if (e instanceof DomainError && e.code === 'conflict' && !job.providerReference) continue;
+        throw e;
+      }
     }
-    let stored: Awaited<ReturnType<InvoiceIssuanceService['storeDocuments']>>;
+    throw new Error('could not allocate a unique provider reference');
+  }
+
+  private async sendRequest(job: InvoiceJob, token: string) {
+    // Resolve what to ask for before allocating a reference: a job a human must fix never gets one.
+    const draft = await this.buildRequest(job, job.providerReference ?? 'OT-FAC-000000');
+    if (!draft.ok) return this.toReview(job, token, draft.reason);
+    const { reference, messageId } = await this.ensureReference(job, token);
+    const request = { ...draft.request, reference };
+    let r: SubmitResult;
     try {
-      stored = await this.storeDocuments(doc, job);
-    } catch (err) {
-      this.ctx.logger.error('fiscal document storage failed', { jobId: job.id, err });
-      // Retried: the next attempt gets the same document back from the provider (status by key).
-      return this.afterTransient(job, token, 'document_storage_failed');
-    }
-    const customerId = await this.customerIdFor(job.orderId);
-    const now = this.ctx.clock.now();
-    const order = await this.ctx.repos.orders.get(job.orderId);
-    const queueEmail = job.emailQueuedAt === null && stored.pdfRef !== null && !!order;
-    let duplicate = false;
-    const msg = await this.ctx.tx.run(async (tx) => {
-      const patch: InvoiceJobPatch = {
-        status: kind,
-        provider: this.settings.provider.name,
-        providerRef: doc.providerRef,
-        invoiceNumber: doc.invoiceNumber,
-        cuf: doc.cuf,
-        emissionType: doc.emissionType,
-        ...stored,
-        lastErrorCode: null,
-        updatedAt: now,
-        ...(kind === 'validated'
-          ? { validatedAt: now }
-          : {
-              contingencyAt: job.contingencyAt ?? now,
-              nextAttemptAt: new Date(now.getTime() + this.settings.contingencyPollMinutes * 60_000),
-            }),
-        ...(queueEmail ? { emailQueuedAt: now } : {}),
-      };
-      if (!(await tx.invoiceJobs.finish(job.id, token, patch))) throw new LeaseLost();
-      if (customerId) duplicate = !(await this.upsertInvoiceRow(tx, job, customerId, patch, kind, now));
-      if (duplicate) await this.escalate(tx, job, 'duplicate_with_manual_invoice');
-      if (kind === 'validated') await this.resolveInvoiceDue(tx, job.orderId, now);
-      if (!customerId) await this.raiseTask(tx, job, 'invoice_issued_without_customer_record');
-      return queueEmail && order ? this.queueDeliveryEmail(tx, job, order.leadId, doc, kind, now) : null;
-    });
-    await this.afterEmailQueued(msg);
-    const productType = order?.productType ?? 'unknown';
-    if (kind === 'validated') {
-      analyticsOf(this.ctx).emit('invoice_issued', order?.leadId ?? null, {
-        product_type: productType,
-        emission_type: doc.emissionType,
-        tax_model: this.settings.taxModel,
+      r = await this.settings.provider.submit({
+        kind: 'request',
+        request,
+        messageId,
+        idempotencyKey: providerIdempotencyKey(reference, 'request', 0),
       });
-    } else
-      analyticsOf(this.ctx).emit('invoice_contingency', order?.leadId ?? null, { product_type: productType });
+    } catch {
+      r = { status: 'transient_error', reasonCode: 'provider_exception' };
+    }
+    if (r.status === 'transient_error')
+      return this.afterTransient(job, token, r.reasonCode, !NOT_SENT_CODES.has(r.reasonCode));
+    if (r.status === 'rejected') return this.reject(job, token, `provider_refused:${r.reasonCode}`);
+    const now = this.ctx.clock.now();
+    const ok = await this.ctx.repos.invoiceJobs.finish(job.id, token, {
+      status: 'sent_to_provider',
+      provider: this.settings.provider.name,
+      requestEmailId: r.outboundEmailId?.slice(0, 100) ?? null,
+      sentAt: now,
+      sendOutcomeUnknownAt: null,
+      slaDueAt: this.slaDeadline(now),
+      lastErrorCode: null,
+      needsReviewReason: null,
+      updatedAt: now,
+    });
+    if (!ok) throw new LeaseLost();
     await auditInvoice(this.ctx, {
-      event: kind,
+      event: 'sent_to_provider',
       actor: ACTOR,
       role: 'system',
       jobId: job.id,
       chargeId: job.chargeId,
-      reason: duplicate ? 'duplicate_with_manual_invoice' : null,
     });
-    this.ctx.logger.info('invoice issued', { jobId: job.id, chargeId: job.chargeId, status: kind });
-    return kind;
+    this.ctx.logger.info('invoice request sent to provider', { jobId: job.id, chargeId: job.chargeId });
+    return 'sent' as const;
   }
 
-  /** Writes the charge's current `invoice` row. False when a different (manual) invoice already exists. */
-  private async upsertInvoiceRow(
-    tx: Repos,
-    job: InvoiceJob,
-    customerId: string,
-    p: InvoiceJobPatch,
-    status: InvoiceStatus,
-    now: Date,
-  ): Promise<boolean> {
-    const fields = {
-      siatNumber: p.invoiceNumber ?? job.invoiceNumber,
-      cuf: p.cuf ?? job.cuf,
-      issuedOn: boliviaDay(job.paidAt),
-      pdfRef: p.pdfRef ?? job.pdfRef,
-      status,
-      provider: p.provider ?? job.provider,
-      providerRef: p.providerRef ?? job.providerRef,
-      emissionType: p.emissionType ?? job.emissionType,
-      xmlRef: p.xmlRef ?? job.xmlRef,
-      pdfSha256: p.pdfSha256 ?? job.pdfSha256,
-      xmlSha256: p.xmlSha256 ?? job.xmlSha256,
-      validatedAt: status === 'validated' ? now : null,
-      voidedAt: null,
-      voidReasonCode: null,
-      voidCaseId: null,
-      jobId: job.id,
-    };
-    const snap = fiscalBillingSnapshot(await tx.billingIdentities.get(job.orderId));
-    const existing = await tx.invoices.getByChargeKind(job.chargeId, 'invoice');
-    if (!existing) {
-      await tx.invoices.insert({
-        id: this.ctx.ids.next('inv'),
-        customerId,
-        orderId: job.orderId,
-        chargeId: job.chargeId,
-        kind: 'invoice',
-        createdBy: ACTOR,
-        createdAt: now,
-        ...fields,
-        ...snap,
-      });
-      return true;
-    }
-    // A voided document is never brought back (its job is final).
-    if (existing.jobId === job.id && existing.voidedAt) return true;
-    // Same job (contingency → validated), or the replacement of a voided/rejected document (re-issue).
-    if (existing.jobId === job.id || existing.voidedAt || existing.status === 'rejected') {
-      // Re-issue (new billing identity) overwrites the current row's snapshot; same-job updates do not.
-      const replacing = existing.voidedAt || existing.status === 'rejected';
-      await tx.invoices.update(existing.id, replacing ? { ...fields, ...snap } : fields);
-      return true;
-    }
-    return false;
+  private slaDeadline(from: Date): Date {
+    return businessDeadline(from, this.settings.schedule, this.settings.slaMinutes);
   }
 
-  private async pollContingency(job: InvoiceJob, token: string) {
-    const provider = this.settings.provider;
-    let r: StatusResult;
-    try {
-      r = await provider.getStatus(
-        job.providerRef ? { providerRef: job.providerRef } : { idempotencyKey: job.idempotencyKey },
-      );
-    } catch (e) {
-      r = {
-        status: 'transient_error',
-        reasonCode: e instanceof InvoicingTransientError ? e.code : 'provider_exception',
-      };
-    }
+  /** The job needs a human (reason code only); with a token the lease is released. */
+  private async toReview(job: InvoiceJob, token: string | null, reason: string) {
     const now = this.ctx.clock.now();
-    const later = new Date(now.getTime() + this.settings.contingencyPollMinutes * 60_000);
-    if (r.status === 'validated') return this.onIssued(job, token, r.document, 'validated');
-    if (r.status === 'rejected') {
-      // The SIN refused the offline document: the customer holds an invalid representation → human.
-      await this.ctx.tx.run(async (tx) => {
-        const ok = await tx.invoiceJobs.finish(job.id, token, {
-          status: 'rejected',
-          lastErrorCode: safeReason(`contingency_rejected:${r.reasonCode}`),
-          escalatedAt: now,
-          escalationReason: 'contingency_rejected',
-          updatedAt: now,
-        });
-        if (!ok) throw new LeaseLost();
-        const inv = await tx.invoices.getByChargeKind(job.chargeId, 'invoice');
-        if (inv?.jobId === job.id) await tx.invoices.update(inv.id, { status: 'rejected' });
-        await this.raiseTask(tx, job, 'contingency_rejected');
-      });
-      await this.failed(job, 'contingency_rejected');
-      return 'rejected' as const;
-    }
-    const ok = await this.ctx.repos.invoiceJobs.finish(job.id, token, {
-      nextAttemptAt: later,
-      lastErrorCode: r.status === 'transient_error' ? safeReason(r.reasonCode) : null,
+    const code = safeReason(reason);
+    const patch: InvoiceJobPatch = {
+      status: 'needs_review',
+      needsReviewReason: code,
+      lastErrorCode: code,
+      escalatedAt: now,
+      escalationReason: code,
       updatedAt: now,
+    };
+    await this.ctx.tx.run(async (tx) => {
+      const ok = token
+        ? await tx.invoiceJobs.finish(job.id, token, patch)
+        : await tx.invoiceJobs.transition(job.id, AWAITING_REPLY, patch, now);
+      if (!ok) throw new LeaseLost();
+      await this.raiseTask(tx, job, code);
     });
-    if (!ok) throw new LeaseLost();
-    return 'polled' as const;
+    await this.failed(job, 'needs_review', code);
+    return 'needs_review' as const;
   }
 
-  private async reject(job: InvoiceJob, token: string, reason: string, category: FailureReason) {
+  /** Inbound path: a reply that a human must look at (no PDF, invalid PDF …) for an awaiting job. */
+  async markNeedsReview(job: InvoiceJob, reason: string): Promise<boolean> {
+    try {
+      await this.toReview(job, null, reason);
+      return true;
+    } catch (e) {
+      if (e instanceof LeaseLost) return false;
+      throw e;
+    }
+  }
+
+  private async reject(job: InvoiceJob, token: string, reason: string) {
     const now = this.ctx.clock.now();
     await this.ctx.tx.run(async (tx) => {
       const ok = await tx.invoiceJobs.finish(job.id, token, {
@@ -473,17 +349,18 @@ export class InvoiceIssuanceService {
       if (!ok) throw new LeaseLost();
       await this.raiseTask(tx, job, `invoice_rejected:${reason}`);
     });
-    await this.failed(job, category, reason);
+    await this.failed(job, 'rejected', reason);
     return 'rejected' as const;
   }
 
-  private async afterTransient(job: InvoiceJob, token: string, code: string) {
+  private async afterTransient(job: InvoiceJob, token: string, code: string, outcomeUnknown = false) {
     const now = this.ctx.clock.now();
     const exhausted = job.attempts >= this.settings.maxAttempts;
     await this.ctx.tx.run(async (tx) => {
       const ok = await tx.invoiceJobs.finish(job.id, token, {
         status: 'failed_retryable',
         lastErrorCode: safeReason(code),
+        ...(outcomeUnknown && !job.sendOutcomeUnknownAt ? { sendOutcomeUnknownAt: now } : {}),
         nextAttemptAt: exhausted
           ? now
           : new Date(now.getTime() + retryDelayMs(job.attempts, this.settings.random ?? Math.random)),
@@ -491,7 +368,7 @@ export class InvoiceIssuanceService {
         updatedAt: now,
       });
       if (!ok) throw new LeaseLost();
-      if (exhausted) await this.raiseTask(tx, job, 'invoice_not_issued:max_attempts');
+      if (exhausted) await this.raiseTask(tx, job, 'invoice_not_sent:max_attempts');
     });
     if (exhausted) {
       await this.failed(job, 'max_attempts', code);
@@ -517,9 +394,7 @@ export class InvoiceIssuanceService {
     });
     await auditInvoice(this.ctx, {
       event:
-        category === 'rejected' || category === 'draft_refused' || category === 'contingency_rejected'
-          ? 'rejected'
-          : 'escalated',
+        category === 'rejected' ? 'rejected' : category === 'needs_review' ? 'needs_review' : 'escalated',
       actor: ACTOR,
       role: 'system',
       jobId: job.id,
@@ -529,33 +404,159 @@ export class InvoiceIssuanceService {
     });
   }
 
+  // ---------------------------------------------------------------- accepting the provider's PDF
+
+  private async customerIdFor(orderId: string): Promise<string | null> {
+    let link = await this.ctx.repos.orderLinks.get(orderId);
+    if (!link) {
+      try {
+        await this.accounts.applyPaidOrder(orderId);
+      } catch (err) {
+        this.ctx.logger.warn('customer application before invoice failed', { orderId, err });
+      }
+      link = await this.ctx.repos.orderLinks.get(orderId);
+    }
+    return link?.customerId ?? null;
+  }
+
+  /**
+   * A validated PDF from the provider becomes the job's invoice: stored (immutable, sha256), then in ONE
+   * transaction the job goes `validated` only if it is still awaiting a reply (compare-and-set: a second
+   * reply loses), the invoice row is written, the order's `invoice_due` tasks are resolved and the delivery
+   * e-mail is queued (direct send or board approval). `not_awaiting` → nothing changed, nothing delivered.
+   */
+  async acceptDocument(
+    job: InvoiceJob,
+    input: {
+      pdf: Buffer;
+      inboundId: string | null;
+      invoiceNumber: string | null;
+      contentCheck: PdfContentCheck;
+      actor: string;
+      role: 'system' | 'board';
+    },
+  ): Promise<{ status: 'accepted'; pdfRef: string; sha256: string } | { status: 'not_awaiting' }> {
+    if (!AWAITING_REPLY.includes(job.status) || job.sentAt === null) return { status: 'not_awaiting' };
+    const storage = accountsOf(this.ctx).storage;
+    if (!storage.configured || !storage.put)
+      throw new DomainError('conflict', 'Document storage is not configured');
+    const stored = await storage.put({
+      contentType: 'application/pdf',
+      body: input.pdf,
+      contentCheck: input.contentCheck,
+    });
+    const customerId = await this.customerIdFor(job.orderId);
+    const order = await this.ctx.repos.orders.get(job.orderId);
+    const now = this.ctx.clock.now();
+    const invoiceNumber =
+      input.invoiceNumber && /^\d{1,20}$/.test(input.invoiceNumber) ? input.invoiceNumber : null;
+    let duplicateManual = false;
+    const msg = await this.ctx.tx.run(async (tx) => {
+      const patch: InvoiceJobPatch = {
+        status: 'validated',
+        invoiceNumber,
+        pdfRef: stored.ref,
+        pdfSha256: stored.sha256,
+        pdfContentCheck: input.contentCheck,
+        inboundEmailId: input.inboundId,
+        validatedAt: now,
+        needsReviewReason: null,
+        lastErrorCode: null,
+        escalatedAt: null,
+        escalationReason: null,
+        ...(order ? { emailQueuedAt: now } : {}),
+        updatedAt: now,
+      };
+      if (!(await tx.invoiceJobs.transition(job.id, AWAITING_REPLY, patch, now))) return 'lost' as const;
+      const current = { ...job, ...patch } as InvoiceJob;
+      if (customerId) duplicateManual = !(await this.upsertInvoiceRow(tx, current, customerId, now));
+      if (duplicateManual) await this.raiseTask(tx, current, 'invoice_duplicate_with_manual_invoice');
+      await this.resolveInvoiceDue(tx, job.orderId, now);
+      if (!customerId) await this.raiseTask(tx, current, 'invoice_issued_without_customer_record');
+      return order ? this.queueDeliveryEmail(tx, current, order.leadId, now) : null;
+    });
+    if (msg === 'lost') return { status: 'not_awaiting' };
+    await this.afterEmailQueued(msg);
+    analyticsOf(this.ctx).emit('invoice_issued', order?.leadId ?? null, {
+      product_type: order?.productType ?? 'unknown',
+    });
+    await auditInvoice(this.ctx, {
+      event: 'validated',
+      actor: input.actor,
+      role: input.role,
+      jobId: job.id,
+      chargeId: job.chargeId,
+      reason: duplicateManual ? 'duplicate_with_manual_invoice' : `content_${input.contentCheck}`,
+    });
+    this.ctx.logger.info('invoice accepted', { jobId: job.id, chargeId: job.chargeId });
+    return { status: 'accepted', pdfRef: stored.ref, sha256: stored.sha256 };
+  }
+
+  /** Writes the charge's current `invoice` row. False when a different (manual) invoice already exists. */
+  private async upsertInvoiceRow(
+    tx: Repos,
+    job: InvoiceJob,
+    customerId: string,
+    now: Date,
+  ): Promise<boolean> {
+    const fields = {
+      siatNumber: job.invoiceNumber,
+      cuf: null,
+      // The request day: never later than the provider's emission day (void window on the safe side).
+      issuedOn: boliviaDay(job.sentAt ?? now),
+      pdfRef: job.pdfRef,
+      status: 'validated' as const,
+      provider: this.settings.provider.name,
+      providerRef: job.providerReference,
+      pdfSha256: job.pdfSha256,
+      validatedAt: now,
+      voidedAt: null,
+      voidReasonCode: null,
+      voidCaseId: null,
+      jobId: job.id,
+    };
+    const snap = fiscalBillingSnapshot(await tx.billingIdentities.get(job.orderId));
+    const existing = await tx.invoices.getByChargeKind(job.chargeId, 'invoice');
+    if (!existing) {
+      await tx.invoices.insert({
+        id: this.ctx.ids.next('inv'),
+        customerId,
+        orderId: job.orderId,
+        chargeId: job.chargeId,
+        kind: 'invoice',
+        createdBy: ACTOR,
+        createdAt: now,
+        ...fields,
+        ...snap,
+      });
+      return true;
+    }
+    // The replacement of a voided/rejected automatic document (re-issue) overwrites the current row.
+    if (existing.jobId && (existing.voidedAt || existing.status === 'rejected')) {
+      await tx.invoices.update(existing.id, { ...fields, ...snap });
+      return true;
+    }
+    return false;
+  }
+
   // ---------------------------------------------------------------- human hand-off
 
-  /** `invoice_due` task with a reason code (no PII), unless one is already open for the order. */
-  private async raiseTask(tx: Repos, job: InvoiceJob, reason: string) {
+  /** `invoice_due` task with a reason code (no PII), unless the same one is already open for the order. */
+  async raiseTask(tx: Repos, job: Pick<InvoiceJob, 'id' | 'orderId' | 'chargeId'>, reason: string) {
+    const code = safeReason(reason);
     const open = (await tx.boardTasks.listOpen()).some(
-      (t) => t.kind === 'invoice_due' && t.orderId === job.orderId,
+      (t) => t.kind === 'invoice_due' && t.orderId === job.orderId && t.reason === code,
     );
     if (open) return;
     const order = await tx.orders.get(job.orderId);
     await createBoardTask(tx, this.ctx, {
       kind: 'invoice_due',
-      reason: safeReason(reason),
+      reason: code,
       orderId: job.orderId,
       leadId: order?.leadId ?? null,
       refs: { chargeId: job.chargeId, jobId: job.id },
       createdBy: ACTOR,
     });
-  }
-
-  private async escalate(tx: Repos, job: InvoiceJob, reason: string) {
-    const now = this.ctx.clock.now();
-    await tx.invoiceJobs.update(job.id, {
-      escalatedAt: now,
-      escalationReason: safeReason(reason),
-      updatedAt: now,
-    });
-    await this.raiseTask(tx, job, `invoice_not_issued:${reason}`);
   }
 
   private async resolveInvoiceDue(tx: Repos, orderId: string, now: Date) {
@@ -564,31 +565,25 @@ export class InvoiceIssuanceService {
   }
 
   /**
-   * Same-day obligation: jobs still not validated SLA minutes after the payment, or at the cutoff hour of
-   * the payment's La Paz day, go to a human (and automatic issuance stops for them until `invoice-retry`).
-   * Contingency documents whose SIN package is not validated within the window raise an alert too.
+   * Provider SLA (business hours): a request without an accepted reply by its deadline gets ONE human
+   * task. Nothing is re-sent automatically; a late reply is still accepted.
    */
-  private async escalateOverdue(): Promise<number> {
+  private async escalateSla(): Promise<number> {
     const now = this.ctx.clock.now();
     let n = 0;
-    for (const job of await this.ctx.repos.invoiceJobs.listOpenUnescalated(500)) {
-      let reason: 'sla_exceeded' | 'same_day_cutoff' | 'contingency_overdue' | null;
-      if (job.status === 'contingency') {
-        const since = job.contingencyAt ?? job.updatedAt;
-        reason =
-          now.getTime() - since.getTime() >= this.settings.contingencyMaxHours * 3_600_000
-            ? 'contingency_overdue'
-            : null;
-      } else {
-        reason = slaBreach(job.paidAt, now, {
-          slaMinutes: this.settings.slaMinutes,
-          cutoffHour: this.settings.cutoffHour,
-        });
-      }
-      if (!reason) continue;
-      const r = reason;
-      await this.ctx.tx.run((tx) => this.escalate(tx, job, r));
-      await this.failed(job, r);
+    for (const job of await this.ctx.repos.invoiceJobs.listSlaDue(now, 500)) {
+      const done = await this.ctx.tx.run(async (tx) => {
+        const ok = await tx.invoiceJobs.transition(
+          job.id,
+          ['sent_to_provider'],
+          { escalatedAt: now, escalationReason: 'provider_sla_exceeded', updatedAt: now },
+          now,
+        );
+        if (ok) await this.raiseTask(tx, job, 'provider_sla_exceeded');
+        return ok;
+      });
+      if (!done) continue;
+      await this.failed(job, 'provider_sla_exceeded');
       n++;
     }
     return n;
@@ -596,20 +591,12 @@ export class InvoiceIssuanceService {
 
   // ---------------------------------------------------------------- delivery e-mail
 
-  private queueDeliveryEmail(
-    tx: Repos,
-    job: InvoiceJob,
-    leadId: string,
-    doc: FiscalDocumentResult,
-    kind: 'validated' | 'contingency',
-    now: Date,
-  ): Promise<OutboxMessage> {
+  private queueDeliveryEmail(tx: Repos, job: InvoiceJob, leadId: string, now: Date): Promise<OutboxMessage> {
     return this.queueEmail(tx, {
-      job: { ...job, invoiceNumber: doc.invoiceNumber, cuf: doc.cuf },
+      job,
       leadId,
       templateId: 'invoice_delivery',
       body: null,
-      contingency: kind === 'contingency',
       direct: this.settings.emailDirectSend,
       now,
     });
@@ -622,12 +609,11 @@ export class InvoiceIssuanceService {
       leadId: string;
       templateId: 'invoice_delivery' | 'invoice_void_notice';
       body: string | null;
-      contingency: boolean;
       direct: boolean;
       now: Date;
     },
   ): Promise<OutboxMessage> {
-    const body = o.body ?? (await this.deliveryBody(tx, o.job, o.contingency));
+    const body = o.body ?? (await this.deliveryBody(tx, o.job));
     const msg: OutboxMessage = {
       id: this.ctx.ids.next('msg'),
       leadId: o.leadId,
@@ -660,7 +646,7 @@ export class InvoiceIssuanceService {
     return msg;
   }
 
-  private async deliveryBody(tx: Repos, job: InvoiceJob, contingency: boolean): Promise<string> {
+  private async deliveryBody(tx: Repos, job: InvoiceJob): Promise<string> {
     const charge = await tx.charges.get(job.chargeId);
     const order = await tx.orders.get(job.orderId);
     let title = order?.sku ?? 'Pedido';
@@ -670,13 +656,13 @@ export class InvoiceIssuanceService {
       // unknown SKU: keep the code
     }
     return invoiceEmailText({
-      invoiceNumber: job.invoiceNumber ?? '',
-      cuf: job.cuf ?? '',
+      invoiceNumber: job.invoiceNumber,
       orderId: job.orderId,
-      description: `${title} × ${order?.quantity ?? 1}${order?.termMonths ? ` (${order.termMonths} meses)` : ''}`,
+      description:
+        job.addUsersQuantity !== null
+          ? `Usuarios adicionales × ${job.addUsersQuantity}`
+          : `${title} × ${order?.quantity ?? 1}${order?.termMonths ? ` (${order.termMonths} meses)` : ''}`,
       total: charge ? formatMoney(charge) : '',
-      emittedAt: job.paidAt,
-      contingency,
     });
   }
 
@@ -719,10 +705,16 @@ export class InvoiceIssuanceService {
 
   // ---------------------------------------------------------------- board operations (CLI only)
 
+  private async requireJob(jobId: string): Promise<InvoiceJob> {
+    const job = await this.ctx.repos.invoiceJobs.get(jobId);
+    if (!job) throw notFound('Invoice job', jobId);
+    return job;
+  }
+
   /**
    * Manual path guard (`record-invoice`): a human may record an invoice issued elsewhere only when no
-   * automatic document exists or can exist for the charge. Jobs that never reached the provider are
-   * cancelled; anything in flight or already issued is refused.
+   * automatic document exists or is expected. A job that is queued, failed, needs review, or was sent but
+   * passed its SLA (the human confirmed with the provider) is cancelled; anything else is refused.
    */
   async prepareManualRecord(chargeId: string, boardActor: string): Promise<void> {
     const existing = await this.ctx.repos.invoices.getByChargeKind(chargeId, 'invoice');
@@ -734,30 +726,38 @@ export class InvoiceIssuanceService {
           : 'An invoice is already recorded for this charge',
       );
     const jobs = await this.ctx.repos.invoiceJobs.listForCharge(chargeId);
-    const live = jobs.find((j) => j.voidedAt === null && j.status !== 'rejected' && j.status !== 'cancelled');
+    const live = jobs.find(isLiveJob);
     if (!live) return;
-    if (live.status === 'validated' || live.status === 'contingency' || live.status === 'issuing')
+    if (['validated', 'void_requested', 'sending'].includes(live.status))
       throw new DomainError(
         'conflict',
-        `An automatic invoice exists or is being issued for this charge (job ${live.id}, ${live.status})`,
+        `An automatic invoice exists or is being requested for this charge (job ${live.id}, ${live.status})`,
       );
-    if (live.attempts > 0 && this.settings.provider.configured) {
-      const r = await this.settings.provider.getStatus({ idempotencyKey: live.idempotencyKey });
-      if (r.status !== 'not_found')
-        throw new DomainError(
-          'conflict',
-          `The invoicing provider has (or may have) a document for this charge (${r.status}); run invoice-retry instead`,
-        );
-    }
+    if (live.sendOutcomeUnknownAt && live.sentAt === null && live.escalatedAt === null)
+      throw new DomainError(
+        'conflict',
+        `Job ${live.id}: a send may have reached the provider; wait for the retries or confirm with the provider first`,
+      );
+    if (live.status === 'sent_to_provider' && live.escalatedAt === null)
+      throw new DomainError(
+        'conflict',
+        `Job ${live.id} is waiting for the provider's reply (SLA ${live.slaDueAt?.toISOString() ?? '?'}): wait, or confirm with the provider and retry after the SLA`,
+      );
     const now = this.ctx.clock.now();
-    // Conditional: a worker that claimed the job meanwhile wins and the manual record is refused.
-    if (!(await this.ctx.repos.invoiceJobs.cancelIfIdle(live.id, now)))
+    // Conditional: a worker or a reply that took the job meanwhile wins and the manual record is refused.
+    const ok = await this.ctx.repos.invoiceJobs.transition(
+      live.id,
+      ['queued', 'failed_retryable', 'needs_review', 'sent_to_provider'],
+      {
+        status: 'cancelled',
+        escalationReason: 'manual_invoice_recorded',
+        escalatedAt: live.escalatedAt ?? now,
+        updatedAt: now,
+      },
+      now,
+    );
+    if (!ok)
       throw new DomainError('conflict', `Job ${live.id} is being processed; try again in a few minutes`);
-    await this.ctx.repos.invoiceJobs.update(live.id, {
-      escalationReason: 'manual_invoice_recorded',
-      escalatedAt: live.escalatedAt ?? now,
-      updatedAt: now,
-    });
     await auditInvoice(this.ctx, {
       event: 'cancelled',
       actor: boardActor,
@@ -768,30 +768,39 @@ export class InvoiceIssuanceService {
     });
   }
 
-  /** Board: resume automatic issuance of an escalated job (probes the provider by key first). */
+  /** Board: resume a job whose sending was escalated (max attempts). Never for a request already sent. */
   async retry(jobId: string, boardActor: string) {
-    const job = await this.ctx.repos.invoiceJobs.get(jobId);
-    if (!job) throw notFound('Invoice job', jobId);
-    if (job.status !== 'failed_retryable' && job.status !== 'issuing' && job.status !== 'queued')
+    const job = await this.requireJob(jobId);
+    if (job.sentAt !== null)
+      throw new DomainError('conflict', 'The request was already sent: use invoice-resend (same reference)');
+    if (
+      job.sendOutcomeUnknownAt &&
+      this.ctx.clock.now().getTime() - job.sendOutcomeUnknownAt.getTime() >= IDEMPOTENCY_WINDOW_MS
+    )
       throw new DomainError(
         'conflict',
-        `Job is ${job.status}; rejected or voided documents need invoice-reissue`,
+        'An earlier send may have reached the provider and its duplicate protection expired: use invoice-resend (REENVÍO, same reference)',
+      );
+    if (job.status === 'needs_review')
+      throw new DomainError(
+        'conflict',
+        `Job needs review (${job.needsReviewReason ?? '?'}): fix the cause first`,
       );
     const now = this.ctx.clock.now();
-    if (job.voidedAt) throw new DomainError('conflict', 'Job was voided; use invoice-reissue');
-    if (job.lockedUntil && job.lockedUntil.getTime() > now.getTime())
-      throw new DomainError('conflict', 'A worker holds this job right now; retry after its lease expires');
-    await this.ctx.repos.invoiceJobs.update(job.id, {
-      status: job.attempts > 0 ? 'failed_retryable' : 'queued',
-      // ≥ 1 previous attempt → the next claim counts 2 and queries the provider before issuing.
-      attempts: Math.min(job.attempts, 1),
-      escalatedAt: null,
-      escalationReason: null,
-      nextAttemptAt: now,
-      lockedUntil: null,
-      lockToken: null,
-      updatedAt: now,
-    });
+    const ok = await this.ctx.repos.invoiceJobs.transition(
+      job.id,
+      ['failed_retryable', 'queued', 'sending'],
+      {
+        status: job.attempts > 0 ? 'failed_retryable' : 'queued',
+        attempts: 0,
+        escalatedAt: null,
+        escalationReason: null,
+        nextAttemptAt: now,
+        updatedAt: now,
+      },
+      now,
+    );
+    if (!ok) throw new DomainError('conflict', `Job is ${job.status} or a worker holds it right now`);
     await auditInvoice(this.ctx, {
       event: 'retry_requested',
       actor: boardActor,
@@ -800,6 +809,84 @@ export class InvoiceIssuanceService {
       chargeId: job.chargeId,
     });
     return { jobId, status: 'queued_for_retry' };
+  }
+
+  /**
+   * Board: REENVÍO of a request already sent (same reference, "no emitir dos veces"). Never automatic.
+   * The SLA clock restarts and the job waits for the reply again.
+   */
+  async resend(jobId: string, boardActor: string) {
+    const job = await this.requireJob(jobId);
+    // A request that may have left (unknown outcome) is re-sent only as a REENVÍO, never as a second request.
+    const maybeSent =
+      job.status === 'failed_retryable' && job.sendOutcomeUnknownAt !== null && job.requestMessageId !== null;
+    if (!((AWAITING_REPLY.includes(job.status) && job.sentAt) || maybeSent) || !job.providerReference)
+      throw new DomainError(
+        'conflict',
+        `Job is ${job.status}: only a sent (or possibly sent) request waiting for its PDF can be re-sent`,
+      );
+    const built = await this.buildRequest(job, job.providerReference);
+    if (!built.ok) throw new DomainError('conflict', `Request cannot be built: ${built.reason}`);
+    const n = job.resendCount + 1;
+    const messageId = providerMessageId(job.providerReference, this.settings.messageIdDomain);
+    const now = this.ctx.clock.now();
+    await this.ctx.repos.invoiceJobs.update(job.id, {
+      resendCount: n,
+      lastMessageId: messageId,
+      updatedAt: now,
+    });
+    const r = await this.settings.provider
+      .submit({
+        kind: 'resend',
+        request: built.request,
+        messageId,
+        idempotencyKey: providerIdempotencyKey(job.providerReference, 'request', n),
+      })
+      .catch((): SubmitResult => ({ status: 'transient_error', reasonCode: 'provider_exception' }));
+    if (r.status !== 'submitted') {
+      await auditInvoice(this.ctx, {
+        event: 'resend_failed',
+        actor: boardActor,
+        role: 'board',
+        jobId,
+        chargeId: job.chargeId,
+        reason: r.reasonCode,
+        outcome: 'error',
+      });
+      throw new DomainError(
+        'provider_error',
+        `The request was not re-sent (${safeReason(r.reasonCode)}); try again`,
+      );
+    }
+    const ok = await this.ctx.repos.invoiceJobs.transition(
+      job.id,
+      maybeSent ? ['failed_retryable'] : AWAITING_REPLY,
+      {
+        status: 'sent_to_provider',
+        provider: this.settings.provider.name,
+        requestEmailId: r.outboundEmailId?.slice(0, 100) ?? null,
+        sentAt: job.sentAt ?? now,
+        slaDueAt: this.slaDeadline(now),
+        escalatedAt: null,
+        escalationReason: null,
+        needsReviewReason: null,
+        updatedAt: now,
+      },
+      now,
+    );
+    await auditInvoice(this.ctx, {
+      event: 'resent',
+      actor: boardActor,
+      role: 'board',
+      jobId,
+      chargeId: job.chargeId,
+    });
+    return {
+      jobId,
+      reference: job.providerReference,
+      resendCount: n,
+      status: ok ? 'sent_to_provider' : 'changed_meanwhile',
+    };
   }
 
   private async openCaseFor(caseId: string, leadId: string) {
@@ -811,33 +898,27 @@ export class InvoiceIssuanceService {
   }
 
   /**
-   * Anulación (board CLI only, with an open case of the same customer). Enforces the SIN window: until the
-   * 5th business day of the month after issuance; later → a credit/debit note (out of scope). The customer
-   * notice is a draft waiting for approval, never sent automatically.
+   * Anulación, step 1 (board CLI only, with an open case of the same customer, inside the SIN window):
+   * an ANULACION e-mail with the original PDF goes to the provider and the job waits in `void_requested`.
+   * Nothing is marked void until a human confirms the provider's answer (`invoice-void-confirm`).
    */
-  async voidInvoice(input: { invoiceId: string; reasonCode: number; caseId: string; boardActor: string }) {
+  async requestVoid(input: { jobId: string; reasonCode: number; caseId: string; boardActor: string }) {
     const { repos, clock } = this.ctx;
-    const inv = await repos.invoices.get(input.invoiceId);
-    if (!inv || inv.kind !== 'invoice') throw notFound('Invoice', input.invoiceId);
-    if (inv.voidedAt) throw new DomainError('conflict', 'Invoice is already voided');
-    const job = inv.jobId ? await repos.invoiceJobs.get(inv.jobId) : null;
-    if (!job || !job.providerRef || !job.cuf || !inv.cuf)
-      throw new DomainError(
-        'conflict',
-        'Manually recorded invoice: void it in the invoicing system used to issue it (not automated)',
-      );
-    if (inv.status !== 'validated' && inv.status !== 'contingency')
-      throw new DomainError('conflict', `Invoice is ${inv.status ?? 'not issued'}`);
+    const job = await this.requireJob(input.jobId);
+    if (job.status !== 'validated' || !job.pdfRef || !job.providerReference)
+      throw new DomainError('conflict', `Job is ${job.status}: only a validated invoice can be voided`);
     if (!(VOID_REASON_CODES as readonly number[]).includes(input.reasonCode))
       throw new DomainError(
         'invalid_input',
         `Reason code must be one of ${VOID_REASON_CODES.join(', ')} (SIN catalogue)`,
       );
-    const order = await repos.orders.get(inv.orderId);
-    if (!order) throw notFound('Order', inv.orderId);
+    const inv = await repos.invoices.getByChargeKind(job.chargeId, 'invoice');
+    const order = await repos.orders.get(job.orderId);
+    if (!order) throw notFound('Order', job.orderId);
     await this.openCaseFor(input.caseId, order.leadId);
     const now = clock.now();
-    if (!canVoid(inv.issuedOn, now)) {
+    const issuedOn = inv?.jobId === job.id ? inv.issuedOn : boliviaDay(job.sentAt ?? job.validatedAt ?? now);
+    if (!canVoid(issuedOn, now)) {
       await auditInvoice(this.ctx, {
         event: 'void_refused',
         actor: input.boardActor,
@@ -849,15 +930,29 @@ export class InvoiceIssuanceService {
       });
       throw new DomainError(
         'invoice_void_window_closed',
-        `Void window closed on ${voidDeadlineDay(inv.issuedOn)} (5th business day of the following month; holidays not counted): ` +
+        `Void window closed on ${voidDeadlineDay(issuedOn)} (5th business day of the following month; holidays not counted): ` +
           'issue a credit/debit note instead (out of scope of the platform)',
       );
     }
-    const r = await this.settings.provider.void(
-      { providerRef: job.providerRef, cuf: job.cuf },
-      input.reasonCode,
-    );
-    if (r.status !== 'voided') {
+    const pdf = await accountsOf(this.ctx).storage.get(job.pdfRef);
+    if (!pdf) throw new DomainError('conflict', 'The stored invoice PDF is not available');
+    // Stored before sending: a retried command reuses the same Message-ID and idempotency key.
+    const messageId =
+      job.voidMessageId ?? providerMessageId(job.providerReference, this.settings.messageIdDomain);
+    if (!job.voidMessageId)
+      await repos.invoiceJobs.update(job.id, { voidMessageId: messageId, updatedAt: now });
+    const r = await this.settings.provider
+      .requestVoid({
+        reference: job.providerReference,
+        invoiceNumber: job.invoiceNumber,
+        reasonCode: input.reasonCode,
+        signature: issuerDisplayName(this.settings.issuer),
+        pdf: pdf.body,
+        messageId,
+        idempotencyKey: providerIdempotencyKey(job.providerReference, 'void', 0),
+      })
+      .catch((): SubmitResult => ({ status: 'transient_error', reasonCode: 'provider_exception' }));
+    if (r.status !== 'submitted') {
       await auditInvoice(this.ctx, {
         event: 'void_failed',
         actor: input.boardActor,
@@ -869,48 +964,90 @@ export class InvoiceIssuanceService {
       });
       throw new DomainError(
         'provider_error',
-        `The invoicing provider did not void the invoice (${safeReason(r.reasonCode)})`,
+        `The void request was not sent (${safeReason(r.reasonCode)}); try again`,
       );
     }
-    const msg = await this.ctx.tx.run(async (tx) => {
-      await tx.invoices.update(inv.id, {
-        status: 'voided',
-        voidedAt: now,
-        voidReasonCode: input.reasonCode,
-        voidCaseId: input.caseId,
-      });
-      await tx.invoiceJobs.update(job.id, {
-        voidedAt: now,
+    const ok = await repos.invoiceJobs.transition(
+      job.id,
+      ['validated'],
+      {
+        status: 'void_requested',
+        voidRequestedAt: now,
+        voidEmailId: r.outboundEmailId?.slice(0, 100) ?? null,
         voidReasonCode: input.reasonCode,
         voidCaseId: input.caseId,
         updatedAt: now,
-      });
-      return this.queueEmail(tx, {
-        job,
-        leadId: order.leadId,
-        templateId: 'invoice_void_notice',
-        body:
-          `Te informamos que la factura N° ${job.invoiceNumber} (CUF ${job.cuf}) de tu pedido ${order.id} fue anulada. ` +
-          'Si corresponde, recibirás una nueva factura por este medio. Ante cualquier duda, responde a este correo.',
-        contingency: false,
-        direct: false,
-        now,
-      });
-    });
+      },
+      now,
+    );
+    if (!ok) throw new DomainError('conflict', 'The job changed meanwhile');
     await auditInvoice(this.ctx, {
-      event: 'voided',
+      event: 'void_requested',
       actor: input.boardActor,
       role: 'board',
       jobId: job.id,
       chargeId: job.chargeId,
       reason: `void_reason_${input.reasonCode}`,
     });
-    return { invoiceId: inv.id, status: 'voided', customerNoticeDraft: msg.id };
+    return { jobId: job.id, status: 'void_requested', reference: job.providerReference };
   }
 
   /**
-   * Re-issue for the same charge after a void or a rejection (e.g. wrong NIT): a new job with key
-   * `<chargeId>-r<n>`, optionally with a corrected billing identity. Board CLI only, with an open case.
+   * Anulación, step 2: a human read the provider's answer (never interpreted automatically) and confirms
+   * the void. The invoice row is marked voided; the customer notice is a draft for approval.
+   */
+  async confirmVoid(jobId: string, boardActor: string) {
+    const { repos, clock } = this.ctx;
+    const job = await this.requireJob(jobId);
+    if (job.status !== 'void_requested')
+      throw new DomainError('conflict', `Job is ${job.status}: run invoice-void first`);
+    const order = await repos.orders.get(job.orderId);
+    if (!order) throw notFound('Order', job.orderId);
+    const now = clock.now();
+    const msg = await this.ctx.tx.run(async (tx) => {
+      const ok = await tx.invoiceJobs.transition(
+        job.id,
+        ['void_requested'],
+        { status: 'voided', voidedAt: now, updatedAt: now },
+        now,
+      );
+      if (!ok) throw new DomainError('conflict', 'The job changed meanwhile');
+      const inv = await tx.invoices.getByChargeKind(job.chargeId, 'invoice');
+      if (inv?.jobId === job.id)
+        await tx.invoices.update(inv.id, {
+          status: 'voided',
+          voidedAt: now,
+          voidReasonCode: job.voidReasonCode,
+          voidCaseId: job.voidCaseId,
+        });
+      for (const t of await tx.boardTasks.listOpen())
+        if (t.kind === 'invoice_due' && t.refs.jobId === job.id && t.reason === 'invoice_void_reply')
+          await tx.boardTasks.resolve(t.id, boardActor, now);
+      return this.queueEmail(tx, {
+        job,
+        leadId: order.leadId,
+        templateId: 'invoice_void_notice',
+        body:
+          `Te informamos que la factura${job.invoiceNumber ? ` N° ${job.invoiceNumber}` : ''} de tu pedido ${order.id} fue anulada. ` +
+          'Si corresponde, recibirás una nueva factura por este medio. Ante cualquier duda, responde a este correo.',
+        direct: false,
+        now,
+      });
+    });
+    await auditInvoice(this.ctx, {
+      event: 'voided',
+      actor: boardActor,
+      role: 'board',
+      jobId: job.id,
+      chargeId: job.chargeId,
+      reason: job.voidReasonCode ? `void_reason_${job.voidReasonCode}` : null,
+    });
+    return { jobId, status: 'voided', customerNoticeDraft: msg.id };
+  }
+
+  /**
+   * Re-issue for the same charge after a void or a rejection (e.g. wrong NIT): a new job (key
+   * `<chargeId>-r<n>`, new reference), optionally with a corrected billing identity. Board CLI only.
    */
   async reissue(input: {
     chargeId: string;
@@ -926,24 +1063,28 @@ export class InvoiceIssuanceService {
     if (!order) throw notFound('Order', charge.orderId);
     await this.openCaseFor(input.caseId, order.leadId);
     const jobs = await repos.invoiceJobs.listForCharge(charge.id);
-    const live = jobs.find((j) => j.voidedAt === null && j.status !== 'rejected' && j.status !== 'cancelled');
+    const live = jobs.find(isLiveJob);
     if (live)
-      throw new DomainError('conflict', `Job ${live.id} is ${live.status}: void it first (invoice-void)`);
+      throw new DomainError(
+        'conflict',
+        `Job ${live.id} is ${live.status}: void it first (invoice-void + invoice-void-confirm)`,
+      );
     const manual = await repos.invoices.getByChargeKind(charge.id, 'invoice');
     if (manual && !manual.jobId && !manual.voidedAt)
       throw new DomainError('conflict', 'A manually recorded invoice exists for this charge');
     if (input.billing) await this.billing.boardReplace(order.id, input.billing, input.boardActor);
     const now = clock.now();
     const seq = jobs.reduce((m, j) => Math.max(m, j.seq), -1) + 1;
+    const previous = jobs.at(-1);
     const job = newInvoiceJob({
       id: this.ctx.ids.next('ivj'),
       chargeId: charge.id,
       orderId: order.id,
       seq,
-      // A re-issue is a new emission: dated when the board requests it.
       paidAt: now,
       createdBy: input.boardActor,
       now,
+      addUsersQuantity: previous?.addUsersQuantity ?? null,
     });
     await repos.invoiceJobs.insertIfNew(job);
     await auditInvoice(this.ctx, {
@@ -956,10 +1097,70 @@ export class InvoiceIssuanceService {
     return { jobId: job.id, idempotencyKey: job.idempotencyKey, status: job.status };
   }
 
+  /**
+   * Board `invoice-add-users`: invoice a verified paid charge as GWS-ADD-USR × quantity. The amount typed
+   * by the human must equal the charge exactly and divide into an exact unit price; the line is always
+   * re-derived from the charge (never from the typed value). Only before any request for the charge was
+   * sent: an unsent job waiting for review is cancelled and replaced.
+   */
+  async addUsers(input: { chargeId: string; quantity: number; amountMinor: number; boardActor: string }) {
+    const { repos, clock } = this.ctx;
+    if (!invoicingActive(this.ctx)) throw new DomainError('conflict', 'Invoicing is not enabled');
+    const charge = await repos.charges.get(input.chargeId);
+    if (!charge || charge.status !== 'paid') throw notFound('Paid charge', input.chargeId);
+    if (charge.currency !== 'BOB' || input.amountMinor !== charge.amountMinor)
+      throw new DomainError('invalid_input', 'The amount must equal the verified paid charge exactly (BOB)');
+    const lines = addUsersRequestLines(this.settings.addUsersProductCode, input.quantity, charge);
+    if (!lines.ok)
+      throw new DomainError('invalid_input', 'The amount does not divide into an exact unit price per user');
+    const manual = await repos.invoices.getByChargeKind(charge.id, 'invoice');
+    if (manual) throw new DomainError('conflict', 'An invoice is already recorded for this charge');
+    const jobs = await repos.invoiceJobs.listForCharge(charge.id);
+    if (jobs.some((j) => j.sentAt !== null || j.status === 'validated'))
+      throw new DomainError('conflict', 'A request for this charge was already sent to the provider');
+    const now = clock.now();
+    const live = jobs.find(isLiveJob);
+    if (live) {
+      if (live.status !== 'needs_review')
+        throw new DomainError('conflict', `Job ${live.id} is ${live.status}: wait for it or cancel it first`);
+      const ok = await repos.invoiceJobs.transition(
+        live.id,
+        ['needs_review'],
+        { status: 'cancelled', escalationReason: 'replaced_by_add_users', updatedAt: now },
+        now,
+      );
+      if (!ok) throw new DomainError('conflict', `Job ${live.id} changed meanwhile`);
+    }
+    const job = newInvoiceJob({
+      id: this.ctx.ids.next('ivj'),
+      chargeId: charge.id,
+      orderId: charge.orderId,
+      seq: jobs.reduce((m, j) => Math.max(m, j.seq), -1) + 1,
+      paidAt: now,
+      createdBy: input.boardActor,
+      now,
+      addUsersQuantity: input.quantity,
+    });
+    await repos.invoiceJobs.insertIfNew(job);
+    await auditInvoice(this.ctx, {
+      event: 'add_users_requested',
+      actor: input.boardActor,
+      role: 'board',
+      jobId: job.id,
+      chargeId: charge.id,
+    });
+    return { jobId: job.id, status: job.status, line: lines.lines[0] };
+  }
+
   async health() {
     const s = this.settings;
     const h = await s.provider.health().catch(() => ({ ok: false, detail: 'provider_exception' }));
-    return { enabled: invoicingActive(this.ctx), provider: s.provider.name, taxModel: s.taxModel, ...h };
+    return {
+      enabled: invoicingActive(this.ctx),
+      provider: s.provider.name,
+      inbound: s.inbound.enabled,
+      ...h,
+    };
   }
 
   /** Counts only (ops report / finance views). */
@@ -969,58 +1170,54 @@ export class InvoiceIssuanceService {
       enabled: invoicingActive(this.ctx),
       jobs: Object.fromEntries(byStatus.map((x) => [x.status, x.count])),
       escalated: byStatus.reduce((n, x) => n + x.escalated, 0),
+      inbound: Object.fromEntries(
+        (await this.ctx.repos.inboundEmails.countByStatus()).map((x) => [x.status, x.count]),
+      ),
     };
   }
 
-  /** Board listing: ids, status and codes only (no buyer data). */
-  async listJobs(status: InvoiceJob['status'] | null, limit = 100) {
+  /** Board listing: ids, status, reference and codes only (no buyer data). */
+  async listJobs(status: InvoiceJobStatus | null, limit = 100) {
     return (await this.ctx.repos.invoiceJobs.list({ status, limit })).map((j) => ({
       jobId: j.id,
       chargeId: j.chargeId,
       orderId: j.orderId,
       seq: j.seq,
       status: j.status,
+      providerReference: j.providerReference,
       attempts: j.attempts,
+      sentAt: j.sentAt?.toISOString() ?? null,
+      slaDueAt: j.slaDueAt?.toISOString() ?? null,
+      resendCount: j.resendCount,
+      addUsersQuantity: j.addUsersQuantity,
       invoiceNumber: j.invoiceNumber,
-      emissionType: j.emissionType,
+      contentCheck: j.pdfContentCheck,
+      needsReviewReason: j.needsReviewReason,
       lastErrorCode: j.lastErrorCode,
       escalationReason: j.escalationReason,
-      paidAt: j.paidAt.toISOString(),
       emailed: j.emailedAt !== null,
       voided: j.voidedAt !== null,
     }));
   }
 }
 
-/** Spanish delivery e-mail (fixed template: order summary, CUF, legends; no links, no marketing). */
+/** Spanish delivery e-mail (fixed template: order summary; no links, no marketing, no promised hour). */
 export function invoiceEmailText(o: {
-  invoiceNumber: string;
-  cuf: string;
+  invoiceNumber: string | null;
   orderId: string;
   description: string;
   total: string;
-  emittedAt: Date;
-  contingency: boolean;
 }): string {
   return [
     'Hola:',
     '',
-    `Adjuntamos la factura N° ${o.invoiceNumber} de tu compra.`,
+    `Adjuntamos en PDF la factura${o.invoiceNumber ? ` N° ${o.invoiceNumber}` : ''} de tu compra.`,
     '',
     `Pedido: ${o.orderId}`,
     `Detalle: ${o.description}`,
     `Total: ${o.total}`,
-    `Fecha de emisión: ${formatBoliviaDateTime(o.emittedAt)}`,
-    `CUF: ${o.cuf}`,
-    ...(o.contingency
-      ? [
-          '',
-          'Esta factura se emitió fuera de línea (contingencia) y el sistema de facturación la enviará al SIN para su validación; no necesitas hacer nada.',
-        ]
-      : []),
     '',
-    'El archivo XML adjunto es el documento fiscal digital; el PDF es su representación gráfica.',
-    `${GRAPHIC_REPRESENTATION_LEGEND}.`,
+    'La factura fue emitida por nuestro sistema de facturación autorizado. También puedes descargarla en Mi cuenta.',
     '',
     'Este es un aviso automático sobre tu compra. No contiene publicidad.',
   ].join('\n');

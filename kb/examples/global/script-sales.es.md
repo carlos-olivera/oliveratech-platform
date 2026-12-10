@@ -26,7 +26,7 @@ razón social. No pidas fotos de documentos de identidad ni datos bancarios.
 
 Lee al cliente las condiciones de la cotización (por ejemplo, la política de reembolsos) y registra
 su aceptación explícita. Pregunta a nombre de quién emitimos la factura y registra esos datos. Luego emite
-el QR y compártelo tal como lo devuelve el sistema. La factura llega por correo apenas se confirma el pago.
+el QR y compártelo tal como lo devuelve el sistema. La factura (PDF) llega por correo después de confirmado el pago, sin una hora prometida.
 
 ## Después de pagar
 

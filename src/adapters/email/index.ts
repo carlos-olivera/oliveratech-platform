@@ -27,12 +27,15 @@ export class ResendEmailSender implements EmailSender {
         headers: {
           authorization: `Bearer ${this.opts.apiKey}`,
           'content-type': 'application/json',
+          ...(m.idempotencyKey ? { 'idempotency-key': m.idempotencyKey } : {}),
         },
         body: JSON.stringify({
-          from: m.from === 'auth' ? this.opts.authFrom : this.opts.noticesFrom,
+          from: m.fromAddress ?? (m.from === 'auth' ? this.opts.authFrom : this.opts.noticesFrom),
           to: [m.to],
           subject: m.subject,
           text: m.text,
+          ...(m.replyTo ? { reply_to: m.replyTo } : {}),
+          ...(m.headers && Object.keys(m.headers).length ? { headers: m.headers } : {}),
           tags: [{ name: 'category', value: m.tag }],
           ...(m.attachments?.length
             ? {

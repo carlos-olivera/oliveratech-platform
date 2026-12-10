@@ -3,8 +3,8 @@ import { checkStorable, FISCAL_DOCUMENT_REF_RE, newDocumentRef } from '../storag
 import type { Queryable } from './db.js';
 
 /**
- * Fiscal documents (invoice PDF + XML) as `bytea` in the platform database (`fiscal_documents`, migration
- * 006): no external object storage needed. Rows are immutable (UPDATE/DELETE rejected by a trigger) and
+ * Fiscal documents (invoice PDFs) as `bytea` in the platform database (`fiscal_documents`, migration
+ * 007): no external object storage needed. Rows are immutable (UPDATE/DELETE rejected by a trigger) and
  * carry their sha256; the reference is opaque (`fdoc_<uuid>`), never a URL.
  */
 export class PgFiscalDocumentStorage implements DocumentStorage {
@@ -24,13 +24,13 @@ export class PgFiscalDocumentStorage implements DocumentStorage {
     return row ? { contentType: row.content_type, body: Buffer.from(row.body) } : null;
   }
 
-  async put(doc: { contentType: StoredContentType; body: Buffer }) {
+  async put(doc: { contentType: StoredContentType; body: Buffer; contentCheck?: string | null }) {
     const sha256 = checkStorable(doc.body);
     const ref = newDocumentRef();
     await this.db.query(
-      `INSERT INTO fiscal_documents (ref, content_type, size_bytes, sha256, body, created_at)
-       VALUES ($1,$2,$3,$4,$5,$6)`,
-      [ref, doc.contentType, doc.body.length, sha256, doc.body, this.now()],
+      `INSERT INTO fiscal_documents (ref, content_type, size_bytes, sha256, body, content_check, created_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+      [ref, doc.contentType, doc.body.length, sha256, doc.body, doc.contentCheck ?? null, this.now()],
     );
     return { ref, sha256 };
   }

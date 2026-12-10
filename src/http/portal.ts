@@ -584,22 +584,17 @@ export function createPortalHandler(deps: { services: Services; logger: Logger }
       return redirect(res, PORTAL_BASE);
     }
 
-    const docMatch = /^\/cuenta\/documentos\/([^/]+?)(\/xml)?$/.exec(path);
+    const docMatch = /^\/cuenta\/documentos\/([^/]+)$/.exec(path);
     if (docMatch) {
       const docId = docMatch[1] ?? '';
-      const format = docMatch[2] ? 'xml' : 'pdf';
       if (method !== 'GET' || !DOC_ID_RE.test(docId))
         return html(res, 404, messagePage('No encontrado', 'No encontramos ese documento.'));
-      // Ownership first: another customer's id is a 404 (IDOR), whatever the format.
+      // Ownership first: another customer's id is a 404 (IDOR).
       const inv = await accounts.ownedDocument(p.customer.id, docId);
-      if (inv.kind === 'receipt') {
-        if (format === 'xml')
-          return html(res, 404, messagePage('No encontrado', 'No encontramos ese documento.'));
+      if (inv.kind === 'receipt')
         return html(res, 200, receiptPage(await accounts.receiptView(p.customer.id, docId)));
-      }
-      const file = await accounts.invoiceDocument(p.customer.id, docId, format);
-      const contentType = format === 'xml' ? 'application/xml' : 'application/pdf';
-      if (!file || file.contentType !== contentType)
+      const file = await accounts.invoiceDocument(p.customer.id, docId);
+      if (!file || file.contentType !== 'application/pdf')
         return html(
           res,
           404,
@@ -607,8 +602,8 @@ export function createPortalHandler(deps: { services: Services; logger: Logger }
         );
       res.writeHead(200, {
         ...headers({
-          'content-type': contentType,
-          'content-disposition': `attachment; filename="factura-${(inv.siatNumber ?? 'documento').replace(/[^0-9]/g, '')}.${format}"`,
+          'content-type': 'application/pdf',
+          'content-disposition': `attachment; filename="factura-${(inv.siatNumber ?? 'documento').replace(/[^0-9]/g, '') || 'documento'}.pdf"`,
           'content-length': String(file.body.length),
         }),
       });

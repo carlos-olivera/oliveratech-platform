@@ -33,10 +33,11 @@ its jurisdiction.
 | Customers                | `customers`                                                  | legal name and NIT (business data; personal data for sole traders), primary domain, origin lead                                                 | contract, invoicing                                        |
 | Customer contacts        | `customer_contacts`                                          | e-mail addresses and phone numbers with role and verification time                                                                              | sign-in, reminders, account administration                 |
 | Subscriptions            | `subscriptions`, `customer_order_links`                      | domain, plan, seats, term and expiry (no amounts)                                                                                               | the service sold, renewals                                 |
-| Invoices and receipts    | `invoices`                                                   | ids, SIAT number, CUF, date, opaque document reference, snapshot of the legal name and NIT the document was issued to (the PDF holds them too)  | tax obligations, customer access to documents              |
+| Invoices and receipts    | `invoices`                                                   | ids, SIAT number, CUF (manual), date, opaque document reference, snapshot of the legal name and NIT the document was issued to                  | tax obligations, customer access to documents              |
 | Billing identities       | `billing_identities`                                         | per order: document type and number (NIT/CI/…), CI complement, legal name, invoice e-mail, anonymous flag                                       | issuing the SIAT tax invoice (legal obligation)            |
-| Invoice jobs             | `invoice_jobs`                                               | none directly: ids, status, provider reference, invoice number, CUF, document references, codes                                                 | issuance, fiscal history (voided documents too)            |
-| Fiscal documents         | `fiscal_documents`                                           | the invoice PDF and XML (buyer document number and legal name), immutable                                                                       | legal obligation to keep and deliver fiscal documents      |
+| Invoice jobs             | `invoice_jobs`                                               | none directly: ids, status, `OT-FAC` reference, Message-IDs, e-mail service ids, invoice number, document refs                                  | issuance, fiscal history (voided documents too)            |
+| Fiscal documents         | `fiscal_documents`                                           | the invoice PDF received from the provider (buyer document number and legal name), immutable                                                    | legal obligation to keep and deliver fiscal documents      |
+| Provider replies         | `inbound_emails`, `email_webhook_events`                     | no customer data: service ids, status/reason, matched job, PDF sha256, provider address or a sha256, subject; no body                           | matching provider invoices, replay protection              |
 | Sign-in codes            | `auth_otp_challenges`                                        | HMAC of the e-mail, code and IP only (keyed with `AUTH_CODE_PEPPER`)                                                                            | passwordless sign-in, rate limits                          |
 | Portal sessions          | `customer_sessions`                                          | customer/contact ids, method, timestamps, sha256 of the cookie token                                                                            | authentication                                             |
 | Renewal reminders        | `renewal_reminders` (+ `outbox`)                             | subscription, milestone, channel, contact id; the message body lives in `outbox`                                                                | renewal notices (approved by the board by default)         |
@@ -136,10 +137,16 @@ Depending on configuration:
   limiting and is never logged or stored. Erasure in PostHog: delete the subject's `distinct_id` (procedure in
   [docs/analytics.md](docs/analytics.md)); rotating the pseudonym key unlinks past events.
 - **Resend (transactional e-mail)** when `RESEND_API_KEY` is set: receives the recipient address and the
-  message (sign-in codes; approved renewal reminders; invoice e-mails with the PDF and XML attached).
-- **Authorized invoicing system** (only with `INVOICING_ENABLED=true` and a real provider): receives the invoice
-  draft (buyer document type/number, complement, legal name, optional e-mail, line items, totals) and returns the
-  fiscal documents; it transmits them to the SIN. Processor under the business's contract.
+  message (sign-in codes; approved renewal reminders; invoice e-mails with the PDF attached; invoice requests to
+  the invoicing provider). With `INVOICE_INBOUND_ENABLED=true` it also receives the provider's replies (Resend
+  Inbound); the platform fetches them, keeps metadata only (no body) and the accepted PDF.
+- **Authorized invoicing provider** (only with `INVOICING_ENABLED=true` and `INVOICING_PROVIDER=email`): receives,
+  **by e-mail**, per paid order: the `OT-FAC` reference, product codes, quantities and amounts, the buyer's document
+  type and number (CI complement if any), razón social, and the customer's invoice e-mail address; it issues the
+  invoice to the SIN and replies with the PDF. Processor under the business's contract; e-mail between the
+  platform's sending subdomain and the provider travels over the e-mail system (TLS where both sides support it).
+  Retention: `inbound_emails` rows that did not become a fiscal document are deleted after 180 days, webhook
+  delivery ids after 7 days; accepted rows stay with the fiscal record.
 - **Google (sign-in)** only with `AUTH_GOOGLE_ENABLED=true`: the customer authenticates at Google; we receive an
   ID token and keep nothing from it except the session (e-mail and `hd` are only compared, never stored).
 - **Hosting and database provider** chosen by the deployer.

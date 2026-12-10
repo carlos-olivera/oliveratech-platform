@@ -12,7 +12,8 @@ I = information disclosure, D = denial of service, E = elevation of privilege).
 - Secrets: payment API key, webhook secrets, agent tokens, board credential, DB credentials, handoff tokens,
   `AUTH_CODE_PEPPER`, Resend key, Google client secret, customer session tokens and sign-in codes.
 - Customer accounts: who may see/renew a customer's subscriptions and documents.
-- Fiscal documents (SIAT invoices): one per paid charge, correct buyer and amounts, PDF/XML integrity.
+- Fiscal documents (SIAT invoices): one per paid charge, correct buyer and amounts, PDF integrity, delivered to
+  the right customer only.
 - Knowledge base: the policies customers accept.
 - Availability of sales and support channels.
 
@@ -38,7 +39,10 @@ flowchart LR
   CORE --> PROVAPI[Provider REST API]
   CORE --> EMB[Embeddings API - optional]
   CORE --> PH[PostHog EU - optional, pseudonymous events]
-  CORE --> INV[Authorized invoicing system - REST, API key]
+  CORE --> INV[Invoicing provider - e-mail via Resend, fixed address]
+  RIN[Resend Inbound - provider replies] -- Svix-signed webhook --> EIW[/webhooks/email/resend/]
+  EIW --> CORE
+  CORE -- fetch reply + PDF, allow-listed hosts --> RIN
 ```
 
 LLM agents are treated as **semi-trusted**: authenticated, but assumed to be manipulable by customer
@@ -297,39 +301,63 @@ _New public surface `/cuenta` and passwordless sign-in. Details: [customer-accou
   the owner on 6 Dec 2026 as the single documented exception, `AUTH_OTP_DIRECT_SEND`); reminders are outbox items
   approved by the board by default and re-checked as stale at delivery.
 
-### 20. SIAT invoicing: fiscal document integrity, idempotency, provider key, downloads, e-mail (S, T, R, I, E)
+### 20. SIAT invoicing by e-mail: double issuance, wrong customer, amounts, webhooks, SSRF, PDFs (S, T, R, I, E, D)
 
-_New egress to an authorized invoicing system and fiscal documents delivered by e-mail and in "Mi cuenta"._
-Details: [siat-invoicing.md](siat-invoicing.md).
+_Egress of invoice requests to an invoicing provider by e-mail; ingress of its replies through Resend Inbound;
+fiscal documents delivered by e-mail and in "Mi cuenta"._ Details: [siat-invoicing.md](siat-invoicing.md).
 
-- **Double issuance:** the job is written in the payment transaction (`UNIQUE (charge, seq)`, at most one live
-  job per charge); the provider idempotency key is the charge id; every attempt after the first queries the
-  provider by that key before issuing; workers claim with `FOR UPDATE SKIP LOCKED` + a lease token and can only
-  finish while holding it (integration test: concurrent workers, one document each); escalated jobs stop
-  automatic issuance until the board resumes them; `record-invoice` is refused while an automatic document
-  exists or may exist. Residual: a provider that ignores idempotency keys and has no lookup by reference could
-  duplicate after a timeout — verify both in the provider sandbox before production.
-- **Amount tampering:** no tool accepts amounts; the draft is built from the charge (verified at payment) and its
-  quote and refused on any mismatch; totals are re-checked line by line (v2 and v3).
-- **Wrong buyer / prompt injection:** billing data is validated by code (SIN rules, nominativity threshold, no
-  reserved numbers); it is locked after the QR (changes open a case); invalid NITs need a human exception; values
-  returned to agents are masked. A compromised agent can still record a wrong identity before the QR — the
-  customer sees it in the e-mail and a void + re-issue (board) fixes it.
-- **Void abuse / repudiation:** no MCP path; board CLI only, with an open case of the same customer, SIN window
-  enforced, actor and reason code audited; customer notice is a draft.
-- **Provider key:** `INVOICING_API_KEY` from the secret manager only, https base URL, bearer header, never logged
-  (redaction tests), redirects refused, 15 s timeout.
-- **Document integrity:** PDF/XML stored with sha256 in an append-only table (`UPDATE`/`DELETE` rejected by a
-  trigger), opaque refs (`fdoc_…`), size-bounded; the sandbox PDF is visibly stamped "SIN VALIDEZ FISCAL".
-- **IDOR on downloads:** `/cuenta/documentos/<inv>` and `/xml` check the invoice belongs to the signed-in
-  customer before anything else (other ids → 404; HTTP test). Customer-scoped agent billing tools reach only that
-  customer's orders.
-- **E-mail misdelivery:** recipient = the billing identity's e-mail (given by the buyer) or a **verified**
-  contact; resolved at delivery, never stored in the outbox; default approval mode lets the board check before
-  sending; delivered e-mails are never re-sent. Residual: a typo in the invoice e-mail given by the customer sends
-  the invoice to a third party (approval mode mitigates; direct mode does not).
-- **Availability:** provider or SIN outages degrade to contingency or retries; SLA/cutoff tasks guarantee a
-  human issues the invoice the same day.
+- **Outbound-approval exception (provider address only):** invoice requests (and REENVÍO/ANULACION, which are
+  board-initiated) are sent without board approval, at any hour, but **only** to the single configured
+  `INVOICE_PROVIDER_EMAIL`, from `INVOICE_PROVIDER_FROM`, with a fixed code-rendered plain-text format (one field
+  per line, control characters stripped), and only for a verified paid charge. No agent can send to it or change
+  it. Every customer-facing e-mail keeps the approval rule (`INVOICE_EMAIL_DIRECT_SEND=false` by default).
+- **Double issuance:** one job per charge and sequence, at most one live job per charge (unique indexes), one
+  reference per job; the reference and our Message-ID are stored before the first send and reused, with the same
+  Resend idempotency key, on every retry and after a crashed worker (`SKIP LOCKED` lease) — the provider receives
+  one request; resends are board-only and say "REENVÍO (misma solicitud, no emitir dos veces)". Accepting a reply is
+  a compare-and-set on the job status: a second reply (or a concurrent worker) becomes `duplicate`, is never
+  delivered and raises a task (integration test: two workers, two replies, one acceptance). `record-invoice` is
+  refused while a request waits within its SLA. Residual: the provider must honour "one invoice per Referencia".
+- **Delivery to the wrong customer:** a reply only becomes a job's invoice through its own Message-ID, or its
+  reference (6 random Crockford characters) in subject/body; any other reference in the subject or body makes it a
+  conflict for a human; the PDF is
+  checked for the buyer's document number and issuer NIT (`INVOICE_PDF_REQUIRE_CONTENT_MATCH=true` makes a miss a
+  human matter); the recipient is resolved from the job's order (billing e-mail or verified contact) at delivery;
+  approval mode lets the board look first. Residual: a provider that attaches another customer's PDF under the
+  right reference with content check off.
+- **Amount tampering:** no tool accepts amounts; lines are re-derived from the paid charge and the quote snapshot
+  and must reconcile to the centavo, otherwise nothing is sent. The only human-typed amount
+  (`invoice-add-users --amount-bs`) must equal the verified charge exactly and is not used to build the line.
+- **Webhook forgery / replay:** Svix HMAC over the raw body with the `whsec_` key, constant-time, ±5 min; svix
+  ids and received e-mail ids are unique in the database, recorded in the same transaction as the work (a failure
+  records nothing, so the retry is processed); the route answers fast and processing is idempotent; inbound rows
+  are finished only while the worker holds their lease (compare-and-set); route absent unless enabled and the
+  secret is set.
+- **Unknown send outcome:** a timeout/5xx after the e-mail service may have accepted a request is marked; once the
+  service's ~24 h idempotency window may have passed, the board can only repeat it as a REENVÍO, never as a second
+  plain request, and `record-invoice` refuses while the retries are running.
+- **Sender spoofing:** the reply is fetched from Resend (not trusted from the webhook body); its From must be on the
+  allow-list **and** its domain must be authenticated: DMARC pass, or DKIM pass with a signing domain aligned with
+  the From domain (a DKIM signature of an attacker's own domain is not accepted); otherwise nothing is downloaded and only a hash of the address is
+  kept. Residual: a compromised provider mailbox (DKIM-valid) — mitigated by matching and the content check.
+- **SSRF on attachment downloads:** only https, default port, no credentials, host equal to or under an
+  allow-listed suffix (`resend.app`, `resend.com`), no IP literals, redirects refused, our API key never sent to
+  the download host, 5 MB streamed cap, timeouts.
+- **Malicious PDF:** never rendered, parsed or forwarded beyond: magic bytes, `%%EOF`, `/Encrypt` refusal, size,
+  sha256, and a bounded FlateDecode inflate (20 MB total output, stops on overflow — zip bombs) to search digits.
+  The PDF goes to the customer as received (they open it with their own reader).
+- **Inbound content as instructions:** never: only the reference, Message-IDs and an invoice number are read;
+  provider error texts are not interpreted ("reply without PDF" → human); void answers always need a human.
+- **Void abuse / repudiation:** no MCP path; board CLI only, open case of the same customer, SIN window, actor and
+  reason audited; the void is marked only after `invoice-void-confirm`; customer notice is a draft.
+- **Secrets and logs:** `RESEND_API_KEY`, `RESEND_WEBHOOK_SECRET` from the secret manager; logs and tasks carry
+  ids and reason codes only (no NIT/CI, names, addresses, subjects, bodies; redaction tests).
+- **Document integrity and IDOR:** PDFs stored with sha256 in an append-only table, opaque refs, size-bounded;
+  `/cuenta/documentos/<inv>` checks ownership first (other ids → 404; HTTP test).
+- **E-mail misdelivery to the customer:** recipient = billing e-mail given by the buyer or a verified contact;
+  never stored in the outbox; delivered once. Residual: a typo in the buyer's invoice e-mail.
+- **Availability:** Resend or provider outages → retries and SLA tasks in the provider's business hours; bounces
+  → task; nothing is lost silently (the job and the inbound row are durable).
 
 ## Residual risks and open items
 

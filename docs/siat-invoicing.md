@@ -1,40 +1,34 @@
-# SIAT invoicing at payment (facturación en línea)
+# SIAT invoicing at payment through an e-mail provider (facturación en línea)
 
 ## Resumen
 
 - **Qué pasa:** cuando el proveedor de pagos confirma un pago (webhook firmado y verificado), en la **misma
   transacción** que registra el pago el sistema crea un trabajo de facturación (`invoice_jobs`, uno por cobro). Un
-  proceso interno emite la factura en el **sistema de facturación autorizado** (modalidad en línea, por API REST;
-  la plataforma nunca habla con el SIN directamente), guarda el PDF (representación gráfica) y el XML (documento
-  fiscal) y envía ambos por correo al cliente **el mismo día**. La factura también queda en "Mi cuenta" para
-  descargar.
+  proceso interno envía por **correo** una solicitud de factura en texto plano al **proveedor de facturación
+  autorizado** (la plataforma nunca habla con el SIN). El proveedor emite la factura y **responde con el PDF**. La
+  respuesta llega por Resend Inbound (webhook firmado); el sistema la asocia a la solicitud, valida el PDF, lo guarda
+  y lo envía al cliente. La factura también queda en "Mi cuenta" para descargar (solo PDF; no hay XML).
 - **Qué debe dar el cliente antes del QR:** "¿A nombre de quién emitimos la factura? Necesito NIT o CI y razón
   social" (y el correo para la factura). Sin esos datos el QR no se emite (`datos_facturacion_faltantes`). Solo
   si el total es **hasta Bs 1.000** y el cliente lo pide expresamente, la factura puede ir sin nombre (`S/N`,
-  número `0`). Una empresa extranjera sin registro en Bolivia usa `99001`. Después del QR los datos ya no se
-  cambian por herramientas: se abre un caso para una persona.
-- **Contingencia:** si el SIN o el sistema de facturación están fuera de línea, el sistema autorizado emite fuera
-  de línea (CUFD) y envía el paquete después (regla de 48–72 h). El cliente recibe una vez la representación
-  gráfica; la plataforma consulta el estado hasta que quede validada. Si no hay respuesta, reintenta con espera
-  creciente; pasado el plazo (60 min por defecto o a las 20:00 de La Paz) crea una tarea `invoice_due` para que
-  una persona la emita **ese mismo día**. Nada se pierde en silencio.
-- **Anulación:** solo una persona, con `pnpm board invoice-void` y un caso abierto, hasta el 5.º día hábil del
-  mes siguiente (sin contar feriados). Ningún agente puede anular. La re-emisión (p. ej. NIT equivocado) también
-  es solo por el directorio. El aviso al cliente queda como borrador para aprobación.
-- **Correo:** por defecto el correo con la factura **espera aprobación** del directorio como todo mensaje
-  saliente (`INVOICE_EMAIL_DIRECT_SEND=false`). Con `true` se envía directo, como segunda excepción documentada
-  (obligación legal de entregar el documento fiscal, compra iniciada por el cliente, plantilla fija, sin
+  número `0`). Una empresa extranjera sin registro en Bolivia usa `99001` (tipo OD). Después del QR los datos ya
+  no se cambian por herramientas: se abre un caso para una persona.
+- **Horario:** la solicitud sale **a cualquier hora**; el plazo del proveedor (`INVOICE_PROVIDER_SLA_MINUTES`, 120
+  minutos hábiles por defecto) se cuenta solo en su horario (lun–vie 08:00–18:00, sáb 08:00–16:00, La Paz, sin
+  feriados configurados). Vencido el plazo sin PDF aceptado, una persona recibe **una** tarea
+  (`provider_sla_exceeded`). Nunca se reenvía automáticamente. No se promete al cliente una hora de entrega.
+- **Lo que siempre va a una persona:** producto sin código del proveedor o plazo distinto de 12 meses, montos que no
+  cuadran al centavo, respuesta sin PDF o con un PDF inválido, respuesta que no se puede asociar, segundo PDF para
+  una factura ya entregada, respuesta a una anulación, rebote del correo al proveedor.
+- **Anulación:** solo una persona, con `pnpm board invoice-void --job … --reason … --case …`, dentro del plazo del
+  SIN (5.º día hábil del mes siguiente). Se envía un correo `ANULACION` con el PDF original; la anulación se marca
+  solo cuando una persona confirma la respuesta del proveedor (`invoice-void-confirm`). Ningún agente puede anular,
+  reenviar, aceptar respuestas ni facturar usuarios adicionales.
+- **Correo al cliente:** por defecto **espera aprobación** del directorio (`INVOICE_EMAIL_DIRECT_SEND=false`). Con
+  `true` se envía directo (excepción documentada: documento fiscal de una compra del cliente, plantilla fija, sin
   publicidad). **Decisión pendiente del dueño.**
-- **Qué es configuración (nunca en el repositorio):** NIT, razón social, dirección, sucursal y punto de venta,
-  actividad económica, código de producto SIN, unidad de medida, método de pago, leyenda (variable
-  `INVOICE_ISSUER_CONFIG_JSON`), la clave del sistema de facturación y el modelo de impuestos (`v2_included` hoy;
-  `v3_transparent` cuando rija el IVA transparente; el **total cobrado no cambia**: cualquier cambio de precio es
-  decisión del dueño).
-- **Pendiente antes de producción:** elegir el sistema de facturación autorizado y escribir/validar su adaptador
-  (el adaptador HTTP genérico es solo un esqueleto), cargar la configuración del emisor, confirmar con el
-  proveedor los códigos marcados "TO CONFIRM" (documento para `S/N`, tipo de documento de `99001`, motivos de
-  anulación, método de pago), y pruebas piloto en el ambiente de pruebas del proveedor (el adaptador `mock` emite
-  documentos **sin validez fiscal** y está prohibido en producción).
+- **Configuración (nunca en el repositorio):** dirección del proveedor, nuestra dirección de envío, remitentes
+  permitidos, NIT y razón social del emisor, secreto del webhook, clave de Resend. Todo apagado por defecto.
 
 ## 1. Flow
 
@@ -44,24 +38,26 @@ sequenceDiagram
   participant PE as PaymentEventService
   participant DB as PostgreSQL
   participant W as InvoiceIssuanceService (worker)
-  participant IP as InvoicingProvider (authorized system)
-  participant ST as DocumentStorage (fiscal_documents)
+  participant RS as Resend (send + inbound)
+  participant P as Invoicing provider (e-mail)
+  participant IN as InvoiceInboundService
   participant M as MessagingService / outbox
   participant B as board
   KP->>PE: charge.paid
   PE->>DB: ONE transaction: ledger + order paid + invoice_jobs(seq 0, key = charge id)
   PE->>W: kick (after commit; also every INVOICE_WORKER_INTERVAL_SECONDS)
-  W->>DB: claim (FOR UPDATE SKIP LOCKED, lease) → issuing
-  W->>W: deterministic draft (charge + quote + catalogue + billing identity + issuer config)
-  alt previous attempt with unknown outcome
-    W->>IP: getStatus(idempotency key)
-  end
-  W->>IP: issue(draft, key)
-  IP-->>W: validated | pending_contingency | rejected | transient_error
-  W->>ST: PDF + XML (sha256, immutable)
-  W->>DB: job validated/contingency + invoices row + resolve invoice_due + outbox e-mail (one transaction)
-  W->>M: deliver (direct mode) — or draft_approval task (default)
-  W-->>B: invoice_due task on rejection, max attempts, SLA, same-day cutoff
+  W->>DB: claim (FOR UPDATE SKIP LOCKED, lease) → sending
+  W->>W: request from charge + quote snapshot + billing identity (or → needs_review)
+  W->>DB: reference OT-FAC-XXXXXX + our Message-ID (stored before the send)
+  W->>RS: request e-mail (Idempotency-Key, Message-ID) → sent_to_provider, SLA deadline
+  RS->>P: plain-text request
+  P-->>RS: reply with the invoice PDF (to our address)
+  RS->>IN: email.received (Svix-signed) → 200 + pending row (replay-safe)
+  IN->>RS: GET /emails/receiving/{id}, attachment download (allow-listed host, ≤ 5 MB)
+  IN->>IN: sender allow-list + DMARC or aligned DKIM, match, PDF checks
+  IN->>DB: ONE transaction: fiscal PDF ref, job validated (compare-and-set), invoices row, resolve invoice_due, outbox
+  IN->>M: deliver PDF to the customer (direct) — or draft_approval task (default)
+  W-->>B: invoice_due tasks (needs_review, SLA, bounces, duplicates, void replies)
 ```
 
 When invoicing is disabled (`INVOICING_ENABLED=false`, the default), or the provider/issuer is not configured,
@@ -72,181 +68,321 @@ the manual path `pnpm board record-invoice`.
 
 ```mermaid
 stateDiagram-v2
-  [*] --> queued: payment transaction (seq 0) / board re-issue (seq n)
-  queued --> issuing: claim (lease)
-  failed_retryable --> issuing: claim when due (backoff)
-  issuing --> issuing: lease expired (crashed worker) — provider queried by key first
-  issuing --> validated
-  issuing --> contingency: issued offline (CUFD)
-  issuing --> rejected: provider/SIN refusal, draft refused → invoice_due task
-  issuing --> failed_retryable: transient error (max attempts → invoice_due task)
-  contingency --> validated: status poll
-  contingency --> rejected: SIN refused the package → invoice_due task
-  queued --> cancelled: human recorded a manual invoice (no provider contact)
-  failed_retryable --> cancelled: manual invoice after provider says not_found
+  [*] --> queued: payment transaction (seq 0) / board re-issue or add-users (seq n)
+  queued --> sending: claim (lease)
+  failed_retryable --> sending: claim when due (backoff)
+  sending --> sending: lease expired (crashed worker): same Message-ID and key
+  sending --> sent_to_provider: e-mail accepted by Resend
+  sending --> failed_retryable: transient (max attempts → task, escalated)
+  sending --> rejected: refused by the e-mail service → task
+  sending --> needs_review: no product code / amount mismatch / no billing identity
+  sent_to_provider --> validated: PDF reply accepted
+  sent_to_provider --> needs_review: reply without PDF / invalid PDF / content mismatch (if required)
+  needs_review --> validated: later valid reply, or board invoice-accept-inbound
+  sent_to_provider --> sent_to_provider: board invoice-resend (REENVÍO, same reference)
+  validated --> void_requested: board invoice-void (ANULACION e-mail)
+  void_requested --> voided: board invoice-void-confirm
+  queued --> cancelled: manual record-invoice / replaced by add-users
+  needs_review --> cancelled: manual record-invoice
   validated --> [*]
+  voided --> [*]
 ```
 
-- `escalated_at` is set when a job goes to a human (rejected, `max_attempts`, `sla_exceeded`,
-  `same_day_cutoff`, `contingency_overdue`). Escalated queued/failed/issuing jobs are **not** claimed again until
-  `pnpm board invoice-retry <jobId>` (this prevents a human and the worker from issuing the same sale twice).
-  Contingency polling continues after an escalation.
-- Backoff: 30 s × 2^(attempts−1), capped at 30 min, ±20 % jitter; `INVOICE_MAX_ATTEMPTS` (8).
-- A voided job keeps its status and gets `voided_at`; the charge can then be re-issued (`seq` n, key
-  `<chargeId>-r<n>`).
+- A job is **live** unless `rejected`, `cancelled` or `voided`; at most one live job per charge (unique index).
+- `escalated_at` is set when the job goes to a human. Escalated unsent jobs are not claimed again until
+  `pnpm board invoice-retry <jobId>` (only for jobs never sent). The SLA escalation keeps `sent_to_provider`: a late
+  reply is still accepted.
+- Backoff of sends: 30 s × 2^(attempts−1), capped at 30 min, ±20 % jitter; `INVOICE_MAX_ATTEMPTS` (8).
 
-## 3. Exactly one fiscal document per paid charge
+## 3. Request e-mail (exact format)
 
-| Layer         | Guarantee                                                                                                                              |
-| ------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
-| Outbox        | The job is inserted in the payment transaction; `UNIQUE (charge_id, seq)`; replays find the payment already recorded                   |
-| Live job      | Partial unique index: at most one job per charge that is not voided/rejected/cancelled                                                 |
-| Provider      | Idempotency key = charge id, sent as the external/idempotency reference; the mock returns the same document for the same key           |
-| Retry         | Any attempt after the first first calls `getStatus(key)`; only `not_found` leads to `issue`                                            |
-| Workers       | Claim = one `UPDATE … WHERE id = (SELECT … FOR UPDATE SKIP LOCKED)` with a lease token; `finish` only applies with the token           |
-| Humans        | `record-invoice` refuses while a job is issuing/validated/contingency or the provider has (or may have) a document; cancels other jobs |
-| Escalated job | No automatic issuance until the board resumes it                                                                                       |
-| Re-issue      | Board only, with an open case, after a void/rejection                                                                                  |
+Reference: `OT-FAC-` + 6 characters of Crockford base32 (`0-9A-Z` without `I L O U`), drawn from crypto randomness,
+unique per job (unique index; a collision draws again), stored before the first send and never changed.
 
-## 4. Data model (migration `007_siat_invoicing.sql`, additive; `invoices.legal_name` / `nit` come from `006_invoice_billing_identity.sql`)
+Subject `Solicitud de factura OT-FAC-7K3Q9X`; plain text, Spanish, one labeled field per line, amounts in
+Bolivian format (`1.234,50`, always `Bs`):
 
-| Table / columns         | Notes                                                                                                                                                                                                             |
-| ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `billing_identities`    | PK `order_id`: SIAT document type (1 CI, 2 CEX, 3 PAS, 4 OD, 5 NIT), normalized number, CI complement, legal name, invoice e-mail, anonymous flag, NIT verification, `exception_code` (0/1, board), source, actor |
-| `invoice_jobs`          | the outbox and fiscal history: status, attempts, lease, provider ref, number, CUF, emission type, PDF/XML refs + sha256, escalation, e-mail bookkeeping, void data                                                |
-| `fiscal_documents`      | `ref` (`fdoc_<uuid>`), content type (PDF/XML), size ≤ 5 MiB, sha256, `bytea`; append-only (trigger)                                                                                                               |
-| `invoices` (+ columns)  | `status` (validated, contingency, voided, rejected), provider, provider ref, emission type, `xml_ref`, sha256s, validated/voided at, void reason code, void case id, `job_id`                                     |
-| `outbox.invoice_job_id` | the delivery e-mail (and the void notice) of a job; the recipient is resolved at delivery, never stored in the outbox                                                                                             |
+```
+Solicitud de factura
 
-Choice: the billing identity lives in its own table keyed by order (not new columns on `orders`) so the order row
-and its redaction rules stay untouched and the fiscal record has its own retention. The `invoices` row of a
-charge is its **current** fiscal document; every document ever issued (voided ones too) stays in `invoice_jobs`.
+Referencia: OT-FAC-7K3Q9X
 
-## 5. Ports and adapters
+Ítem 1
+Código de producto: GWS-START-ANUAL
+Cantidad: 3
+Precio unitario: Bs 996,00
+Subtotal: Bs 2.988,00
 
-`src/ports/invoicing.ts` — `InvoicingProvider { issue(draft, key), getStatus(key | providerRef), void(ref,
-reason), verifyNit?(nit), health() }`; results `validated | pending_contingency | rejected | transient_error`;
-errors `InvoicingTransientError` / `InvoicingPermanentError`.
+Total factura: Bs 2.988,00
 
-| Adapter (`INVOICING_PROVIDER`) | Behaviour                                                                                                                                                                                                                                                              |
-| ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `none`                         | fail closed → human `invoice_due` task as before                                                                                                                                                                                                                       |
-| `mock`                         | deterministic sandbox: CUF = sha256 of the key, sequential numbers, PDF stamped "SIN VALIDEZ FISCAL — SANDBOX", minimal XML; switchable behaviours (validated, contingency then validated, rejected invalid NIT, down, timeout after issue); **refused in production** |
-| `http`                         | generic REST/JSON skeleton: `Idempotency-Key`, bearer key, 15 s timeout, no redirects, 5xx/429/network → transient, 4xx → rejected. Paths and field mapping are placeholders isolated in `HttpJsonMapping`: adapt and validate against the chosen provider             |
+Tipo de documento: NIT
+Número de documento: 1000000010
+Razón social: EMPRESA FICTICIA S.R.L.
+Correo del cliente: cliente@example.com
 
-`DocumentStorage` gains `put()`; with `STORAGE=postgres` documents go to `fiscal_documents`
-(`PgFiscalDocumentStorage`), in memory otherwise. `EmailMessage.attachments` carries the PDF and XML (Resend).
+Gracias.
+Olivera Tech
+```
 
-## 6. Configuration
+(The signature is the issuer `tradeName` from configuration; all values above are fictitious.)
 
-| Variable                           | Default       | Notes                                                                           |
-| ---------------------------------- | ------------- | ------------------------------------------------------------------------------- |
-| `INVOICING_ENABLED`                | `false`       | requires a provider other than `none` and a valid issuer config                 |
-| `INVOICING_PROVIDER`               | `none`        | `none`, `mock` (never in production), `http`                                    |
-| `INVOICING_API_BASE_URL`           | —             | https; required for `http`                                                      |
-| `INVOICING_API_KEY`                | —             | secret; required for `http`; never logged                                       |
-| `INVOICE_TAX_MODEL`                | `v2_included` | `v2_included` or `v3_transparent`                                               |
-| `INVOICE_ISSUER_CONFIG_JSON`       | —             | issuer data (below); errors name fields, never values                           |
-| `INVOICE_REQUIRE_BILLING_IDENTITY` | `true`        | `issue_charge` refuses without a billing identity                               |
-| `INVOICE_EMAIL_DIRECT_SEND`        | `false`       | `false`: the delivery e-mail waits for board approval                           |
-| `INVOICE_SLA_MINUTES`              | `60`          | not validated N minutes after the payment → human task                          |
-| `INVOICE_SAME_DAY_CUTOFF_HOUR`     | `20`          | La Paz hour; payments before it must be invoiced (or handed to a human) by then |
-| `INVOICE_MAX_ATTEMPTS`             | `8`           | transient attempts before a human task                                          |
-| `INVOICE_WORKER_INTERVAL_SECONDS`  | `60`          | sweep interval (the worker is also kicked after each payment)                   |
+| Buyer                      | Lines                                                                                             |
+| -------------------------- | ------------------------------------------------------------------------------------------------- |
+| NIT                        | `Tipo de documento: NIT`, `Número de documento: <nit>`, `Razón social: …`                         |
+| CI (+ complement)          | `Tipo de documento: CI`, `Número de documento: <ci>`, `Complemento: 1A` (only if present)         |
+| CEX / PAS / OD             | `Tipo de documento: CEX` (`PAS`, `OD`) and the number                                             |
+| Anonymous (≤ Bs 1.000)     | `Tipo de documento: CI`, `Número de documento: 0`, `Razón social: S/N`                            |
+| Foreign company, no NIT/CI | `Tipo de documento: OD`, `Número de documento: 99001` (the branch does not store a foreign id)    |
+| `Correo del cliente`       | billing e-mail → verified billing contact → verified admin contact → lead e-mail; omitted if none |
 
-`INVOICE_ISSUER_CONFIG_JSON` keys: `nit`, `legalName`, `tradeName` (e-mail subject), `municipality`, `address`,
-`phone`, `branchCode`, `pointOfSaleCode`, `activityCode`, `defaultSinProductCode`, `unitCode`,
-`paymentMethodCode`, `documentSectorCode`, `legend` (from the SIN leyendas catalogue), `skuOverrides`
-(`"<productType>/<sku>": { activityCode?, sinProductCode?, unitCode? }`).
+- **REENVÍO** (board only, `invoice-resend --job`): same reference, subject `REENVÍO - Solicitud de factura
+OT-FAC-…`, first body line `REENVÍO (misma solicitud, no emitir dos veces)`.
+- **ANULACION** (board only, `invoice-void`): subject `ANULACION factura OT-FAC-…`; body `Referencia`,
+  `Número de factura` (if known), `Motivo: <code> - <label>` (SIN catalogue 1–4, labels TO CONFIRM with the
+  provider), and the original PDF attached.
+- Sending (Resend): from `INVOICE_PROVIDER_FROM`, to `INVOICE_PROVIDER_EMAIL`, `reply_to` = from, header
+  `Idempotency-Key: ot-fac-<ref>-<request|void>-<n>`, our own `Message-ID: <ot-fac-<ref>.<random>@<domain of
+INVOICE_PROVIDER_FROM>>`, tag `category=invoice_request`. The Message-ID and the Resend e-mail id are stored on the
+  job (first request, latest request/resend, void). A retried send reuses both, so it is delivered once.
+- Requests are sent **at any hour** (outbox worker): the provider address is fixed configuration, the only
+  automatic outbound e-mail exception besides sign-in codes (docs/threat-model.md).
 
-## 7. SIN rules implemented
+## 4. Product codes and amounts
 
-| Rule                                                                                                                                                        | Where                                                                                                                                                        |
-| ----------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Nominativity: above Bs 1.000 the buyer is identified (constant, not config)                                                                                 | `NOMINATIVE_THRESHOLD_MINOR`, `normalizeBillingIdentity`, draft re-check                                                                                     |
-| Anonymous ≤ Bs 1.000: legal name `S/N`, number `0` (document type: CI — TO CONFIRM)                                                                         | `ANONYMOUS_*` constants                                                                                                                                      |
-| Foreign entity without Bolivian registration: `99001` (with OD — TO CONFIRM)                                                                                | `FOREIGN_UNREGISTERED_*`                                                                                                                                     |
-| `99002` / `99003` never used                                                                                                                                | domain validation + DB check                                                                                                                                 |
-| Invalid NIT → `codigoExcepcion = 1` only after a human confirms                                                                                             | `pnpm board invoice-nit-exception`                                                                                                                           |
-| Contingency: package within 48–72 h after the event                                                                                                         | provider's job; we poll every 15 min and alert after 72 h                                                                                                    |
-| Void window: until the 5th business day of the month after issuance                                                                                         | `voidDeadlineDay` (Mon–Fri; **holidays not counted**: the platform refuses earlier than the law, never later); afterwards a credit/debit note (out of scope) |
-| Graphic-representation legend "Este documento es la Representación Gráfica de un Documento Fiscal Digital emitido en una modalidad de facturación en línea" | draft `legends`, delivery e-mail                                                                                                                             |
-| Leyenda from the SIN catalogue                                                                                                                              | issuer config `legend`                                                                                                                                       |
-| Amount in words ("Mil doscientos cincuenta 50/100 Bolivianos")                                                                                              | `amountToSpanishWords`                                                                                                                                       |
-| Emission date = payment confirmation, America/La_Paz                                                                                                        | `laPazIsoLocal(job.paidAt)` (re-issues: when the board requested them). The provider may stamp the actual issuance time — TO CONFIRM                         |
+| Catalogue SKU             | Provider code (12-month term, new **and** renewal) |
+| ------------------------- | -------------------------------------------------- |
+| `workspace/ws-starter`    | `GWS-START-ANUAL`                                  |
+| `workspace/ws-standard`   | `GWS-STD-ANUAL`                                    |
+| `workspace/ws-plus`       | `GWS-PLUS-ANUAL`                                   |
+| `workspace/ws-enterprise` | `GWS-ENT-ANUAL`                                    |
+| add-users line (board)    | `GWS-ADD-USR` (`INVOICE_ADD_USERS_PRODUCT_CODE`)   |
 
-## 8. Tax model (v2 / v3)
+- Overridable with `INVOICE_PRODUCT_CODES_JSON` (merged over the defaults). Legacy `<sku>-renewal` ids map to
+  their base SKU. Any other term (e.g. monthly) or an unmapped SKU → `needs_review`, task `no_provider_product_code`.
+  Never guessed.
+- `ws-plus` (`Business Plus seat`) and `ws-enterprise` (`Enterprise Plus seat`) exist in the catalogue but have no
+  price entry in the example table: they stay non-quotable (`price_not_configured`) until the owner loads prices.
+- Amounts come only from the paid charge and the quote snapshot (never the current price table): `Cantidad` =
+  licences (quote quantity) for one year, unit price = charged amount / quantity, subtotal = unit × quantity, total
+  = charge amount. Without FX the quote list price × billable units must also equal the charge. Anything that does
+  not reconcile exactly to the centavo → `needs_review`, task `amount_mismatch`. **Note:** a total converted from
+  USD with FX that does not divide by the number of users is such a case (a human invoices it).
+- **Add users mid-term:** there is no add-users purchase flow (`seats_now` is a human case without proration,
+  docs/customer-accounts.md). The line is supported explicitly: `pnpm board invoice-add-users --charge <id>
+--quantity <n> --amount-bs <amount>` works only for a verified paid charge before any request for it was sent;
+  `--amount-bs` must equal the charge exactly and divide into an exact unit price; the line is re-derived from the
+  charge. An unsent job waiting for review (e.g. `no_provider_product_code`) is cancelled and replaced.
+  **Gap:** today nothing creates a paid charge for a `seats_now` case; when that exists, this command invoices it.
 
-- **`v2_included`** (today): unit price VAT-included. Quantity = billable units when the charged amount divides
-  evenly into them; otherwise one unit for the whole amount (the description keeps the quantity). IVA = 13 % of
-  the invoiced total (half-up), informational (crédito fiscal).
-- **`v3_transparent`** (RND 102600000034, Ley 1733; date pending a decree): the **charged total does not
-  change**. Net unit = round_half_up(gross unit × 100/113); line VAT = round_half_up(net subtotal × 13 %); the
-  difference to the charged total (rounding) is added to the **last line's VAT**. If the drift over many units
-  exceeds half a centavo per unit, the line is expressed as one unit.
-- In both models `net + VAT` (or the VAT-included subtotal) must equal the charged amount, and the quote amount must
-  equal the charge; otherwise the draft is refused and a human gets the job.
+## 5. Provider replies (Resend Inbound)
 
-## 9. Delivery e-mail
+- Route `POST /webhooks/email/resend` exists only with `INVOICE_INBOUND_ENABLED=true` and `RESEND_WEBHOOK_SECRET`
+  (otherwise 404). Raw body capped (`RESEND_WEBHOOK_MAX_BODY_BYTES`). Svix signature: `svix-id`, `svix-timestamp`,
+  `svix-signature` (`v1,<base64>` list), HMAC-SHA256 over `${id}.${timestamp}.${rawBody}` with the base64 key after
+  `whsec_`, constant-time compare, ±5 min. 401 on failure. Every verified delivery id is stored
+  (`email_webhook_events`, unique) and the received e-mail id is unique in `inbound_emails`: replays and Resend
+  retries are no-ops. The route answers 200 at once; processing is asynchronous (worker).
+- `email.received`: `GET /emails/receiving/{id}` (from, subject, text, headers, authentication, attachments), then
+  `GET /emails/receiving/{email_id}/attachments/{id}` → `download_url`. Downloads only https URLs on the default
+  port, without credentials, whose host is or ends with an allow-listed suffix (`RESEND_DOWNLOAD_HOST_SUFFIXES`,
+  default `resend.app,resend.com`; IP literals refused), without our API key, without redirects, with a timeout and
+  a hard 5 MB streamed cap.
+- **Sender:** the From address (exactly one, lowercased) must be in `INVOICE_INBOUND_ALLOWED_SENDERS` (default:
+  `INVOICE_PROVIDER_EMAIL`) **and** that domain must be authenticated (`INVOICE_INBOUND_REQUIRE_AUTH`, default
+  true): DMARC pass, or DKIM pass with a signing domain (`d=`) aligned with the From domain. A DKIM pass for another
+  domain is not accepted (it proves nothing about the From address). Otherwise the row is `rejected_sender` with
+  the sha256 of the address only, nothing downloaded, no task.
+- **Matching:** (1) a stored Message-ID in `In-Reply-To`/`References` (case-insensitive, brackets normalized);
+  (2) `OT-FAC-XXXXXX` in the subject; (3) in the text body. Several candidates, or a subject or body naming
+  another reference than the match → `match_conflict`; nothing → `unmatched`. Both: `needs_review` + one aggregated task
+  `invoice_inbound_unmatched` (no order, no PII). The board routes it with `invoice-accept-inbound`.
+- **PDF:** exactly one attachment that is a PDF (`application/pdf` or `.pdf`), declared and actual size ≤ 5 MB,
+  starts with `%PDF-`, ends with `%%EOF`, no `/Encrypt`; sha256 recorded. Problems → job `needs_review` with
+  `reply_without_pdf`, `multiple_pdfs`, `invalid_pdf`, `encrypted_pdf`, `pdf_too_large`. A provider error message
+  (no PDF) is just `reply_without_pdf`.
+- **Content check:** the text strings of the content streams (uncompressed and FlateDecode inflated with a 20 MB
+  total output bound: zip bombs stop there; never offsets or other PDF structure) are searched, as whole numbers,
+  for the buyer's document number (not for `0`/`99001`) and the issuer NIT: `verified`,
+  `not_found` or `unreadable`, stored on the fiscal document and the job. Only with
+  `INVOICE_PDF_REQUIRE_CONTENT_MATCH=true` does a non-`verified` result go to a human (`pdf_content_<result>`).
+- **Accepted:** stored in `fiscal_documents`; in one transaction the job goes `validated` only if it is still
+  awaiting a reply (compare-and-set), the `invoices` row is written (number if the reply states exactly one
+  `Factura N° …`, else null; CUF null — it is on the PDF), open `invoice_due` tasks of the order are resolved and
+  the delivery e-mail is queued. Mi cuenta offers the PDF download.
+- **Duplicates:** a second PDF for a validated job → `duplicate`, nothing delivered, task `invoice_duplicate_reply`.
+  A text-only reply after validation is `ignored`. Replies for a `void_requested` job → task `invoice_void_reply`
+  (never interpreted). Replies for a job not waiting (cancelled, rejected …) → task.
+- Outbound events: `email.bounced` / `email.failed` of a provider request or void → task
+  `provider_request_bounced`; `email.delivery_delayed` / `email.complained` are audited only. Events about other
+  e-mails of the platform are ignored.
+- Inbound content is untrusted data: only the reference, Message-IDs and an invoice number are read; nothing is
+  ever followed as an instruction, rendered or forwarded.
 
-Fixed Spanish template (`invoiceEmailText`): subject "Tu factura de {tradeName} N° {número}", order, detail,
-total, emission date, CUF, the contingency note when applicable, "El archivo XML adjunto es el documento fiscal
-digital; el PDF es su representación gráfica", the graphic-representation legend; no links, no marketing.
-Attachments: PDF + XML. Recipient (resolved at delivery): billing identity e-mail → verified billing contact →
-verified admin contact → the lead's e-mail handle; none → `invoice_due` task `invoice_delivery_failed:…`.
-Failed deliveries are retried (≤ 5, spaced); a delivered e-mail is never re-sent (`emailed_at`). A contingency
-document is e-mailed once (no second e-mail when it is validated).
+## 6. SLA in provider business hours
 
-## 10. Failure modes
+`businessDeadline(sentAt, schedule, minutes)` (src/domain/business-hours.ts) counts only open minutes: a request
+sent outside hours starts its clock at the next opening; nights, closed days and `INVOICE_PROVIDER_HOLIDAYS` do
+not count; a deadline can fall exactly at closing. The deadline is stored on the job at each (re)send. Expiry →
+one `provider_sla_exceeded` task (the job keeps waiting; no automatic resend). The API-era "same day by 20:00"
+escalation is gone: the provider works in its own hours, so a fixed same-day cutoff would only create noise.
 
-| Situation                            | Result                                                                       |
-| ------------------------------------ | ---------------------------------------------------------------------------- |
-| Invoicing disabled / not configured  | `invoice_due` task at payment (manual path)                                  |
-| Billing identity missing at issuance | rejected → `invoice_rejected:draft_billing_identity_missing`                 |
-| Amount/quote/currency inconsistency  | rejected (`draft_amount_mismatch`, …)                                        |
-| Provider down / timeout              | retry with backoff, query by key first; SLA/cutoff/max attempts → human task |
-| Provider or SIN rejection            | rejected → human task with the provider reason code                          |
-| Contingency not validated in 72 h    | alert task, polling continues                                                |
-| Storage failure                      | treated as transient (the document is fetched again by key)                  |
-| Worker crash mid-call                | lease expires; next claim queries by key                                     |
-| Manual invoice recorded meanwhile    | job cancelled (never contacted provider) or `record-invoice` refused         |
+## 7. Data model (migration `007_siat_invoicing.sql`; `invoices.legal_name` / `nit` come from 006)
 
-## 11. Runbook (board CLI)
+| Table / columns         | Notes                                                                                                                                                                                                                                             |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `billing_identities`    | PK `order_id`: SIAT document type (1 CI, 2 CEX, 3 PAS, 4 OD, 5 NIT), number, CI complement, legal name, invoice e-mail, anonymous flag, NIT verification, `exception_code`, source, actor                                                         |
+| `invoice_jobs`          | outbox and fiscal history: status, attempts, lease, `provider_reference` (unique), Message-IDs, Resend ids, `sent_at`, `sla_due_at`, `resend_count`, `add_users_quantity`, `needs_review_reason`, number, PDF ref/sha256/content check, void data |
+| `fiscal_documents`      | `ref` (`fdoc_<uuid>`), `application/pdf` only, ≤ 5 MiB, sha256, `content_check`, `bytea`; append-only (trigger)                                                                                                                                   |
+| `inbound_emails`        | one row per received e-mail: Resend id (unique), svix id (unique), status, reason, matched job, attachment sha256, fiscal document ref; sender address only if allow-listed (else sha256); subject ≤ 200 chars; **no body**                       |
+| `email_webhook_events`  | every verified webhook delivery id (replay protection), kept 7 days                                                                                                                                                                               |
+| `invoices` (+ columns)  | `status` (validated, voided, rejected), provider, `provider_ref` (= OT-FAC reference), `pdf_sha256`, validated/voided at, void reason/case, `job_id`. The 005 CHECK is widened: number + CUF, **or** job + PDF                                    |
+| `outbox.invoice_job_id` | the delivery e-mail (and the void notice) of a job; the recipient is resolved at delivery, never stored in the outbox                                                                                                                             |
+
+## 8. Ports and adapters
+
+`src/ports/invoicing.ts`: `InvoicingProvider { submit(request) → submitted | transient_error | rejected,
+requestVoid(...), verifyNit?, health() }`; `InboundEmailSource { getEmail, downloadAttachment }`;
+`EmailWebhookVerifier`.
+
+| Adapter               | Behaviour                                                                                              |
+| --------------------- | ------------------------------------------------------------------------------------------------------ |
+| `none`                | fail closed → human `invoice_due` task as before                                                       |
+| `email`               | `EmailInvoicingProvider` over `ResendEmailSender` (from override, reply_to, headers, idempotency key)  |
+| `mock`                | records requests in memory (tests/dev), same idempotency behaviour; **refused in production**          |
+| `ResendInboundClient` | received e-mails + attachments (injected fetch, configurable base URL, SSRF guard, size cap, timeouts) |
+| `SvixWebhookVerifier` | Resend webhook signatures, no dependency                                                               |
+
+The generic HTTP/JSON adapter, the XML document, the tax-model draft (v2/v3), contingency polling and the
+same-day cutoff of the API design were removed: the provider computes the invoice and the platform only checks
+amounts it can prove.
+
+## 9. Configuration
+
+| Variable                            | Default                                | Meaning                                                               |
+| ----------------------------------- | -------------------------------------- | --------------------------------------------------------------------- |
+| `INVOICING_ENABLED`                 | `false`                                | payments create invoice jobs (needs a provider and the issuer config) |
+| `INVOICING_PROVIDER`                | `none`                                 | `none`, `email`, `mock` (never in production)                         |
+| `INVOICE_PROVIDER_EMAIL`            | —                                      | provider address; required for `email`                                |
+| `INVOICE_PROVIDER_FROM`             | —                                      | our sender `Name <address>`; required for `email`; Message-ID domain  |
+| `RESEND_API_KEY`                    | —                                      | existing; required for `email` and inbound                            |
+| `RESEND_WEBHOOK_SECRET`             | —                                      | `whsec_…`; required for `email` and inbound; never logged             |
+| `INVOICE_ISSUER_CONFIG_JSON`        | —                                      | `{nit, legalName, tradeName?}`; required when enabled or `email`      |
+| `INVOICE_PRODUCT_CODES_JSON`        | —                                      | product code overrides                                                |
+| `INVOICE_ADD_USERS_PRODUCT_CODE`    | `GWS-ADD-USR`                          | add-users line code                                                   |
+| `INVOICE_REQUIRE_BILLING_IDENTITY`  | `true`                                 | `issue_charge` refuses without a billing identity                     |
+| `INVOICE_EMAIL_DIRECT_SEND`         | `false`                                | `false`: the customer e-mail waits for board approval                 |
+| `INVOICE_PROVIDER_BUSINESS_HOURS`   | `mon-fri 08:00-18:00; sat 08:00-16:00` | strict format; days not listed are closed                             |
+| `INVOICE_PROVIDER_TIMEZONE`         | `America/La_Paz`                       | IANA zone                                                             |
+| `INVOICE_PROVIDER_HOLIDAYS`         | —                                      | `YYYY-MM-DD,…` closed all day                                         |
+| `INVOICE_PROVIDER_SLA_MINUTES`      | `120`                                  | open minutes for a reply                                              |
+| `INVOICE_MAX_ATTEMPTS`              | `8`                                    | transient send failures before a task                                 |
+| `INVOICE_WORKER_INTERVAL_SECONDS`   | `60`                                   | sweep interval (also kicked after payments and webhooks)              |
+| `INVOICE_INBOUND_ENABLED`           | `false`                                | route exists only when true and the secret is set                     |
+| `INVOICE_INBOUND_ALLOWED_SENDERS`   | `INVOICE_PROVIDER_EMAIL`               | comma list of reply senders                                           |
+| `INVOICE_INBOUND_REQUIRE_AUTH`      | `true`                                 | DMARC or aligned DKIM must pass                                       |
+| `INVOICE_PDF_REQUIRE_CONTENT_MATCH` | `false`                                | `true`: content check must be `verified`                              |
+| `RESEND_WEBHOOK_MAX_BODY_BYTES`     | `262144`                               | webhook body cap                                                      |
+| `RESEND_API_BASE_URL`               | `https://api.resend.com`               | for tests                                                             |
+| `RESEND_DOWNLOAD_HOST_SUFFIXES`     | `resend.app,resend.com`                | allowed attachment download hosts                                     |
+
+Errors name variables (and JSON keys) only, never values. The boot `listening` log carries booleans only
+(`invoicing`, `invoicingEmailProvider`, `invoiceInbound`).
+
+## 10. SIN rules implemented
+
+| Rule                                                                        | Where                                                                                                                                                                    |
+| --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Nominativity: above Bs 1.000 the buyer is identified (constant, not config) | `NOMINATIVE_THRESHOLD_MINOR`, `normalizeBillingIdentity`                                                                                                                 |
+| Anonymous ≤ Bs 1.000: `S/N`, number `0` (document type CI — TO CONFIRM)     | `ANONYMOUS_*` constants, request format                                                                                                                                  |
+| Foreign entity without registration: `99001` with OD (TO CONFIRM)           | `FOREIGN_UNREGISTERED_*`                                                                                                                                                 |
+| `99002` / `99003` never used                                                | domain validation + DB check                                                                                                                                             |
+| Invalid NIT → `codigoExcepcion = 1` only after a human confirms             | `pnpm board invoice-nit-exception` (the e-mail provider offers no NIT check)                                                                                             |
+| Void window: until the 5th business day of the month after issuance         | `voidDeadlineDay` (holidays not counted: refuses earlier than the law, never later); the issue day used is the **request** day, never later than the provider's emission |
+
+## 11. Failure modes
+
+| Situation                                  | Result                                                                               |
+| ------------------------------------------ | ------------------------------------------------------------------------------------ |
+| Invoicing disabled / not configured        | `invoice_due` task at payment (manual path)                                          |
+| No product code / non-annual term          | `needs_review`, task `no_provider_product_code` (nothing sent)                       |
+| Amounts do not reconcile                   | `needs_review`, task `amount_mismatch` (nothing sent)                                |
+| Resend down / 429 / 5xx                    | retry with the same key and Message-ID; max → task                                   |
+| Resend refuses (4xx)                       | `rejected`, task `invoice_rejected:provider_refused:http_<n>`                        |
+| Request bounced                            | task `provider_request_bounced`                                                      |
+| No reply within the SLA                    | one task `provider_sla_exceeded`; no automatic resend                                |
+| Reply without PDF / invalid / several PDFs | `needs_review` with the reason code                                                  |
+| Unmatched / conflicting reply              | inbound `needs_review`, aggregated task                                              |
+| Spoofed / unauthenticated sender           | `rejected_sender` (hash only), no task                                               |
+| Second PDF after validation                | `duplicate`, no delivery, task                                                       |
+| Inbound service down / signed URL expired  | retried with backoff (≤ 6 attempts), then `needs_review`                             |
+| Worker crash mid-send                      | lease expires; next claim re-sends with the same key (delivered once)                |
+| Send outcome unknown (timeout, 5xx)        | marked; automatic retries reuse the key; after ~23 h only `invoice-resend` (REENVÍO) |
+
+## 12. Runbook (board CLI)
 
 ```bash
-pnpm board invoice-health                         # provider health + job counts
-pnpm board invoice-jobs [--status failed_retryable]
-pnpm board invoice-run                            # one worker pass
-pnpm board invoice-retry <jobId>                  # resume an escalated job (queries the provider first)
-pnpm board invoice-nit-exception <orderId>        # a person confirmed the NIT → codigoExcepcion = 1
-pnpm board invoice-void <invoiceId> --reason <1-4> --case <caseId>
-pnpm board invoice-reissue <chargeId> --case <caseId> --doc-type NIT --doc-number <n> --legal-name "<razón social>" [--email <e-mail>]
-pnpm board record-invoice <orderId> <siat> <cuf> [--pdf-ref <key>]   # manual path (still available)
-pnpm board approve-draft <messageId>              # delivery e-mails / void notices in approval mode
+pnpm board invoice-health                                       # provider + inbound + counts
+pnpm board invoice-jobs [--status sent_to_provider]             # reference, state, sla_due_at (no buyer data)
+pnpm board invoice-run                                          # one worker pass
+pnpm board invoice-retry <jobId>                                # resume an unsent job escalated after max attempts
+pnpm board invoice-resend --job <jobId>                         # REENVÍO, same reference
+pnpm board invoice-inbound [--status needs_review|all]          # received replies (ids, status, reason)
+pnpm board invoice-accept-inbound --inbound <id> --job <jobId>  # route a reply that needed review
+pnpm board invoice-void --job <jobId> --reason <1-4> --case <caseId>
+pnpm board invoice-void-confirm --job <jobId>                   # after reading the provider's answer
+pnpm board invoice-reissue <chargeId> --case <caseId> [--doc-type … --doc-number … --legal-name … | --anonymous]
+pnpm board invoice-add-users --charge <chargeId> --quantity <n> --amount-bs <amount>
+pnpm board invoice-nit-exception <orderId>
+pnpm board record-invoice <orderId> <siat> <cuf> [--pdf-ref <key>]   # manual path
+pnpm board approve-draft <messageId>                            # customer e-mails in approval mode
 ```
 
-An `invoice_due` task carries `refs.jobId`/`refs.chargeId` and a reason code (no buyer data). Typical handling:
-check `invoice-jobs`; if the provider is back, `invoice-retry`; otherwise issue in the authorized system and
-`record-invoice` (refused if an automatic document exists).
+`record-invoice` cancels a job that never reached the provider, a job in `needs_review`, or a sent job whose SLA
+was exceeded (confirm with the provider first that it did not issue); it refuses while a request is waiting
+within its SLA, while a send with an unknown outcome is still being retried, or when a document exists.
 
-## 12. Agents and MCP
+A send whose outcome is unknown (timeout, network error or 5xx after the e-mail service may have accepted it) is
+marked on the job (`send_outcome_unknown_at`). Automatic retries reuse the same idempotency key, which the e-mail
+service honours for about 24 h; after ~23 h `invoice-retry` is refused and the only way to repeat is
+`invoice-resend` (REENVÍO, same reference, "no emitir dos veces").
+
+## 13. Agents and MCP
 
 | Tool                  | Roles                           | Capability      | Notes                                                                    |
 | --------------------- | ------------------------------- | --------------- | ------------------------------------------------------------------------ |
 | `get_billing_details` | attention, web_attention, sales | `billing:read`  | masked values, `required`, `anonymous_allowed`, customer-record proposal |
 | `set_billing_details` | attention, web_attention, sales | `billing:write` | no amounts; locked after the QR (opens a billing case)                   |
 
-`sales` also holds them because it issues QRs. In a web conversation bound to a customer ("Mi cuenta") they act
-on that customer's orders only. `invoice:issue` and `invoice:void` are forbidden capabilities (test-enforced);
-no tool name may contain `void`/`anul`/`issue_invoice`. `get_ledger_summary` includes invoice-job counts.
+`invoice:issue` and `invoice:void` are forbidden capabilities (test-enforced); no tool name may contain
+`void`/`anul`/`issue_invoice`. Resend, void, accept-inbound and add-users exist only in the board CLI.
 
-## 13. Audit, privacy, retention
+## 14. Audit, privacy, retention
 
-- Audit (`audit_log`, tool `invoice:<event>`): transitions (`validated`, `contingency`, `rejected`, `escalated`,
-  `failed_retryable`, `cancelled`, `voided`, `void_refused`, `retry_requested`, `reissue_requested`,
-  `billing_identity_set`, …) with job id, charge id and order id in the correlation id, reason code and actor —
-  never NIT/CI, names, e-mails or amounts.
-- Analytics (allow-listed, pseudonymous): `invoice_issued {product_type, emission_type, tax_model}`,
-  `invoice_contingency {product_type}`, `invoice_failed {product_type, reason}`. The ledger is unchanged (money only).
-- Erasure keeps `invoices`, `invoice_jobs`, `fiscal_documents` and the billing identity (document type, number,
-  legal name: fiscal record); the invoice e-mail is removed. Export includes the billing identities.
+- Audit (`audit_log`, tool `invoice:<event>`): `sent_to_provider`, `failed_retryable`, `rejected`, `needs_review`,
+  `escalated`, `validated`, `resent`, `void_requested`, `voided`, `inbound_accepted`, `provider_email_event`,
+  `reissue_requested`, `add_users_requested`, `cancelled`, … with job and charge ids and a reason code — never
+  NIT/CI, names, e-mail addresses, subjects or amounts.
+- Analytics (allow-listed): `invoice_issued {product_type}`, `invoice_failed {product_type, reason}` with reason
+  `rejected | needs_review | max_attempts | provider_sla_exceeded`.
+- The provider receives, per request, the buyer's document type/number, razón social and the customer's invoice
+  e-mail (PRIVACY.md). `inbound_emails` holds no customer data by design (no body); unaccepted rows are deleted
+  after 180 days, webhook delivery ids after 7 days. Fiscal records (billing identity, invoices, jobs, PDFs) are kept
+  on erasure; the invoice e-mail of the billing identity is removed.
+
+## 15. Go-live checklist (operator)
+
+1. Agree with the provider: the request format above (one invoice per `Referencia`; a `REENVÍO` is the same
+   request; replies keep the reference in the subject and attach exactly one PDF), the business hours/holidays, the
+   SLA, the anonymous and `99001` document types, the void reason labels and how voids are confirmed.
+2. DNS for a dedicated subdomain (e.g. `facturas.<your-domain>`): add it as a **sending** domain in Resend (SPF,
+   DKIM and the return-path records Resend shows) and as an **inbound** domain (the MX record Resend shows). Add a
+   DMARC record for the subdomain. Values come from the Resend dashboard; none are in this repository.
+3. Create the Resend webhook to `https://<api-host>/webhooks/email/resend` with `email.received`,
+   `email.bounced`, `email.failed`, `email.delivery_delayed`; store its `whsec_…` secret as
+   `RESEND_WEBHOOK_SECRET` in the secret manager.
+4. Set `INVOICE_PROVIDER_EMAIL`, `INVOICE_PROVIDER_FROM` (on the subdomain), `INVOICE_ISSUER_CONFIG_JSON`,
+   optionally `INVOICE_INBOUND_ALLOWED_SENDERS`, `INVOICE_PROVIDER_HOLIDAYS`; keep `INVOICE_INBOUND_REQUIRE_AUTH=true`.
+5. Turn on `INVOICING_PROVIDER=email` and `INVOICE_INBOUND_ENABLED=true` first with `INVOICING_ENABLED=false`, send
+   a pilot with the provider's test environment if any; check `pnpm board invoice-health`.
+6. Load prices for any SKU that should be sold (`ws-plus`, `ws-enterprise` are not quotable until then).
+7. Decide `INVOICE_EMAIL_DIRECT_SEND` and `INVOICE_PDF_REQUIRE_CONTENT_MATCH`; then `INVOICING_ENABLED=true`.

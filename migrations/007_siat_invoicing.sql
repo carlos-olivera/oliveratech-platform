@@ -1,9 +1,11 @@
--- 007_siat_invoicing.sql — ADDITIVE ONLY (001–006 are frozen): automatic SIAT tax invoicing at payment.
--- Billing identity per order, the invoice-job outbox (written in the payment transaction), fiscal
--- documents (PDF/XML) in the database, and new SIAT columns on `invoices` and `outbox`.
--- `invoices.legal_name` and `invoices.nit` were added in 006_invoice_billing_identity.sql and are not
--- redefined here; issuance writes them from the billing identity (NIT only when document type is NIT).
--- No existing column is dropped and no existing row is rewritten. Re-runnable (IF NOT EXISTS / OR REPLACE).
+-- 007_siat_invoicing.sql — ADDITIVE ONLY (001–006 are frozen): automatic SIAT tax invoicing at payment
+-- through an invoicing provider reached by e-mail. Billing identity per order, the invoice-job outbox
+-- (written in the payment transaction), fiscal documents (the provider's PDF) in the database, received
+-- provider replies (inbound_emails, metadata only), webhook replay protection, and new columns on
+-- `invoices` and `outbox`. `invoices.legal_name` and `invoices.nit` were added in
+-- 006_invoice_billing_identity.sql and are not redefined here; issuance writes them from the billing
+-- identity (NIT only when document type is NIT). No existing column is dropped and no existing row is
+-- rewritten; one 005 CHECK is widened (below). Re-runnable (IF NOT EXISTS / OR REPLACE / DROP … IF EXISTS).
 
 -- ---------------------------------------------------------------- billing identity (who the invoice is for)
 -- One row per order, captured before the QR. Part of the fiscal record: kept on data-subject erasure.
@@ -34,61 +36,85 @@ CREATE TABLE IF NOT EXISTS billing_identities (
 -- ---------------------------------------------------------------- invoice jobs (transactional outbox)
 -- Inserted in the SAME transaction that records the verified payment (seq 0, idempotency key = charge id).
 -- A re-issue after a void (board CLI only) is seq n with key '<charge>-r<n>'. Workers claim rows with
--- FOR UPDATE SKIP LOCKED and a lease (locked_until + lock_token).
+-- FOR UPDATE SKIP LOCKED and a lease (locked_until + lock_token), send the request e-mail and wait for
+-- the provider's reply (sent_to_provider). provider_reference (OT-FAC-XXXXXX) is unique per job.
 CREATE TABLE IF NOT EXISTS invoice_jobs (
-  id                 text PRIMARY KEY,
-  charge_id          text NOT NULL REFERENCES charges(id),
-  order_id           text NOT NULL REFERENCES orders(id),
-  seq                integer NOT NULL DEFAULT 0 CHECK (seq >= 0),
-  idempotency_key    text NOT NULL UNIQUE CHECK (char_length(idempotency_key) BETWEEN 8 AND 100),
-  status             text NOT NULL CHECK (status IN ('queued','issuing','validated','contingency','rejected','failed_retryable','cancelled')),
-  attempts           integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
-  next_attempt_at    timestamptz NOT NULL,
-  locked_until       timestamptz,
-  lock_token         text,
-  paid_at            timestamptz NOT NULL,
-  last_error_code    text CHECK (last_error_code IS NULL OR char_length(last_error_code) <= 120),
-  provider           text,
-  provider_ref       text CHECK (provider_ref IS NULL OR char_length(provider_ref) <= 120),
-  invoice_number     text CHECK (invoice_number IS NULL OR invoice_number ~ '^[0-9]{1,20}$'),
-  cuf                text CHECK (cuf IS NULL OR cuf ~ '^[0-9A-Za-z]{10,100}$'),
-  emission_type      text CHECK (emission_type IS NULL OR emission_type IN ('normal','contingency')),
-  pdf_ref            text,
-  xml_ref            text,
-  pdf_sha256         char(64),
-  xml_sha256         char(64),
-  validated_at       timestamptz,
-  contingency_at     timestamptz,
-  escalated_at       timestamptz,
-  escalation_reason  text CHECK (escalation_reason IS NULL OR char_length(escalation_reason) <= 120),
-  email_queued_at    timestamptz,
-  emailed_at         timestamptz,
-  email_attempts     integer NOT NULL DEFAULT 0 CHECK (email_attempts >= 0),
-  voided_at          timestamptz,
-  void_reason_code   smallint,
-  void_case_id       text,
-  created_by         text NOT NULL,
-  created_at         timestamptz NOT NULL,
-  updated_at         timestamptz NOT NULL,
-  CHECK (status NOT IN ('validated','contingency') OR (cuf IS NOT NULL AND invoice_number IS NOT NULL))
+  id                   text PRIMARY KEY,
+  charge_id            text NOT NULL REFERENCES charges(id),
+  order_id             text NOT NULL REFERENCES orders(id),
+  seq                  integer NOT NULL DEFAULT 0 CHECK (seq >= 0),
+  idempotency_key      text NOT NULL UNIQUE CHECK (char_length(idempotency_key) BETWEEN 8 AND 100),
+  status               text NOT NULL CHECK (status IN ('queued','sending','sent_to_provider','needs_review','validated',
+                                                       'rejected','failed_retryable','cancelled','void_requested','voided')),
+  attempts             integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+  next_attempt_at      timestamptz NOT NULL,
+  locked_until         timestamptz,
+  lock_token           text,
+  paid_at              timestamptz NOT NULL,
+  last_error_code      text CHECK (last_error_code IS NULL OR char_length(last_error_code) <= 120),
+  provider             text,
+  provider_reference   text UNIQUE CHECK (provider_reference IS NULL OR provider_reference ~ '^OT-FAC-[0-9A-HJKMNP-TV-Z]{6}$'),
+  request_message_id   text CHECK (request_message_id IS NULL OR char_length(request_message_id) <= 300),
+  last_message_id      text CHECK (last_message_id IS NULL OR char_length(last_message_id) <= 300),
+  request_email_id     text CHECK (request_email_id IS NULL OR char_length(request_email_id) <= 100),
+  sent_at              timestamptz,
+  -- A send whose outcome is unknown (the e-mail service may have accepted it): later repeats are REENVÍO.
+  send_outcome_unknown_at timestamptz,
+  sla_due_at           timestamptz,
+  resend_count         integer NOT NULL DEFAULT 0 CHECK (resend_count >= 0),
+  add_users_quantity   integer CHECK (add_users_quantity IS NULL OR add_users_quantity > 0),
+  needs_review_reason  text CHECK (needs_review_reason IS NULL OR char_length(needs_review_reason) <= 120),
+  invoice_number       text CHECK (invoice_number IS NULL OR invoice_number ~ '^[0-9]{1,20}$'),
+  pdf_ref              text,
+  pdf_sha256           char(64),
+  pdf_content_check    text CHECK (pdf_content_check IS NULL OR pdf_content_check IN ('verified','not_found','unreadable')),
+  inbound_email_id     text,
+  validated_at         timestamptz,
+  escalated_at         timestamptz,
+  escalation_reason    text CHECK (escalation_reason IS NULL OR char_length(escalation_reason) <= 120),
+  email_queued_at      timestamptz,
+  emailed_at           timestamptz,
+  email_attempts       integer NOT NULL DEFAULT 0 CHECK (email_attempts >= 0),
+  void_requested_at    timestamptz,
+  void_message_id      text CHECK (void_message_id IS NULL OR char_length(void_message_id) <= 300),
+  void_email_id        text CHECK (void_email_id IS NULL OR char_length(void_email_id) <= 100),
+  voided_at            timestamptz,
+  void_reason_code     smallint,
+  void_case_id         text,
+  created_by           text NOT NULL,
+  created_at           timestamptz NOT NULL,
+  updated_at           timestamptz NOT NULL,
+  -- A validated job always has its PDF; a sent request always has its reference and Message-ID.
+  CHECK (status NOT IN ('validated','void_requested','voided') OR (pdf_ref IS NOT NULL AND pdf_sha256 IS NOT NULL)),
+  CHECK (sent_at IS NULL OR (provider_reference IS NOT NULL AND request_message_id IS NOT NULL))
 );
 -- At most one job per charge and sequence: a paid charge produces exactly one original job.
 CREATE UNIQUE INDEX IF NOT EXISTS invoice_jobs_charge_seq_uidx ON invoice_jobs (charge_id, seq);
--- At most one live (not voided, not rejected/cancelled) fiscal job per charge: no double invoice.
+-- At most one live (not voided, rejected or cancelled) fiscal job per charge: no double invoice.
 CREATE UNIQUE INDEX IF NOT EXISTS invoice_jobs_one_live_uidx ON invoice_jobs (charge_id)
-  WHERE voided_at IS NULL AND status NOT IN ('rejected','cancelled');
+  WHERE status NOT IN ('rejected','cancelled','voided');
 CREATE INDEX IF NOT EXISTS invoice_jobs_due_idx ON invoice_jobs (next_attempt_at)
-  WHERE status IN ('queued','issuing','failed_retryable','contingency');
+  WHERE status IN ('queued','sending','failed_retryable');
+CREATE INDEX IF NOT EXISTS invoice_jobs_sla_idx ON invoice_jobs (sla_due_at)
+  WHERE status = 'sent_to_provider' AND escalated_at IS NULL;
+-- Reply matching (In-Reply-To / References) and delivery events (bounces) of our provider e-mails.
+CREATE INDEX IF NOT EXISTS invoice_jobs_request_msg_idx ON invoice_jobs (request_message_id) WHERE request_message_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS invoice_jobs_last_msg_idx ON invoice_jobs (last_message_id) WHERE last_message_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS invoice_jobs_void_msg_idx ON invoice_jobs (void_message_id) WHERE void_message_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS invoice_jobs_request_email_idx ON invoice_jobs (request_email_id) WHERE request_email_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS invoice_jobs_void_email_idx ON invoice_jobs (void_email_id) WHERE void_email_id IS NOT NULL;
 
--- ---------------------------------------------------------------- fiscal documents (PDF + XML)
--- Stored in the database behind the DocumentStorage port; immutable, size-bounded, with sha256.
+-- ---------------------------------------------------------------- fiscal documents (the provider's PDF)
+-- Stored in the database behind the DocumentStorage port; immutable, size-bounded, with sha256 and the
+-- result of the bounded content check (buyer document number and issuer NIT found in the PDF?).
 CREATE TABLE IF NOT EXISTS fiscal_documents (
-  ref           text PRIMARY KEY CHECK (ref ~ '^fdoc_[A-Za-z0-9-]{1,80}$'),
-  content_type  text NOT NULL CHECK (content_type IN ('application/pdf','application/xml')),
-  size_bytes    integer NOT NULL CHECK (size_bytes BETWEEN 1 AND 5242880),
-  sha256        char(64) NOT NULL CHECK (sha256 ~ '^[0-9a-f]{64}$'),
-  body          bytea NOT NULL,
-  created_at    timestamptz NOT NULL,
+  ref            text PRIMARY KEY CHECK (ref ~ '^fdoc_[A-Za-z0-9-]{1,80}$'),
+  content_type   text NOT NULL CHECK (content_type = 'application/pdf'),
+  size_bytes     integer NOT NULL CHECK (size_bytes BETWEEN 1 AND 5242880),
+  sha256         char(64) NOT NULL CHECK (sha256 ~ '^[0-9a-f]{64}$'),
+  body           bytea NOT NULL,
+  content_check  text CHECK (content_check IS NULL OR content_check IN ('verified','not_found','unreadable')),
+  created_at     timestamptz NOT NULL,
   CHECK (octet_length(body) = size_bytes)
 );
 CREATE OR REPLACE FUNCTION fiscal_documents_immutable() RETURNS trigger AS $$
@@ -100,26 +126,63 @@ DROP TRIGGER IF EXISTS fiscal_documents_no_update ON fiscal_documents;
 CREATE TRIGGER fiscal_documents_no_update BEFORE UPDATE OR DELETE ON fiscal_documents
   FOR EACH ROW EXECUTE FUNCTION fiscal_documents_immutable();
 
+-- ---------------------------------------------------------------- received provider replies
+-- One row per received e-mail (Resend Inbound), written by the verified webhook and processed
+-- asynchronously. Metadata only: never the body. The sender address is stored only when it is on the
+-- allow-list (the provider's business address); otherwise only its sha256. Not linked to a person.
+CREATE TABLE IF NOT EXISTS inbound_emails (
+  id                    text PRIMARY KEY,
+  provider_email_id     text NOT NULL UNIQUE CHECK (provider_email_id ~ '^[A-Za-z0-9_-]{1,100}$'),
+  svix_id               text UNIQUE CHECK (svix_id IS NULL OR char_length(svix_id) <= 100),
+  received_at           timestamptz NOT NULL,
+  from_address          text CHECK (from_address IS NULL OR char_length(from_address) <= 254),
+  from_hash             char(64),
+  subject               text CHECK (subject IS NULL OR char_length(subject) <= 200),
+  status                text NOT NULL CHECK (status IN ('pending','processing','accepted','needs_review','duplicate','rejected_sender','ignored')),
+  reason                text CHECK (reason IS NULL OR char_length(reason) <= 120),
+  matched_job_id        text REFERENCES invoice_jobs(id),
+  attachment_sha256     char(64),
+  fiscal_document_ref   text REFERENCES fiscal_documents(ref),
+  attempts              integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+  locked_until          timestamptz,
+  processed_at          timestamptz,
+  CHECK (status <> 'accepted' OR (matched_job_id IS NOT NULL AND fiscal_document_ref IS NOT NULL))
+);
+CREATE INDEX IF NOT EXISTS inbound_emails_pending_idx ON inbound_emails (received_at)
+  WHERE status IN ('pending','processing');
+CREATE INDEX IF NOT EXISTS inbound_emails_status_idx ON inbound_emails (status, received_at DESC);
+
+-- Every verified webhook delivery (svix id): replay protection for all event types. Short retention.
+CREATE TABLE IF NOT EXISTS email_webhook_events (
+  svix_id      text PRIMARY KEY CHECK (char_length(svix_id) BETWEEN 1 AND 100),
+  event_type   text NOT NULL CHECK (char_length(event_type) <= 60),
+  received_at  timestamptz NOT NULL
+);
+
 -- ---------------------------------------------------------------- invoices (005) + SIAT columns
--- The `invoice` row of a charge is its CURRENT fiscal document; every issued document (also voided ones)
--- stays in invoice_jobs. Manual invoices recorded with `record-invoice` keep these columns null.
+-- The `invoice` row of a charge is its CURRENT fiscal document; every requested document (also voided
+-- ones) stays in invoice_jobs. Manual invoices recorded with `record-invoice` keep these columns null.
 ALTER TABLE invoices ADD COLUMN IF NOT EXISTS status text
-  CHECK (status IS NULL OR status IN ('validated','contingency','voided','rejected'));
+  CHECK (status IS NULL OR status IN ('validated','voided','rejected'));
 ALTER TABLE invoices ADD COLUMN IF NOT EXISTS provider text;
+-- The provider reference (OT-FAC-XXXXXX) of the job that produced the document.
 ALTER TABLE invoices ADD COLUMN IF NOT EXISTS provider_ref text
   CHECK (provider_ref IS NULL OR char_length(provider_ref) <= 120);
-ALTER TABLE invoices ADD COLUMN IF NOT EXISTS emission_type text
-  CHECK (emission_type IS NULL OR emission_type IN ('normal','contingency'));
-ALTER TABLE invoices ADD COLUMN IF NOT EXISTS xml_ref text
-  CHECK (xml_ref IS NULL OR xml_ref ~ '^[A-Za-z0-9][A-Za-z0-9/_.-]{0,199}$');
 ALTER TABLE invoices ADD COLUMN IF NOT EXISTS pdf_sha256 char(64);
-ALTER TABLE invoices ADD COLUMN IF NOT EXISTS xml_sha256 char(64);
 ALTER TABLE invoices ADD COLUMN IF NOT EXISTS validated_at timestamptz;
 ALTER TABLE invoices ADD COLUMN IF NOT EXISTS voided_at timestamptz;
 ALTER TABLE invoices ADD COLUMN IF NOT EXISTS void_reason_code smallint;
 -- Case ids are kept as plain text: cases are deleted on data-subject erasure, fiscal rows are not.
 ALTER TABLE invoices ADD COLUMN IF NOT EXISTS void_case_id text;
 ALTER TABLE invoices ADD COLUMN IF NOT EXISTS job_id text REFERENCES invoice_jobs(id);
+-- 005 required SIAT number and CUF on every invoice (manual record). A document received from the
+-- provider by e-mail may come without a parseable number and its CUF is printed on the PDF only: such a
+-- row is valid when it comes from an invoice job and carries the stored PDF. Widened, never narrowed:
+-- every existing row satisfies the new check.
+ALTER TABLE invoices DROP CONSTRAINT IF EXISTS invoices_check;
+ALTER TABLE invoices DROP CONSTRAINT IF EXISTS invoices_document_check;
+ALTER TABLE invoices ADD CONSTRAINT invoices_document_check
+  CHECK (kind = 'receipt' OR (siat_number IS NOT NULL AND cuf IS NOT NULL) OR (job_id IS NOT NULL AND pdf_ref IS NOT NULL));
 
 -- ---------------------------------------------------------------- outbox (delivery e-mail of an invoice job)
 ALTER TABLE outbox ADD COLUMN IF NOT EXISTS invoice_job_id text REFERENCES invoice_jobs(id);

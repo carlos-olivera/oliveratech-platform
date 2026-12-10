@@ -6,7 +6,7 @@ import {
 } from '../../ports/accounts.js';
 
 /**
- * Document storage for fiscal documents (invoice PDF + XML). Adapters: "not configured" (every document is
+ * Document storage for fiscal documents (the invoice PDFs received from the invoicing provider). Adapters: "not configured" (every document is
  * unavailable and nothing can be stored), memory (tests/dev) and Postgres `fiscal_documents`
  * (src/adapters/postgres/fiscal-documents.ts), which works without any external object storage.
  */
@@ -33,15 +33,19 @@ export function checkStorable(body: Buffer): string {
 /** Test double / development storage (same contract as the Postgres adapter). */
 export class MemoryDocumentStorage implements DocumentStorage {
   readonly configured = true;
-  readonly docs = new Map<string, { contentType: string; body: Buffer }>();
+  readonly docs = new Map<string, { contentType: string; body: Buffer; contentCheck: string | null }>();
   async get(ref: string) {
     const d = this.docs.get(ref);
     return d ? { contentType: d.contentType, body: Buffer.from(d.body) } : null;
   }
-  async put(doc: { contentType: StoredContentType; body: Buffer }) {
+  async put(doc: { contentType: StoredContentType; body: Buffer; contentCheck?: string | null }) {
     const sha256 = checkStorable(doc.body);
     const ref = newDocumentRef();
-    this.docs.set(ref, { contentType: doc.contentType, body: Buffer.from(doc.body) });
+    this.docs.set(ref, {
+      contentType: doc.contentType,
+      body: Buffer.from(doc.body),
+      contentCheck: doc.contentCheck ?? null,
+    });
     return { ref, sha256 };
   }
 }

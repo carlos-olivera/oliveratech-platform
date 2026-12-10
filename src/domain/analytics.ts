@@ -134,12 +134,9 @@ const localeProp = z.string().regex(/^[a-z]{2}(-[A-Z]{2})?$/);
 /** Why an automatic invoice did not get validated (codes only; provider codes never leave the service). */
 export const INVOICE_FAILURE_REASONS = [
   'rejected',
-  'draft_refused',
+  'needs_review',
   'max_attempts',
-  'sla_exceeded',
-  'same_day_cutoff',
-  'contingency_rejected',
-  'contingency_overdue',
+  'provider_sla_exceeded',
 ] as const;
 
 /**
@@ -196,12 +193,7 @@ export const ANALYTICS_EVENT_SCHEMAS = {
     channel: z.enum(['web_voice', 'web_chat']),
     via_handoff: z.boolean(),
   }),
-  invoice_issued: z.strictObject({
-    product_type: slug,
-    emission_type: z.enum(['normal', 'contingency']),
-    tax_model: z.enum(['v2_included', 'v3_transparent']),
-  }),
-  invoice_contingency: z.strictObject({ product_type: slug }),
+  invoice_issued: z.strictObject({ product_type: slug }),
   invoice_failed: z.strictObject({ product_type: slug, reason: z.enum(INVOICE_FAILURE_REASONS) }),
   voice_minutes: z.strictObject({
     // One decimal, bounded (a call is capped far below 10 h).
