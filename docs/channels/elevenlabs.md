@@ -1,5 +1,7 @@
 # Channel: ElevenLabs web agent (voice / chat)
 
+[English](elevenlabs.md) · [Español](elevenlabs.es.md)
+
 The ElevenLabs web agent (chat and voice in one panel on the website) is the main support channel, and it is
 **just another MCP client**. It has no business logic, no parallel knowledge base and no special privileges:
 it calls the same tools as any agent with its role. WhatsApp stays as a support channel that hands
@@ -41,7 +43,10 @@ ElevenLabs.
 `web_attention` = `attention` **without** the WhatsApp work queue (`list_pending_conversations`,
 `read_conversation`, `mark_conversation_handled`) and without `create_handoff_link`, **plus**
 `resume_handoff` and the purchase money path (`create_quote`, `get_quote`, `accept_quote_terms`,
-`accept_activation_notice`, `issue_charge`, `confirm_provisioning_data`). The web agent can therefore never browse WhatsApp
+`accept_activation_notice`, `issue_charge`, `confirm_provisioning_data`) and the customer-account tools
+(`get_customer_account`, `list_subscriptions`, `request_renewal_quote`, `request_account_change`), which work
+only in a conversation opened from Mi cuenta through a customer-scoped handoff
+([../customer-accounts.md](../customer-accounts.md)). The web agent can therefore never browse WhatsApp
 conversations; it sees one only through a valid, single-use handoff token. Amounts come only from
 tools; the QR is issued by code; payment is confirmed only by the signed provider webhook; critical
 provisioning data must be confirmed in writing via `confirm_provisioning_data`.
@@ -83,6 +88,7 @@ sequenceDiagram
   Note over P: token consumed atomically (single use, 24 h, revoked by a newer link)
 ```
 
+- The link is built on `PUBLIC_WEB_BASE_URL` (`<PUBLIC_WEB_BASE_URL>/?h=<token>`).
 - Links are single use, expire after `HANDOFF_TTL_HOURS` (24 h), and a new link for the same thread revokes
   the previous unused one; at most 5 links per thread in a rolling 24 h.
 - Any invalid, expired, used or revoked token gets the same `not_found` ("handoff link invalid or
@@ -119,16 +125,16 @@ Configure in ElevenLabs (workspace / agent settings → post-call webhook):
 
 Approved defaults (environment variables, see `.env.example`):
 
-| Limit                                   | Default | Variable                          |
-| --------------------------------------- | ------- | --------------------------------- |
-| Max voice call                          | 8 min   | `VOICE_MAX_CALL_SECONDS=480`      |
-| Warn the caller at                      | 7 min   | `VOICE_WARN_AT_SECONDS=420`       |
-| Max chat session                        | 20 min  | `CHAT_MAX_SESSION_SECONDS=1200`   |
-| Close voice on inactivity               | 45 s    | `VOICE_INACTIVITY_SECONDS=45`     |
-| Close chat on inactivity                | 5 min   | `CHAT_INACTIVITY_SECONDS=300`     |
-| Voice calls per person (browser) a day  | 3       | `VOICE_CALLS_PER_SUBJECT_PER_DAY` |
-| Monthly voice minutes                   | 120     | `VOICE_MONTHLY_CAP_MINUTES`       |
-| Manual kill switch (voice off, chat on) | off     | `VOICE_FORCE_OFF`                 |
+| Limit                                   | Default                                        | Variable                          |
+| --------------------------------------- | ---------------------------------------------- | --------------------------------- |
+| Max voice call                          | 8 min                                          | `VOICE_MAX_CALL_SECONDS=480`      |
+| Warn the caller at                      | 7 min                                          | `VOICE_WARN_AT_SECONDS=420`       |
+| Max chat session                        | 20 min                                         | `CHAT_MAX_SESSION_SECONDS=1200`   |
+| Close voice on inactivity               | 45 s                                           | `VOICE_INACTIVITY_SECONDS=45`     |
+| Close chat on inactivity                | 5 min                                          | `CHAT_INACTIVITY_SECONDS=300`     |
+| Voice calls per person (browser) a day  | 3                                              | `VOICE_CALLS_PER_SUBJECT_PER_DAY` |
+| Monthly voice minutes                   | set per deployment (`<monthly-voice-minutes>`) | `VOICE_MONTHLY_CAP_MINUTES`       |
+| Manual kill switch (voice off, chat on) | off                                            | `VOICE_FORCE_OFF`                 |
 
 From 80 % of the monthly cap voice is available only in business hours (Mon–Fri 09:00–18:00
 America/La_Paz); at 100 % voice is off until the next calendar month (La Paz) and chat continues. Configure
@@ -136,7 +142,8 @@ the per-call and inactivity limits in the ElevenLabs agent too; the platform can
 
 **Public status for the widget:** `GET /public/web-agent/status?sid=<ot_sid>` (no auth) returns only
 `chat_enabled`, `voice_enabled`, `voice_mode` (`normal` | `business_hours` | `off`), `reason` (`ok`,
-`monthly_cap`, `outside_business_hours`, `subject_daily_limit`, `forced_off`), the `limits` above and
+`monthly_cap`, `outside_business_hours`, `subject_daily_limit`, `forced_off`), the per-call, inactivity and
+calls-per-day `limits` above and
 `voice_calls_today` for that browser — never minute totals. CORS only for `WEB_ALLOWED_ORIGINS` and
 `WEB_ALLOWED_ORIGIN_PATTERN`; `Cache-Control: no-store`; per-IP rate limit
 `PUBLIC_STATUS_RATE_LIMIT_PER_MINUTE` (set `TRUST_PROXY=true` behind a trusted proxy that appends to
@@ -145,7 +152,7 @@ otherwise. The route exists only when `ELEVENLABS_ENABLED=true`.
 
 **Usage and alarms:** `get_channel_usage` (MCP, `ceo` / `finance_supervisor` / `qa`) and
 `pnpm board channel-usage [YYYY-MM]` report minutes against the cap, daily minutes, handoff deflection,
-WhatsApp free-tier usage, ElevenLabs credits (when `ELEVENLABS_API_KEY` is set, read-only) and the alarms a
+WhatsApp free-tier usage, the ElevenLabs credit status (when `ELEVENLABS_API_KEY` is set, read-only) and the alarms a
 daily orchestrator job relays to the CEO digest (never to customers).
 
 Other limits: per-agent MCP rate limit `RATE_LIMIT_PER_MINUTE` (shared by every conversation using the same

@@ -1,17 +1,20 @@
 # Runbook: tipo de cambio USD/BOB y topes de compra en reseller provider
 
+[English](cambiar-limites-rc.en.md) · [Español](cambiar-limites-rc.md)
+
 Para el **agente CEO de OliveraTech**. Dos procedimientos, con reglas de autorización distintas:
 
 - **(A) Actualización diaria del tipo de cambio oficial USD/BOB** del Banco Central de Bolivia (BCB).
 - **(B) Cambio de topes** de compra automática (USD por pedido / USD por día).
 
-Diseño completo: [docs/reseller-provider-balance.md §13](../reseller-provider-balance.md#13-caps-and-fx-administration-db-backed-audited).
+Diseño completo: [docs/reseller-provider-balance.es.md §13](../reseller-provider-balance.es.md#13-administración-de-topes-y-tipo-de-cambio-en-base-de-datos-auditada).
 
 ## Qué controla esto (leer antes)
 
 - La **moneda de la cuenta de proveedor reseller es BOB**: el saldo, los costos y las reservas están en bolivianos.
 - Los **topes se definen en USD** (política del negocio) y el sistema los **convierte a BOB con el tipo de
-  cambio guardado**. Ejemplo con 10.00: USD 100 por pedido = Bs 400,00; USD 400 por día = Bs 10.000,00.
+  cambio guardado**. Ejemplo: `<tope-pedido-usd>` × `<tipo-de-cambio>` = `<tope-pedido-bob>` por pedido; `<tope-dia-usd>` ×
+  `<tipo-de-cambio>` = `<tope-dia-bob>` por día.
 - Por eso, cambiar el tipo de cambio **cambia los topes efectivos en BOB** al instante (sin reiniciar nada).
 - Un tope **no compra nada**: solo limita cuánto puede comprar el sistema automáticamente. Por encima del tope el
   pedido va a revisión humana.
@@ -20,7 +23,7 @@ Diseño completo: [docs/reseller-provider-balance.md §13](../reseller-provider-
 
 ## Reglas comunes (siempre)
 
-- Host: `https://api.oliveratech.com`.
+- Host: `https://<your-platform-host>` (el host público de la plataforma en tu despliegue).
 - Token: `OT_RC_LIMITS_ADMIN_TOKEN` (NO es el token de liberación de pedidos; ese no sirve aquí). Siempre se lee
   de un archivo o secreto: `TOKEN=$(cat /ruta/al/secreto)` (la ruta es un ejemplo: usar la real del entorno).
 - **Nunca imprimir el token**: nada de `echo $TOKEN`, nada de `set -x`, no pegarlo en el chat, no ponerlo en la
@@ -36,7 +39,7 @@ Preparación de la sesión (bash):
 ```bash
 set +x                                   # por si estaba activado: jamás trazar comandos con el token
 TOKEN=$(cat /ruta/al/secreto)            # ruta de ejemplo
-API=https://api.oliveratech.com
+API=https://<your-platform-host>
 auth() { printf 'Authorization: Bearer %s\n' "$TOKEN"; }
 ```
 
@@ -72,10 +75,10 @@ día es idempotente.
 ```bash
 set +x
 TOKEN=$(cat /ruta/al/secreto)                       # ruta de ejemplo
-API=https://api.oliveratech.com
+API=https://<your-platform-host>
 auth() { printf 'Authorization: Bearer %s\n' "$TOKEN"; }
-RATE="10.00"                                        # cotización oficial del BCB (completar)
-RATE_DATE="2026-12-10"                              # fecha de esa cotización, YYYY-MM-DD (completar)
+RATE="<tipo-de-cambio>"                             # cotización oficial del BCB (completar)
+RATE_DATE="YYYY-MM-DD"                              # fecha de esa cotización (completar)
 SOURCE_URL="https://www.bcb.gob.bo/"                # URL EXACTA de la página del BCB consultada (completar)
 REQ="fx-$(TZ=America/La_Paz date +%F)"
 body() { cat <<JSON
@@ -104,25 +107,25 @@ Pasos:
 2. `POST /admin/rc/limits` con `"dry_run": true`.
 3. **Mostrar al propietario el diff** (antes → después en USD y su equivalente en BOB de `effective_caps`) y pedir su
    **confirmación explícita**.
-4. Con el OK: el mismo `POST` sin `dry_run`, con `requested_by: "Owner via OliveraTech CEO"`, un `reason`
-   claro (qué pidió y por qué) y un `request_id` propio (por ejemplo `lim-2026-12-10-1`).
+4. Con el OK: el mismo `POST` sin `dry_run`, con `requested_by: "Propietario vía agente CEO"`, un `reason`
+   claro (qué pidió y por qué) y un `request_id` propio (por ejemplo `lim-YYYY-MM-DD-1`).
 5. `GET` de verificación.
 6. Confirmar que llegó el aviso (correo a Finanzas "[RC] Topes de compra automática modificados" y webhook
    `rc.limits.changed`) y avisar al propietario.
 
-Cambio **temporal**: agregar `"effective_until": "2026-12-12T22:00:00-04:00"` (máximo 30 días). Al vencer, el
+Cambio **temporal**: agregar `"effective_until": "YYYY-MM-DDT22:00:00-04:00"` (máximo 30 días). Al vencer, el
 sistema vuelve solo a los topes permanentes anteriores y avisa (`rc.limits.reverted`).
 
 ```bash
 set +x
 TOKEN=$(cat /ruta/al/secreto)                       # ruta de ejemplo
-API=https://api.oliveratech.com
+API=https://<your-platform-host>
 auth() { printf 'Authorization: Bearer %s\n' "$TOKEN"; }
 curl -sS -H @<(auth) "$API/admin/rc/limits"; echo
 cat > /tmp/limites.json <<'JSON'
-{"max_order_usd":"350.00","max_day_usd":"400.00",
- "reason":"El propietario pidió subir el tope por pedido para un cliente con 30 licencias",
- "requested_by":"Owner via OliveraTech CEO","request_id":"lim-2026-12-10-1","dry_run":true}
+{"max_order_usd":"<nuevo-tope-pedido-usd>","max_day_usd":"<tope-dia-usd>",
+ "reason":"El propietario pidió subir el tope por pedido para un pedido grande",
+ "requested_by":"Propietario vía agente CEO","request_id":"lim-YYYY-MM-DD-1","dry_run":true}
 JSON
 curl -sS -H @<(auth) -H 'content-type: application/json' -X POST "$API/admin/rc/limits" --data @/tmp/limites.json; echo
 # Mostrar el diff al propietario. Con su OK explícito, cambiar "dry_run":true por "dry_run":false y repetir:
@@ -141,29 +144,31 @@ rm -f /tmp/limites.json
 
 ## Techos (ceilings) y límites duros
 
-- Topes máximos aceptados: `OT_RC_LIMITS_CEILING_ORDER_USD` (por defecto USD 900 por pedido) y
-  `OT_RC_LIMITS_CEILING_DAY_USD` (USD 1900 por día). Además, el tope por pedido no puede superar el diario.
+- Topes máximos aceptados: `OT_RC_LIMITS_CEILING_ORDER_USD` (techo por pedido) y
+  `OT_RC_LIMITS_CEILING_DAY_USD` (techo por día), con valores por defecto en el código y fijados en la
+  configuración del despliegue. Además, el tope por pedido no puede superar el diario.
 - Si el sistema responde `above_ceiling`: **no hay forma de saltarlo desde la API**. Explicarle al propietario que hay
-  que subir el techo en la configuración de Railway (variables de entorno) y redesplegar; eso lo hace el propietario.
-- Tipo de cambio: siempre entre `OT_RC_FX_MIN` y `OT_RC_FX_MAX` (por defecto 3 y 20), incluso con `force`.
+  que subir el techo en la configuración del despliegue (variables de entorno) y redesplegar; eso lo hace el
+  propietario.
+- Tipo de cambio: siempre entre `OT_RC_FX_MIN` y `OT_RC_FX_MAX` (límites absolutos de la configuración), incluso con `force`.
 
 ## Errores comunes
 
 | Respuesta                                 | Qué significa / qué hacer                                                                       |
 | ----------------------------------------- | ----------------------------------------------------------------------------------------------- |
 | `401 unauthenticated`                     | Token equivocado (¿se usó el de liberación?) o vacío. Revisar el archivo del secreto.           |
-| `404 not_found`                           | Endpoints deshabilitados (sin token configurado o gate apagado). Avisar al propietario.               |
+| `404 not_found`                           | Endpoints deshabilitados (sin token configurado o gate apagado). Avisar al propietario.         |
 | `429 rate_limited`                        | Demasiados intentos: esperar un minuto.                                                         |
 | `400 invalid_body`                        | Campo de más, faltante o con tipo incorrecto (`fields` dice cuál).                              |
 | `400 invalid_amount`                      | Monto USD con más de 2 decimales, cero, negativo o con exponente.                               |
 | `400 order_exceeds_day`                   | El tope por pedido quedaría mayor que el diario.                                                |
-| `400 above_ceiling`                       | Supera el techo: lo sube el propietario en Railway.                                                     |
+| `400 above_ceiling`                       | Supera el techo: lo sube el propietario en la configuración del despliegue.                     |
 | `400 no_change`                           | Ya son los valores vigentes.                                                                    |
 | `400 invalid_effective_until`             | Fecha pasada, sin zona horaria o a más de 30 días.                                              |
-| `400 invalid_rate` / `rate_out_of_bounds` | Tipo de cambio mal escrito (máx. 6 decimales) o fuera de 3–20.                                  |
+| `400 invalid_rate` / `rate_out_of_bounds` | Tipo de cambio mal escrito (máx. 6 decimales) o fuera de `OT_RC_FX_MIN`–`OT_RC_FX_MAX`.         |
 | `400 invalid_source_url`                  | Falta la URL https del BCB (máx. 300 caracteres).                                               |
 | `400 invalid_rate_date`                   | Fecha futura, de hace más de 7 días o inválida.                                                 |
-| `409 fx_change_too_large`                 | Cambio > ±10 %: **no forzar**; avisar al propietario y esperar su OK.                                 |
+| `409 fx_change_too_large`                 | Cambio > ±10 %: **no forzar**; avisar al propietario y esperar su OK.                           |
 | `400 force_reason_too_short`              | Con `force` el `reason` necesita al menos 20 caracteres.                                        |
 | `409 request_id_conflict`                 | Ese `request_id` ya se usó con otros datos: usar uno nuevo (o repetir exactamente el original). |
 

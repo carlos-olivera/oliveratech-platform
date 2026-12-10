@@ -1,5 +1,7 @@
 # reseller provider balance gate
 
+[English](reseller-provider-balance.md) · [Español](reseller-provider-balance.es.md)
+
 reseller provider ("RC") is the wholesaler of the `workspace` product. Licences are bought from a prepaid RC
 balance. This feature buys automatically only when the balance covers the order and the order is inside the
 caps; everything else goes to humans. It never moves money: no top-ups, no refunds through any API —
@@ -11,22 +13,21 @@ configured `WorkspaceWholesaler` as before.
 
 ## 0. Currency model (read first)
 
-- **The RC account currency is BOB.** A live read-only call (through the proxy) returned
-  `{"sellingcurrencysymbol":"BOB","sellingcurrencybalance":123.45,"sellingcurrencylockedbalance":0.0}`: RC
+- **The RC account currency is BOB.** A live read-only balance call (through the proxy) answers with
+  `sellingcurrencysymbol` = `"BOB"` plus the `sellingcurrencybalance` and `sellingcurrencylockedbalance` fields: RC
   keeps our wallet (accounting and selling currency) in bolivianos. Every RC-side amount — balance,
   reservations, ledger, cost, `required`, the converted caps, the low-balance threshold, webhook/e-mail amounts,
   release and reconciliation responses — is an integer number of minor units (centavos) of
   `OT_RC_ACCOUNT_CURRENCY` (default `BOB`). `rc_order_gates` and `rc_ledger` record the currency per row, as it
   was at the time (never restated).
-- **RC's internal rate.** RC bills the BOB wallet at its own USD→BOB rate (≈ 11.00 for the Workspace/gbl
-  catalogue — not the former 6.96 assumption; the official BCB rate on 2026-12-10 is Bs 10.00 per USD). So the
-  cost table is taken directly in BOB centavos from RC's `reseller-price.json` (account-currency price), never
+- **RC's internal rate.** RC bills the BOB wallet at its own USD→BOB rate, which differs from the official
+  BCB rate (and from any fixed historical rate). So the cost table is taken directly in BOB centavos from RC's `reseller-price.json` (account-currency price), never
   converted from USD by us.
 - **Caps are business policy in USD** (`OT_RC_MAX_ORDER_USD` / `_DAY_USD`, or the DB row of §13) and are
   converted to the account currency at each check with the **stored USD/BOB FX rate** (BCB official rate,
   updated daily by the CEO agent, §13): `cap_minor = floor(cap_usd_minor × rate_micros / 10^6)`, exact integer
-  math (rate as a 6-decimal fixed-point integer). At 10.00: USD 100 → Bs 400.00 per order, USD 400 →
-  Bs 10,000.00 per day.
+  math (rate as a 6-decimal fixed-point integer). Example: `<order-cap-usd>` × `<rate>` → `<order-cap-bob>`
+  per order, `<day-cap-usd>` × `<rate>` → `<day-cap-bob>` per day.
 - **Fail closed:** a balance reported in another currency than `OT_RC_ACCOUNT_CURRENCY` is never compared — it
   is treated as unreadable (`rc_currency_mismatch`, logged) → pending_balance / awaiting_balance. A gate created
   in another currency is held for humans (`rc_currency_mismatch`). With `OT_RC_ACCOUNT_CURRENCY=USD` the rate is
@@ -95,7 +96,7 @@ activación". Provisioning data can still be confirmed while waiting.
   alert and the SLA starts at payment). The release skips orders whose data is not confirmed
   (`blocked: data_not_confirmed`) without stopping the queue; it stops (strict FIFO) at the first order that
   does not fit the balance or the day budget.
-- **Release CLI requires the board credential**; `rc:sla-check` and `rc:reconcile` only need DB access.
+- **Release CLI requires the board credential**; `rc:sla-check` and `rc:reconcile` need no board credential, only the deployment environment (Postgres, `OT_RC_ENABLED=true`).
 - **Customer e-mail on file**: the customer's account e-mail contacts (verified first, e.g. the admin e-mail
   confirmed in writing), else the confirmed admin e-mail, else the lead's e-mail handle.
 - **"Mi cuenta" renewals**: the quote page shows the exact notice above the acceptance checkbox ("… y el plazo
@@ -118,7 +119,7 @@ social):
 
 Outside business hours "dentro de las 2 horas hábiles siguientes al pago" becomes "el próximo día hábil antes
 de las 10:00" (both variants). The invoice sentence follows the same rule as invoicing at payment
-(`isSinFactura`, `src/application/invoice-enqueue.ts`): only the explicit "sin factura" choice drops it; an
+(`isSinFactura` in `src/domain/invoicing.ts`, applied by `src/application/invoice-enqueue.ts`): only the explicit "sin factura" choice drops it; an
 order with no billing identity recorded still owes its invoice, so the sentence stays
 (`INVOICE_REQUIRE_BILLING_IDENTITY=false`).
 
@@ -160,18 +161,18 @@ Response (refs are order ids; no customer data; amounts in `currency`):
   "status": "ok",
   "dry_run": false,
   "currency": "BOB",
-  "activated": [{ "ref": "ord_…", "required": "25.20", "rc_order_id": "12345" }],
+  "activated": [{ "ref": "ord_…", "required": "<amount>", "rc_order_id": "<rc-order-id>" }],
   "failed": [],
   "held": [],
-  "remaining": [{ "ref": "ord_…", "required": "25.20" }],
-  "balance": "2.40",
-  "available": "2.40",
-  "shortfall": "22.80",
+  "remaining": [{ "ref": "ord_…", "required": "<amount>" }],
+  "balance": "<amount>",
+  "available": "<amount>",
+  "shortfall": "<amount>",
   "sla": { "notified": [] }
 }
 ```
 
-`pnpm rc:reconcile` / `get_wholesaler_reconciliation` answer `currency`, `rc_balance`, `reserved`,
+`pnpm rc:reconcile` / `get_wholesaler_reconciliation` answer `currency`, `rc_balance`, `balance_source` (`live | unavailable`), `reserved`,
 `available`, `low_threshold`, `awaiting_balance { count, required }`, `shortfall`, `reservations[] { status,
 count, amount }`, `ledger[] { kind, currency, count, amount }` and `caps { max_order_usd, max_day_usd, fx_rate,
 fx_stale, order_cap, day_cap }`.
@@ -200,7 +201,7 @@ Headers: `X-OT-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256(secret, "<t>.<raw
     "sku": "ws-starter",
     "quantity": 2,
     "term_months": 12,
-    "required": "25.20",
+    "required": "<amount>",
     "cost_source": "cost_table | fallback_quote",
     "paid_at": "ISO UTC | null",
     "sla_due_at": "ISO UTC | null"
@@ -223,13 +224,13 @@ object (§13); those events do not read the RC balance (`rc_balance`, `available
 ```json
 "limits": {
   "kind": "limits | limits_revert_expired",
-  "old": { "max_order_usd": "100.00", "max_day_usd": "400.00", "effective_until": null },
-  "new": { "max_order_usd": "350.00", "max_day_usd": "400.00", "effective_until": null },
-  "order_cap": "3500.00", "day_cap": "4000.00", "fx_rate": "10.00",
-  "requested_by": "Owner via OliveraTech CEO", "reason": "…", "request_id": "lim-…", "actor": "admin_endpoint | cli | system"
+  "old": { "max_order_usd": "<order-cap-usd>", "max_day_usd": "<day-cap-usd>", "effective_until": null },
+  "new": { "max_order_usd": "<new-order-cap-usd>", "max_day_usd": "<day-cap-usd>", "effective_until": null },
+  "order_cap": "<order-cap-bob>", "day_cap": "<day-cap-bob>", "fx_rate": "<rate>",
+  "requested_by": "<owner> via CEO agent", "reason": "…", "request_id": "lim-…", "actor": "admin_endpoint | cli | system"
 }
 "fx": {
-  "pair": "USD/BOB", "old_rate": "10.00", "rate": "12.10", "change_pct": "0.41",
+  "pair": "USD/BOB", "old_rate": "<old-rate>", "rate": "<rate>", "change_pct": "<pct>",
   "source_url": "https://www.bcb.gob.bo/…", "rate_date": "2026-12-11", "updated_at": "ISO", "age_hours": 0,
   "forced": false, "requested_by": "…", "reason": "…", "request_id": "fx-2026-12-11", "actor": "admin_endpoint"
 }
@@ -257,11 +258,12 @@ export function verify(secret, header, rawBody, nowSeconds = Math.floor(Date.now
 - **awaiting_balance** (every entry): e-mail to `OT_FINANCE_ALERT_EMAIL` through the existing Resend notices
   sender (`NOTICES_EMAIL_FROM`): order ref, SKU, quantity, term, required (incl. margin, cost source), RC
   balance, reserved, available, shortfall — in BOB with the USD equivalent at the stored rate for readability
-  (`BOB 25.20 (≈ USD 2.09)`) — razón social, paid at, SLA. Plus the webhook. Unset address →
+  (`BOB <amount> (≈ USD <amount>)`) — razón social, paid at, SLA. Plus the webhook. Unset address →
   warn log, skipped.
 - **Low balance**: when the available balance (balance − reservations) read after a quote, activation or
-  release is below `OT_RC_LOW_BALANCE` (account currency) — default 2 × the 12-month cost of one `ws-standard`
-  seat (new price) from the cost table, else the BOB equivalent of USD 100 at the stored rate. At most once per
+  release is below `OT_RC_LOW_BALANCE` (account currency) — by default derived from the cost table (a multiple
+  of the 12-month cost of one `ws-standard` seat, new price), else the BOB equivalent at the stored rate of a
+  fixed USD fallback defined in code (`src/application/rc-balance-service.ts`). At most once per
   12 h, persisted (`rc_alert_state`, atomic claim).
 - **SLA breached**: once per order (`sla_breached_at` set atomically): finance e-mail + webhook, customer
   delay e-mail offering a refund, board task `refund_option`.
@@ -314,38 +316,38 @@ kicked (`services.invoicing`).
   per order; RC-reported amount, else the estimated cost — see `detail`), `rc_debit_failed`,
   `balance_snapshot`, `manual_adjustment` (reserved for future board corrections).
 
-Numbering: `007` is reserved by another unmerged branch. The runner (`migrate()`) already applies every file
-not recorded yet, in name order, so the gap is harmless and a later `007_*` is still applied; only the unit
-test that required contiguous numbers was relaxed (numbers start at 001, unique, increasing). 008 does not
-depend on 007. `009_rc_limits.sql` (caps, FX, audit — §13) follows 008.
+Numbering: 008 was written while `007` was reserved by another branch (since merged as
+`007_siat_invoicing.sql`). The runner (`migrate()`) applies every file not recorded yet, in name order, so a
+`007_*` merged after 008 is still applied; the unit test only requires numbers that start at 001, are unique
+and increase. 008 does not depend on 007. `009_rc_limits.sql` (caps, FX, audit — §13) follows 008.
 
 ## 9. Configuration
 
-| Variable                                                  | Default                      | Notes                                                                                                               |
-| --------------------------------------------------------- | ---------------------------- | ------------------------------------------------------------------------------------------------------------------- |
-| `OT_RC_ENABLED`                                           | `false`                      | master switch                                                                                                       |
-| `OT_RC_API_BASE_URL`                                      | `https://httpapi.com`        | https                                                                                                               |
-| `OT_RC_PROXY_URL`                                         | —                            | secret; forward proxy with the fixed IP, required in production §9a                                                 |
-| `OT_RC_AUTH_USERID`, `OT_RC_API_KEY`                      | —                            | secrets manager; required in production when enabled                                                                |
-| `OT_RC_RESELLER_ID`                                       | `OT_RC_AUTH_USERID`          | `reseller-id` of the balance read (required by RC)                                                                  |
-| `OT_RC_ACCOUNT_CURRENCY`                                  | `BOB`                        | RC wallet currency; every RC amount uses it (§0)                                                                    |
-| `OT_RC_REGION`                                            | `gbl`                        | path segment of `/api/gapps/{region}/add.json`                                                                      |
-| `OT_RC_CUSTOMER_ID`                                       | —                            | RC customer the orders are placed under; required in production                                                     |
-| `OT_RC_PLAN_MAP_JSON`                                     | —                            | `{"ws-starter":"1657"}` (gbl: Starter 1657, Standard 1658, Plus 1659, Enterprise Plus 1557); required in production |
-| `OT_RC_COST_TABLE_JSON`                                   | `{}`                         | BOB centavos per seat-month, `n` or `{new,renewal}`; never committed                                                |
-| `OT_RC_BALANCE_MARGIN_PCT`                                | `10`                          |                                                                                                                     |
-| `OT_RC_MAX_ORDER_USD`, `OT_RC_MAX_DAY_USD`                | `100`, `400`                | USD; defaults while no DB row (§13); order ≤ day ≤ ceilings                                                         |
-| `OT_RC_LIMITS_CEILING_ORDER_USD`, `…_DAY_USD`             | `900`, `1900`               | USD hard ceilings of runtime changes                                                                                |
-| `OT_RC_FX_USD_BOB_FALLBACK`                               | `10.00`                      | USD→account rate until a stored rate exists                                                                         |
-| `OT_RC_FX_MIN`, `OT_RC_FX_MAX`                            | `3`, `20`                    | absolute bounds (also with `force`)                                                                                 |
-| `OT_RC_LIMITS_ADMIN_TOKEN`                                | —                            | ≥ 32 chars, ≠ release token; unset → §13 endpoints 404                                                              |
-| `OT_RC_LIMITS_RATE_PER_MINUTE`                            | `10`                         | per client IP, before auth                                                                                          |
-| `OT_RC_LOW_BALANCE`                                       | derived                      | account currency; see §6                                                                                            |
-| `OT_BUSINESS_HOURS_WEEKDAY`, `OT_BUSINESS_HOURS_SATURDAY` | `08:00-18:00`, `08:00-16:00` | `closed` allowed for Saturday                                                                                       |
-| `OT_FINANCE_ALERT_EMAIL`                                  | —                            | e.g. `finanzas@example.com`; unset → e-mails skipped                                                                |
-| `OT_GROKBOT_FINANCE_WEBHOOK_URL`, `…_SECRET`              | —                            | set together; secret ≥ 32 chars                                                                                     |
-| `OT_FINANCE_RELEASE_TOKEN`                                | —                            | ≥ 32 chars; unset → endpoint 404                                                                                    |
-| `OT_FINANCE_RELEASE_RATE_PER_MINUTE`                      | `6`                          | per client IP                                                                                                       |
+| Variable                                                  | Default                      | Notes                                                                                                        |
+| --------------------------------------------------------- | ---------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `OT_RC_ENABLED`                                           | `false`                      | master switch                                                                                                |
+| `OT_RC_API_BASE_URL`                                      | `https://httpapi.com`        | https                                                                                                        |
+| `OT_RC_PROXY_URL`                                         | —                            | secret; forward proxy with the fixed IP, required in production §9a                                          |
+| `OT_RC_AUTH_USERID`, `OT_RC_API_KEY`                      | —                            | secrets manager; required in production when enabled                                                         |
+| `OT_RC_RESELLER_ID`                                       | `OT_RC_AUTH_USERID`          | `reseller-id` of the balance read (required by RC)                                                           |
+| `OT_RC_ACCOUNT_CURRENCY`                                  | `BOB`                        | RC wallet currency; every RC amount uses it (§0)                                                             |
+| `OT_RC_REGION`                                            | `gbl`                        | path segment of `/api/gapps/{region}/add.json`                                                               |
+| `OT_RC_CUSTOMER_ID`                                       | —                            | RC customer the orders are placed under; required in production                                              |
+| `OT_RC_PLAN_MAP_JSON`                                     | —                            | SKU → RC plan id, e.g. `{"ws-starter":"<rc-plan-id>"}` (ids from RC's gbl catalogue); required in production |
+| `OT_RC_COST_TABLE_JSON`                                   | `{}`                         | BOB centavos per seat-month, `n` or `{new,renewal}`; never committed                                         |
+| `OT_RC_BALANCE_MARGIN_PCT`                                | in code                      | safety margin over the cost (§2)                                                                             |
+| `OT_RC_MAX_ORDER_USD`, `OT_RC_MAX_DAY_USD`                | in code                      | USD; defaults while no DB row (§13); order ≤ day ≤ ceilings; set per deployment                              |
+| `OT_RC_LIMITS_CEILING_ORDER_USD`, `…_DAY_USD`             | in code                      | USD hard ceilings of runtime changes; set per deployment                                                     |
+| `OT_RC_FX_USD_BOB_FALLBACK`                               | in code                      | USD→account rate until a stored rate exists                                                                  |
+| `OT_RC_FX_MIN`, `OT_RC_FX_MAX`                            | in code                      | absolute bounds (also with `force`)                                                                          |
+| `OT_RC_LIMITS_ADMIN_TOKEN`                                | —                            | ≥ 32 chars, ≠ release token; unset → §13 endpoints 404                                                       |
+| `OT_RC_LIMITS_RATE_PER_MINUTE`                            | `10`                         | per client IP, before auth                                                                                   |
+| `OT_RC_LOW_BALANCE`                                       | derived                      | account currency; see §6                                                                                     |
+| `OT_BUSINESS_HOURS_WEEKDAY`, `OT_BUSINESS_HOURS_SATURDAY` | `08:00-18:00`, `08:00-16:00` | `closed` allowed for Saturday                                                                                |
+| `OT_FINANCE_ALERT_EMAIL`                                  | —                            | e.g. `finanzas@example.com`; unset → e-mails skipped                                                         |
+| `OT_GROKBOT_FINANCE_WEBHOOK_URL`, `…_SECRET`              | —                            | set together; secret ≥ 32 chars                                                                              |
+| `OT_FINANCE_RELEASE_TOKEN`                                | —                            | ≥ 32 chars; unset → endpoint 404                                                                             |
+| `OT_FINANCE_RELEASE_RATE_PER_MINUTE`                      | `6`                          | per client IP                                                                                                |
 
 With `OT_RC_ENABLED=true` and no credentials outside production, the in-memory fake client (balance 0) is
 used with a warning, so every order is pending_balance and nothing is bought.
@@ -379,8 +381,8 @@ fixed IP: `OT_RC_PROXY_URL=http://user:pass@host:3128` (secret).
 ## 10. reseller provider API (to verify before enabling)
 
 - `GET {base}/api/billing/reseller-balance.json?auth-userid=…&api-key=…&reseller-id=…` (**confirmed live**;
-  `reseller-id` is required, same value as `auth-userid`) → `{"sellingcurrencysymbol":"BOB",
-"sellingcurrencybalance":123.45,"sellingcurrencylockedbalance":0.0}`. Available = balance − locked, clamped at
+  `reseller-id` is required, same value as `auth-userid`) → `{"sellingcurrencysymbol":"<currency>",
+"sellingcurrencybalance":<number>,"sellingcurrencylockedbalance":<number>}`. Available = balance − locked, clamped at
   0, computed in exact 1e-6 units and rounded DOWN to the centavo; all three fields are required (anything else
   fails closed). The currency is compared with `OT_RC_ACCOUNT_CURRENCY` (`rc_currency_mismatch`). The
   credentials travel in the query string (as documented by RC): URLs and query strings are never logged (logs
@@ -422,7 +424,7 @@ fixed IP: `OT_RC_PROXY_URL=http://user:pass@host:3128` (secret).
 - The add-order response format is unverified (see §10); the balance read is confirmed.
 - No RC endpoint is called to switch auto-renew off after the fact (no verified documented form): humans do it
   in the RC panel (§14).
-- The cost table and RC's internal USD→BOB rate (≈ 11.00) can drift from the BCB rate used for the caps: the
+- The cost table and RC's internal USD→BOB rate can drift from the BCB rate used for the caps: the
   caps are a USD spend brake converted at the official rate, not a statement of RC's prices. Admin/customer account setup at RC, the IP allow-list and
   running the forward proxy itself are out of scope; the proxy must not log request lines or bodies.
 - One RC customer id for every order (`OT_RC_CUSTOMER_ID`); per-customer RC accounts are not modelled.
@@ -437,7 +439,7 @@ fixed IP: `OT_RC_PROXY_URL=http://user:pass@host:3128` (secret).
 
 The caps are business policy in **USD**; the RC wallet is in **BOB**. The stored USD/BOB rate (official BCB
 rate, updated once per business day by the CEO agent — runbook
-[docs/runbooks/cambiar-limites-rc.md](runbooks/cambiar-limites-rc.md)) converts them at every check.
+[docs/runbooks/cambiar-limites-rc.en.md](runbooks/cambiar-limites-rc.en.md)) converts them at every check.
 
 **Effective values.** Caps: the `rc_limits` row if present (an expired temporary raise reads as its permanent
 values), else `OT_RC_MAX_ORDER_USD` / `_DAY_USD`; clamped to `OT_RC_LIMITS_CEILING_*` (logged
@@ -462,21 +464,23 @@ also 404 when the account currency is USD). `Authorization: Bearer <OT_RC_LIMITS
 own: the release token is refused here (401) and this token is refused by `/admin/rc/release-pending`; config
 refuses equal values. Constant-time compare; per-IP rate limit **before** authentication
 (`OT_RC_LIMITS_RATE_PER_MINUTE`, default 10, shared by both routes); bodies strict JSON ≤ 2 KB; the token is
-never echoed or logged. Errors: `{ "error": "<code>", "message": "…" }` — 400 validation (`invalid_body` lists
-field names only), 401 `unauthenticated`, 404 `not_found` / `fx_not_applicable`, 409 `request_id_conflict` /
-`fx_change_too_large`, 413 `payload_too_large`, 429 `rate_limited`.
+never echoed or logged. Errors: `{ "error": "<code>", "message": "…" }` — 400 validation (`invalid_json`;
+`invalid_body` with `fields` listing field names and issue codes only, never values), 401 `unauthenticated`,
+404 `not_found` (the CLI reports `fx_not_applicable` when the account currency is USD), 405
+`method_not_allowed`, 409 `request_id_conflict` / `fx_change_too_large`, 413 `payload_too_large`, 429
+`rate_limited`.
 
 `GET /admin/rc/limits` →
 
 ```json
 {
   "currency": "BOB",
-  "limits": { "currency": "USD", "max_order_usd": "100.00", "max_day_usd": "400.00", "source": "env_default | db",
+  "limits": { "currency": "USD", "max_order_usd": "<order-cap-usd>", "max_day_usd": "<day-cap-usd>", "source": "env_default | db",
               "effective_until": null, "reverts_to": null, "clamped_to_ceiling": false },
-  "fx": { "pair": "USD/BOB", "rate": "10.00", "source": "db | env_fallback", "source_url": "https://www.bcb.gob.bo/",
-          "rate_date": "2026-12-10", "updated_at": "ISO", "age_hours": 3, "stale": false },
-  "caps": { "currency": "BOB", "order_cap_account_currency": "400.00", "day_cap_account_currency": "4000.00" },
-  "ceilings": { "currency": "USD", "max_order_usd": "900.00", "max_day_usd": "1900.00" },
+  "fx": { "pair": "USD/BOB", "rate": "<rate>", "source": "db | env_fallback", "source_url": "https://www.bcb.gob.bo/",
+          "rate_date": "YYYY-MM-DD", "updated_at": "ISO", "age_hours": 3, "stale": false },
+  "caps": { "currency": "BOB", "order_cap_account_currency": "<order-cap-bob>", "day_cap_account_currency": "<day-cap-bob>" },
+  "ceilings": { "currency": "USD", "max_order_usd": "<order-ceiling-usd>", "max_day_usd": "<day-ceiling-usd>" },
   "audit": [ { "id": "…", "request_id": "…", "kind": "limits", "old_value": {…}, "new_value": {…}, "forced": false,
                "effective_until": null, "requested_by": "…", "reason": "…", "actor": "admin_endpoint", "created_at": "ISO" } ]
 }
@@ -487,12 +491,12 @@ no exponent):
 
 ```json
 {
-  "max_order_usd": "350.00",
-  "max_day_usd": 400,
-  "effective_until": "2026-12-12T22:00:00-04:00",
+  "max_order_usd": "<new-order-cap-usd>",
+  "max_day_usd": "<day-cap-usd>",
+  "effective_until": "YYYY-MM-DDT22:00:00-04:00",
   "reason": "…",
-  "requested_by": "Owner via OliveraTech CEO",
-  "request_id": "lim-2026-12-10-1",
+  "requested_by": "<owner> via CEO agent",
+  "request_id": "lim-YYYY-MM-DD-1",
   "dry_run": true
 }
 ```
@@ -513,13 +517,18 @@ reverts automatically to the previous permanent values on the first read after i
   "audit_id": "rcadm_… | null",
   "currency": "USD",
   "old": {
-    "max_order_usd": "100.00",
-    "max_day_usd": "400.00",
+    "max_order_usd": "<order-cap-usd>",
+    "max_day_usd": "<day-cap-usd>",
     "effective_until": null,
     "source": "env_default"
   },
-  "new": { "max_order_usd": "350.00", "max_day_usd": "400.00", "effective_until": null },
-  "effective_caps": { "currency": "BOB", "fx_rate": "10.00", "order_cap": "3500.00", "day_cap": "4000.00" }
+  "new": { "max_order_usd": "<new-order-cap-usd>", "max_day_usd": "<day-cap-usd>", "effective_until": null },
+  "effective_caps": {
+    "currency": "BOB",
+    "fx_rate": "<rate>",
+    "order_cap": "<order-cap-bob>",
+    "day_cap": "<day-cap-bob>"
+  }
 }
 ```
 
@@ -531,12 +540,12 @@ stale_after_hours (72), max_change_pct (10), bounds {min, max}, fallback_rate, e
 ```json
 {
   "currency_pair": "USD/BOB",
-  "rate": "10.00",
+  "rate": "<rate>",
   "source_url": "https://www.bcb.gob.bo/…",
-  "rate_date": "2026-12-10",
-  "requested_by": "OliveraTech CEO (actualización diaria pre-autorizada)",
-  "reason": "Tipo de cambio oficial BCB del día",
-  "request_id": "fx-2026-12-10",
+  "rate_date": "YYYY-MM-DD",
+  "requested_by": "CEO agent (pre-authorized daily update)",
+  "reason": "BCB official rate of the day",
+  "request_id": "fx-YYYY-MM-DD",
   "dry_run": false,
   "force": false
 }
@@ -551,22 +560,23 @@ fallback) → 409 `fx_change_too_large` unless `force: true` **and** a reason of
 audit_id, pair, old {rate, source, source_url, rate_date}, new {rate, source_url, rate_date}, change_pct,
 forced, effective_caps`.
 
-CLIs (board credential, same service, audit `actor = cli`): `pnpm rc:limits get | set --order 300 --day 1000
---reason "…" --requested-by "…" [--until ISO] [--dry-run] [--request-id X]` and `pnpm rc:fx get | set --rate
-10.00 --source-url https://… --rate-date YYYY-MM-DD --reason "…" --requested-by "…" [--force] [--dry-run]
-[--request-id X]`.
+CLIs (board credential, same service, audit `actor = cli`): `pnpm rc:limits get | set [--order <usd>]
+[--day <usd>] --reason "…" --requested-by "…" [--until ISO] [--dry-run] [--request-id X]` (at least one of
+`--order` / `--day`) and `pnpm rc:fx get | set --rate <rate> --source-url https://… --rate-date YYYY-MM-DD
+--reason "…" --requested-by "…" [--pair USD/BOB] [--force] [--dry-run] [--request-id X]`. Unknown or repeated
+flags are refused.
 
 ### Audit (`rc_admin_audit`, migration 009)
 
 One append-only table for both kinds (UPDATE/DELETE/TRUNCATE rejected by trigger): `id`, `seq`, `request_id`
 UNIQUE, `kind` (`limits | fx_rate | limits_revert_expired`), `old_value` / `new_value` jsonb (caps:
-`{"currency":"USD","max_order_usd":"100.00","max_day_usd":"400.00","effective_until":null,…}`; FX:
-`{"pair":"USD/BOB","rate":"10.00","source_url":…,"rate_date":…}`), `forced`, `effective_until`,
+`{"currency":"USD","max_order_usd":"<usd>","max_day_usd":"<usd>","effective_until":null,…}`; FX:
+`{"pair":"USD/BOB","rate":"<rate>","source_url":…,"rate_date":…}`), `forced`, `effective_until`,
 `requested_by` (≤ 120), `reason` (≤ 500, required), `actor` (`admin_endpoint | cli | migration | system`),
 `request_hash` (sha256 of the normalized request, replay detection), `created_at`. Dry runs are never stored.
 `rc_limits` (single row, USD minor, CHECK order ≤ day, previous permanent values while temporary) and
-`rc_fx_rate` (one row per pair, `numeric(12,6)`) point to the audit row of their last change. 009 seeds
-`USD/BOB = 10.00` (Banco Central de Bolivia, `https://www.bcb.gob.bo/`, rate date 2026-12-10) with its audit row
+`rc_fx_rate` (one row per pair, `numeric(12,6)`) point to the audit row of their last change. 009 seeds an
+initial `USD/BOB` rate (Banco Central de Bolivia, `https://www.bcb.gob.bo/`) with its audit row
 (`requested_by=seed`, `reason=initial BCB rate`, `actor=migration`), idempotently.
 
 **Rollback**: POST the previous values (they are in `GET` → `audit[].old_value`), or use `effective_until` for
@@ -578,7 +588,7 @@ RC auto-renews Workspace orders by default, drawing on our wallet before expiry 
 3 months, 30 days before otherwise). That would buy without a paid order. Therefore **every RC order call
 sends `auto-renew=false`** (tested on the request body; the gapps `add.json` call is the only order-creating
 or modifying call the adapter makes). If an RC answer reports the auto-renew state (`autorenew`, `auto-renew`,
-`isautorenew`, any case) and it is not clearly false, it is treated as ON: the order stays active (it was paid
+`isautorenew`, `auto_renew`, any case) and it is not clearly false, it is treated as ON: the order stays active (it was paid
 and bought), an `escalation` board task with reason `rc_autorenew_on` is recorded per order in the provisioning
 transaction, and finance gets an e-mail + `rc.order.autorenew_on` webhook (≤ 1 per 12 h). The system does not
 call any RC endpoint to change the setting (none with a verified, documented form): humans switch it off in the
