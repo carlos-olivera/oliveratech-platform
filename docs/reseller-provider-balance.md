@@ -115,7 +115,7 @@ social):
 "Sin factura" orders (NIT and razón social left blank: no invoice is issued) drop the invoice sentence:
 
 > Tu licencia se activa dentro de las 2 horas hábiles siguientes al pago (lunes a viernes y sábados hasta las
-> 16:00). ¿Querés continuar?
+> 16:00). ¿Deseas continuar?
 
 Outside business hours "dentro de las 2 horas hábiles siguientes al pago" becomes "el próximo día hábil antes
 de las 10:00" (both variants). The invoice sentence follows the same rule as invoicing at payment

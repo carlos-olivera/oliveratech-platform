@@ -31,16 +31,16 @@ import {
 // still owed, so the notice carries the invoice sentence. The "sin factura" variant: rc-invoicing.test.ts.
 const NOTICE_HOURS =
   'Tu licencia se activa dentro de las 2 horas hábiles siguientes al pago (lunes a viernes y sábados hasta las ' +
-  '16:00). Tu factura está siendo emitida, te llega por correo apenas la emita nuestro proveedor. ¿Querés continuar?';
+  '16:00). Tu factura está siendo emitida, te llega por correo apenas la emita nuestro proveedor. ¿Deseas continuar?';
 const NOTICE_NEXT_DAY =
   'Tu licencia se activa el próximo día hábil antes de las 10:00 (lunes a viernes y sábados hasta las 16:00). ' +
-  'Tu factura está siendo emitida, te llega por correo apenas la emita nuestro proveedor. ¿Querés continuar?';
+  'Tu factura está siendo emitida, te llega por correo apenas la emita nuestro proveedor. ¿Deseas continuar?';
 const NOTICE_HOURS_SIN_FACTURA =
   'Tu licencia se activa dentro de las 2 horas hábiles siguientes al pago (lunes a viernes y sábados hasta las ' +
-  '16:00). ¿Querés continuar?';
+  '16:00). ¿Deseas continuar?';
 const NOTICE_NEXT_DAY_SIN_FACTURA =
   'Tu licencia se activa el próximo día hábil antes de las 10:00 (lunes a viernes y sábados hasta las 16:00). ' +
-  '¿Querés continuar?';
+  '¿Deseas continuar?';
 
 let seq = 0;
 async function newQuote(
