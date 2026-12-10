@@ -252,7 +252,7 @@ describe('RcLimitsService: caps (USD) converted with the stored FX rate', () => 
       await rejects(l.setLimits({ ...base, orderUsd: v }), 'invalid_amount', 400);
     await rejects(l.setLimits({ ...base }), 'amount_required');
     await rejects(l.setLimits({ ...base, orderUsd: '500' }), 'order_exceeds_day'); // merged with day 400
-    await rejects(l.setLimits({ ...base, orderUsd: '900.01', dayUsd: '1000' }), 'above_ceiling');
+    await rejects(l.setLimits({ ...base, orderUsd: '900.01', dayUsd: '1100' }), 'above_ceiling');
     await rejects(l.setLimits({ ...base, dayUsd: '1900.01' }), 'above_ceiling');
     await rejects(l.setLimits({ ...base, orderUsd: '100', dayUsd: '400' }), 'no_change');
     await rejects(
@@ -291,14 +291,14 @@ describe('RcLimitsService: caps (USD) converted with the stored FX rate', () => 
     const rc = rcOf(h);
     await rc.limits.setLimits({ orderUsd: '150', ...who, actor: 'cli' });
     const t = await rc.limits.setLimits({
-      orderUsd: '300',
+      orderUsd: '250',
       dayUsd: '800',
       effectiveUntil: '2026-03-10T14:00:00.000Z',
       ...who,
       actor: 'cli',
     });
     expect(t.new).toEqual({
-      max_order_usd: '300.00',
+      max_order_usd: '250.00',
       max_day_usd: '800.00',
       effective_until: '2026-03-10T14:00:00.000Z',
     });
