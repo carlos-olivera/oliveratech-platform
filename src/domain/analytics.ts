@@ -195,6 +195,8 @@ export const ANALYTICS_EVENT_SCHEMAS = {
   }),
   invoice_issued: z.strictObject({ product_type: slug }),
   invoice_failed: z.strictObject({ product_type: slug, reason: z.enum(INVOICE_FAILURE_REASONS) }),
+  /** Paid order recorded "sin factura" (the customer left NIT and razón social blank): no invoice. */
+  invoice_not_requested: z.strictObject({ product_type: slug }),
   voice_minutes: z.strictObject({
     // One decimal, bounded (a call is capped far below 10 h).
     minutes: z

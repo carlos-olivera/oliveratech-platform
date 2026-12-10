@@ -95,11 +95,19 @@ function friendly(code: string): { status: number; text: string } {
     case 'policy_not_available':
       return { status: 409, text: 'No podemos cotizar esta renovación en línea. Solicita ayuda al equipo.' };
     case 'datos_facturacion_faltantes':
-      return { status: 400, text: 'Completa los datos de facturación: NIT o CI y razón social.' };
+      return {
+        status: 400,
+        text: 'Completa los datos de facturación: NIT o CI y razón social (o déjalos ambos en blanco: entonces no emitimos factura).',
+      };
+    case 'datos_facturacion_incompletos':
+      return {
+        status: 400,
+        text: 'Indica NIT o CI y también la razón social, o deja ambos en blanco. Si no nos das NIT y razón social, no emitimos factura.',
+      };
     case 'datos_facturacion_invalidos':
       return {
         status: 400,
-        text: 'Revisa los datos de facturación (tipo y número de documento, razón social y correo). Una factura por más de Bs 1.000 debe llevar nombre y documento.',
+        text: 'Revisa los datos de facturación (tipo y número de documento, razón social y correo).',
       };
     case 'datos_facturacion_nit_invalido':
       return {
@@ -258,6 +266,7 @@ export function createPortalHandler(deps: { services: Services; logger: Logger }
             terms: accounts.allowedTerms(s.productType, s.productSku),
           })),
         invoices: ov.invoices,
+        sinFacturaOrderIds: ov.sinFacturaOrderIds,
         contacts: ov.contacts,
         cases: ov.cases.map((c) => ({
           id: c.id,
@@ -555,15 +564,14 @@ export function createPortalHandler(deps: { services: Services; logger: Logger }
         return renderQuote(res, p, quoteId, 'Para continuar debes aceptar las condiciones.', 400);
       const field = (k: string, max: number) => (form.get(k) ?? '').slice(0, max).trim() || null;
       const docType = field('doc_type', 3);
-      const anonymous = form.get('anonymous') === 'yes';
-      // Billing data only when the form carried it (number + name, or the anonymous choice).
-      const hasBilling = anonymous || !!field('doc_number', 30) || !!field('legal_name', 200);
+      // The billing fieldset was shown (with the "sin factura" notice): blank NIT/CI and razón social is
+      // then the customer's explicit choice of no invoice. Without the fieldset nothing is recorded here.
+      const billingForm = form.get('billing_form') === '1';
       const r = await accounts.acceptAndCharge({
         customerId: p.customer.id,
         quoteId,
-        billing: hasBilling
+        billing: billingForm
           ? {
-              anonymous,
               documentType:
                 docType && ['NIT', 'CI', 'CEX', 'PAS', 'OD'].includes(docType)
                   ? (docType as 'NIT' | 'CI' | 'CEX' | 'PAS' | 'OD')
@@ -572,6 +580,7 @@ export function createPortalHandler(deps: { services: Services; logger: Logger }
               complement: field('complement', 5),
               legalName: field('legal_name', 200),
               invoiceEmail: field('invoice_email', 254),
+              invoiceRequested: !!(field('doc_number', 30) || field('legal_name', 200)),
             }
           : null,
       });

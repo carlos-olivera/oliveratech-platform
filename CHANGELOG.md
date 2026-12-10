@@ -33,16 +33,24 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   through Resend Inbound. Everything is off by default (`INVOICING_ENABLED`, `INVOICING_PROVIDER=none`,
   `INVOICE_INBOUND_ENABLED=false`).
 - Migration `007_siat_invoicing.sql` (on top of `006_invoice_billing_identity.sql`) (additive):
-  `billing_identities` (per order), `invoice_jobs` (transactional outbox, one per paid charge, unique `OT-FAC`
+  `billing_identities` (per order; `invoice_requested` false = "sin factura"), `invoice_jobs` (transactional outbox, one per paid charge, unique `OT-FAC`
   reference, Message-IDs, SLA deadline, re-issues as new sequences), `fiscal_documents` (PDF `bytea`, sha256,
   content check, append-only), `inbound_emails` (provider replies, metadata only), `email_webhook_events` (replay
-  protection), SIAT columns on `invoices` (the 005 number/CUF check is widened for job + PDF rows),
-  `outbox.invoice_job_id`.
+  protection), `invoice_smoke_jobs` (board smoke tests; `fiscal_documents.is_test`, `inbound_emails.smoke_job_id`),
+  SIAT columns on `invoices` (the 005 number/CUF check is widened for job + PDF rows), `outbox.invoice_job_id`.
 - Billing identity before the QR: MCP `get_billing_details` / `set_billing_details` (attention, web_attention,
-  sales; customer-scoped in Mi cuenta conversations); SIN nominativity rules (identified buyer above Bs 1.000,
-  `S/N` + `0` only on request below it, `99001`, never `99002/99003`); `issue_charge` refuses with
-  `datos_facturacion_faltantes`; optional NIT verification with a board-approved exception code; locked after the
-  QR (opens a case). Mi cuenta renewal form asks for it (prefilled from the customer record).
+  sales; customer-scoped in Mi cuenta conversations); `99001` for unregistered foreign buyers, never
+  `99002/99003`; `issue_charge` refuses with `datos_facturacion_faltantes` until the choice is recorded; optional
+  NIT verification with a board-approved exception code; locked after the QR (opens a case). Mi cuenta renewal
+  form asks for it (prefilled from the customer record).
+- **"Sin factura" (owner rule): "Si no nos das NIT y razón social, no emitimos factura."** NIT/CI and razón
+  social are both optional; both blank with the explicit choice (`set_billing_details invoice_requested=false`,
+  or the portal billing fieldset submitted blank) records "sin factura": at payment `enqueueInvoice` returns
+  `not_requested` (no job, no `invoice_due` task, nothing sent), analytics `invoice_not_requested`, Mi cuenta
+  shows "Sin factura (no se proporcionó NIT ni razón social)", `get_order` returns `invoice_choice`, board
+  `invoice-jobs` lists such orders. Only one of the two → `datos_facturacion_incompletos`. Orders without any
+  billing identity keep the job / human task. Board `invoice-request-late` invoices a "sin factura" order
+  later after a human completes the identity. The `S/N` + `0` consumidor-final path (≤ Bs 1.000) was removed.
 - `InvoiceIssuanceService`: plain-text request e-mail (exact, golden-tested format; product code per SKU —
   `GWS-START-ANUAL`, `GWS-STD-ANUAL`, `GWS-PLUS-ANUAL`, `GWS-ENT-ANUAL` for 12-month terms, overridable with
   `INVOICE_PRODUCT_CODES_JSON`; amounts from the paid charge and quote snapshot that must reconcile to the
@@ -52,7 +60,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `provider_sla_exceeded` task and no automatic resend; `needs_review` with reason-coded `invoice_due` tasks.
 - Trigger at confirmed payment, not activation: `enqueueInvoiceInTx` (used inside the payment transaction) and
   `services.invoicing.enqueueInvoice(orderId)` (entry point for other flows, e.g. the wholesaler-balance flow) —
-  one code path, idempotent (`enqueued | already_enqueued | human_task | already_invoiced | no_paid_charge`),
+  one code path, idempotent (`enqueued | already_enqueued | human_task | not_requested | already_invoiced |
+no_paid_charge`),
   verified paid charge required, independent of fulfillment; held/late payments are invoiced too.
 - `InvoiceInboundService` and `POST /webhooks/email/resend`: Svix signature (±5 min, replay-safe, async), Resend
   Inbound fetch with an SSRF-guarded, size-capped attachment download, sender allow-list plus DMARC or aligned DKIM,
@@ -69,8 +78,15 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   price entry they stay non-quotable.
 - Board CLI: `invoice-jobs`, `invoice-run`, `invoice-retry`, `invoice-resend`, `invoice-void` (ANULACION e-mail
   with the PDF, open case, 5th business day window), `invoice-void-confirm`, `invoice-reissue`,
-  `invoice-add-users`, `invoice-inbound`, `invoice-accept-inbound`, `invoice-nit-exception`, `invoice-health`.
-  Forbidden capabilities `invoice:issue`, `invoice:void`. Docs: `docs/siat-invoicing.md`.
+  `invoice-add-users`, `invoice-inbound`, `invoice-accept-inbound`, `invoice-nit-exception`, `invoice-health`,
+  `invoice-request-late`. Forbidden capabilities `invoice:issue`, `invoice:void`. Docs: `docs/siat-invoicing.md`.
+- Production smoke test without a charge: `pnpm board invoice-smoke-test --customer-email <addr>` sends a
+  `PRUEBA` request (subject `PRUEBA - …`, first line `PRUEBA: no emitir factura`, `TEST-SMOKE` × 1 at Bs 1,00,
+  buyer `PRUEBA`) to `INVOICE_PROVIDER_EMAIL` through the real e-mail adapter; the reply passes the same inbound
+  checks (content check skipped), the PDF is stored as a test and e-mailed only to the given address; no
+  invoices row, no order or customer change. `pnpm board invoice-smoke-status --job <id>`. Works with
+  `INVOICING_ENABLED=false`: `INVOICE_ISSUER_CONFIG_JSON` is now required only when `INVOICING_ENABLED=true`
+  (no longer for `INVOICING_PROVIDER=email`).
 
 ### Changed
 

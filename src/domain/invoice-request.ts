@@ -1,13 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import {
-  ANONYMOUS_DOCUMENT_NUMBER,
-  ANONYMOUS_DOCUMENT_TYPE,
-  ANONYMOUS_LEGAL_NAME,
-  documentTypeName,
-  type SiatDocumentType,
-  SIAT_DOCUMENT_TYPES,
-  VOID_REASONS,
-} from './invoicing.js';
+import { documentTypeName, type SiatDocumentType, SIAT_DOCUMENT_TYPES, VOID_REASONS } from './invoicing.js';
 
 /**
  * The invoice request e-mail sent to the invoicing provider (docs/siat-invoicing.md §3): reference,
@@ -186,7 +178,6 @@ export interface InvoiceRequestBuyer {
   documentNumber: string;
   complement: string | null;
   legalName: string;
-  anonymous: boolean;
 }
 
 export interface InvoiceRequest {
@@ -201,12 +192,6 @@ export interface InvoiceRequest {
 }
 
 function buyerLines(b: InvoiceRequestBuyer): string[] {
-  if (b.anonymous)
-    return [
-      `Tipo de documento: ${documentTypeName(ANONYMOUS_DOCUMENT_TYPE)}`,
-      `Número de documento: ${ANONYMOUS_DOCUMENT_NUMBER}`,
-      `Razón social: ${ANONYMOUS_LEGAL_NAME}`,
-    ];
   return [
     `Tipo de documento: ${documentTypeName(b.documentType)}`,
     `Número de documento: ${b.documentNumber}`,
@@ -221,11 +206,12 @@ const oneLine = (s: string) => s.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim();
 
 /**
  * Request e-mail (exact format, golden-tested). A REENVÍO keeps the same reference and says so in the
- * subject and the first line, so the provider never issues twice.
+ * subject and the first line, so the provider never issues twice. A smoke test (`test`, board only) is
+ * marked `PRUEBA` in the subject and the first line: the provider must not issue a real invoice.
  */
 export function invoiceRequestEmail(
   r: InvoiceRequest,
-  o: { resend: boolean },
+  o: { resend: boolean; test?: boolean },
 ): { subject: string; text: string } {
   if (!PROVIDER_REFERENCE_RE.test(r.reference)) throw new RangeError('invalid reference');
   const sum = r.lines.reduce((n, l) => n + l.subtotalMinor, 0);
@@ -239,6 +225,7 @@ export function invoiceRequestEmail(
     '',
   ]);
   const lines = [
+    ...(o.test ? [SMOKE_FIRST_LINE, ''] : []),
     ...(o.resend ? ['REENVÍO (misma solicitud, no emitir dos veces)', ''] : []),
     'Solicitud de factura',
     '',
@@ -253,8 +240,35 @@ export function invoiceRequestEmail(
     'Gracias.',
     oneLine(r.signature),
   ];
-  const subject = `${o.resend ? 'REENVÍO - ' : ''}Solicitud de factura ${r.reference}`;
+  const subject = `${o.test ? SMOKE_SUBJECT_PREFIX : ''}${o.resend ? 'REENVÍO - ' : ''}Solicitud de factura ${r.reference}`;
   return { subject, text: `${lines.join('\n')}\n` };
+}
+
+// ---------------------------------------------------------------- smoke test (board only)
+
+/** Marks of a smoke-test request (docs/siat-invoicing.md §16): never a real invoice. */
+export const SMOKE_SUBJECT_PREFIX = 'PRUEBA - ';
+export const SMOKE_FIRST_LINE = 'PRUEBA: no emitir factura';
+/** Synthetic line and buyer of the smoke test: Bs 1,00, no customer data. */
+export const SMOKE_PRODUCT_CODE = 'TEST-SMOKE';
+export const SMOKE_BUYER: InvoiceRequestBuyer = {
+  documentType: SIAT_DOCUMENT_TYPES.CI,
+  documentNumber: '0000000',
+  complement: null,
+  legalName: 'PRUEBA',
+};
+
+/** The smoke-test request: one `TEST-SMOKE` line (1 × Bs 1,00), buyer `PRUEBA`, no customer e-mail. */
+export function smokeRequest(reference: string, signature: string): InvoiceRequest {
+  const line = { productCode: SMOKE_PRODUCT_CODE, quantity: 1, unitPriceMinor: 100, subtotalMinor: 100 };
+  return {
+    reference,
+    lines: [line],
+    totalMinor: 100,
+    buyer: SMOKE_BUYER,
+    customerEmail: null,
+    signature,
+  };
 }
 
 /** ANULACION request (the original PDF travels as an attachment). */

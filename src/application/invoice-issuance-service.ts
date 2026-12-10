@@ -17,6 +17,7 @@ import {
   type InvoiceJob,
   type InvoiceJobStatus,
   isLiveJob,
+  isSinFactura,
   issuerDisplayName,
   newInvoiceJob,
   type PdfContentCheck,
@@ -26,6 +27,7 @@ import {
 } from '../domain/invoicing.js';
 import type { OutboxMessage } from '../domain/model.js';
 import { formatMoney } from '../domain/money.js';
+import { PAID_OR_LATER } from '../domain/order/state-machine.js';
 import { boliviaDay } from '../domain/time.js';
 import type { SubmitResult } from '../ports/invoicing.js';
 import type { InvoiceJobPatch, Repos } from '../ports/repositories.js';
@@ -204,6 +206,9 @@ export class InvoiceIssuanceService {
     if (!quote) return { ok: false, reason: 'quote_missing' };
     const buyer = await repos.billingIdentities.get(job.orderId);
     if (!buyer) return { ok: false, reason: 'billing_identity_missing' };
+    // Defence in depth: "sin factura" never produces a request (enqueue does not create a job for it).
+    if (!buyer.invoiceRequested || buyer.documentType === null || !buyer.documentNumber || !buyer.legalName)
+      return { ok: false, reason: 'invoice_not_requested' };
     const lines =
       job.addUsersQuantity !== null
         ? addUsersRequestLines(s.addUsersProductCode, job.addUsersQuantity, charge)
@@ -220,7 +225,6 @@ export class InvoiceIssuanceService {
           documentNumber: buyer.documentNumber,
           complement: buyer.complement,
           legalName: buyer.legalName,
-          anonymous: buyer.anonymous,
         },
         customerEmail: await this.messaging.invoiceRecipient(job.orderId),
         signature: issuerDisplayName(s.issuer),
@@ -237,6 +241,9 @@ export class InvoiceIssuanceService {
       return { reference: job.providerReference, messageId: job.requestMessageId };
     for (let i = 0; i < REFERENCE_ATTEMPTS; i++) {
       const reference = job.providerReference ?? newProviderReference();
+      // References are shared with board smoke tests (another table): never reuse one of theirs.
+      if (!job.providerReference && (await this.ctx.repos.invoiceSmokeJobs.getByReference(reference)))
+        continue;
       const messageId = providerMessageId(reference, this.settings.messageIdDomain);
       try {
         const ok = await this.ctx.repos.invoiceJobs.patchLeased(job.id, token, {
@@ -1073,6 +1080,11 @@ export class InvoiceIssuanceService {
     const manual = await repos.invoices.getByChargeKind(charge.id, 'invoice');
     if (manual && !manual.jobId && !manual.voidedAt)
       throw new DomainError('conflict', 'A manually recorded invoice exists for this charge');
+    if (!input.billing && isSinFactura(await repos.billingIdentities.get(order.id)))
+      throw new DomainError(
+        'conflict',
+        'The order is recorded "sin factura": use invoice-request-late (or pass the billing identity)',
+      );
     if (input.billing) await this.billing.boardReplace(order.id, input.billing, input.boardActor);
     const now = clock.now();
     const seq = jobs.reduce((m, j) => Math.max(m, j.seq), -1) + 1;
@@ -1116,6 +1128,11 @@ export class InvoiceIssuanceService {
       throw new DomainError('invalid_input', 'The amount does not divide into an exact unit price per user');
     const manual = await repos.invoices.getByChargeKind(charge.id, 'invoice');
     if (manual) throw new DomainError('conflict', 'An invoice is already recorded for this charge');
+    if (isSinFactura(await repos.billingIdentities.get(charge.orderId)))
+      throw new DomainError(
+        'conflict',
+        'The order is recorded "sin factura": use invoice-request-late first',
+      );
     const jobs = await repos.invoiceJobs.listForCharge(charge.id);
     if (jobs.some((j) => j.sentAt !== null || j.status === 'validated'))
       throw new DomainError('conflict', 'A request for this charge was already sent to the provider');
@@ -1190,6 +1207,68 @@ export class InvoiceIssuanceService {
       this.kick();
     }
     return r;
+  }
+
+  /**
+   * Board `invoice-request-late`: the customer chose "sin factura" before the QR and asks for the invoice
+   * after paying. A human completes the billing identity (with an open case of the same customer) and the
+   * invoice starts through the normal entry point (`enqueueInvoice`: a job, or the human task when
+   * invoicing is off). Only for an order recorded "sin factura" that has no invoice job yet.
+   */
+  async requestLateInvoice(input: {
+    orderId: string;
+    caseId: string;
+    billing: BillingIdentityInput;
+    boardActor: string;
+  }) {
+    const { repos } = this.ctx;
+    const order = await repos.orders.get(input.orderId);
+    if (!order) throw notFound('Order', input.orderId);
+    await this.openCaseFor(input.caseId, order.leadId);
+    const charge = order.currentQuoteId ? await repos.charges.getByQuote(order.currentQuoteId) : null;
+    if (!charge || charge.status !== 'paid' || !charge.providerChargeId)
+      throw new DomainError('conflict', 'Order has no verified payment');
+    // The same verified-payment rule as enqueueInvoice, checked BEFORE the identity changes.
+    const payment = await repos.ledgerReader.findPaymentForCharge(charge.provider, charge.providerChargeId);
+    if (!payment || (await repos.ledgerReader.findReversalOf(payment.id)))
+      throw new DomainError('conflict', 'Order has no verified payment (missing or reversed)');
+    if ((await repos.invoiceJobs.listForCharge(charge.id)).length > 0)
+      throw new DomainError('conflict', 'The charge already has an invoice job');
+    const current = await repos.billingIdentities.get(order.id);
+    // A re-run after an interrupted late request (identity already completed by the board) is allowed.
+    const interrupted = current?.invoiceRequested === true && current.source === 'board';
+    if (!current || (current.invoiceRequested && !interrupted))
+      throw new DomainError(
+        'conflict',
+        'The order is not recorded "sin factura": its invoice already follows the normal path',
+      );
+    await this.billing.boardReplace(order.id, input.billing, input.boardActor);
+    await auditInvoice(this.ctx, {
+      event: 'late_request',
+      actor: input.boardActor,
+      role: 'board',
+      orderId: order.id,
+      chargeId: charge.id,
+    });
+    const r = await this.enqueueInvoice(order.id, input.boardActor);
+    return { orderId: order.id, ...r };
+  }
+
+  /** Board: paid orders recorded "sin factura" (ids only, no buyer data). */
+  async listNotRequested(limit = 100) {
+    const out = [];
+    for (const b of await this.ctx.repos.billingIdentities.listNotRequested(limit)) {
+      const order = await this.ctx.repos.orders.get(b.orderId);
+      if (!order || !PAID_OR_LATER.includes(order.state)) continue;
+      out.push({
+        orderId: b.orderId,
+        orderState: order?.state ?? null,
+        invoice: 'sin_factura' as const,
+        recordedAt: b.updatedAt.toISOString(),
+        source: b.source,
+      });
+    }
+    return out;
   }
 
   async health() {

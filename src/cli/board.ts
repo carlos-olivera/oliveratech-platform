@@ -58,12 +58,17 @@ import { parseCreateAgentArgs } from './create-agent-args.js';
  *   pnpm board invoice-void --job <jobId> --reason <1-4> --case <caseId>   # ANULACION e-mail, SIN window
  *   pnpm board invoice-void-confirm --job <jobId>            # after reading the provider's answer
  *   pnpm board invoice-reissue <chargeId> --case <caseId> [--doc-type NIT|CI|CEX|PAS|OD --doc-number <n>
- *        [--complement <c>] --legal-name "<razón social>" [--email <e-mail>] | --anonymous]
+ *        [--complement <c>] --legal-name "<razón social>" [--email <e-mail>]]
+ *   pnpm board invoice-request-late --order <orderId> --case <caseId> --doc-type NIT|CI|CEX|PAS|OD
+ *        --doc-number <n> [--complement <c>] --legal-name "<razón social>" [--email <e-mail>]
+ *        # a "sin factura" order whose customer asks for the invoice after paying
  *   pnpm board invoice-add-users --charge <chargeId> --quantity <n> --amount-bs <amount = the paid charge>
  *   pnpm board invoice-inbound [--status needs_review|…]     # received replies (no addresses/subjects)
  *   pnpm board invoice-accept-inbound --inbound <inboundId> --job <jobId>
  *   pnpm board invoice-nit-exception <orderId>              # human confirms the NIT → codigoExcepcion = 1
  *   pnpm board invoice-health
+ *   pnpm board invoice-smoke-test --customer-email <your test address>   # live round-trip, PRUEBA, Bs 1,00
+ *   pnpm board invoice-smoke-status --job <smokeJobId>
  */
 const HELP = `Usage: pnpm board <command> [args]
 Commands: approve-draft, reject-draft, list-drafts, list-tasks, resolve-task, resolve-case, release-order, cancel-order,
@@ -72,8 +77,8 @@ Commands: approve-draft, reject-draft, list-drafts, list-tasks, resolve-task, re
           renewal-reminders, accounts-sync, record-invoice, customer-set-billing, customer-contact-add,
           customer-contact-remove, subscription-apply-order, subscription-activate, subscription-cancel,
           invoice-jobs, invoice-run, invoice-retry, invoice-resend, invoice-void, invoice-void-confirm,
-          invoice-reissue, invoice-add-users, invoice-inbound, invoice-accept-inbound, invoice-nit-exception,
-          invoice-health
+          invoice-reissue, invoice-request-late, invoice-add-users, invoice-inbound, invoice-accept-inbound,
+          invoice-nit-exception, invoice-health, invoice-smoke-test, invoice-smoke-status
 Erasure of a customer: cancel at reseller provider first, then subscription-cancel each subscription, then
           erase-subject (it defers and opens/reuses the erasure case while any subscription is not cancelled).
 Roles for create-agent: attention, web_attention (ElevenLabs web agent), sales, support, marketing,
@@ -111,6 +116,20 @@ runCli(async () => {
     const v = flag(name);
     if (!v || v.startsWith('--')) throw new Error(`Missing --${name} <value>`);
     return v;
+  };
+  /** A complete billing identity from `--doc-type --doc-number [--complement] --legal-name [--email]`. */
+  const billingFlags = () => {
+    const docType = requiredFlag('doc-type');
+    if (!['NIT', 'CI', 'CEX', 'PAS', 'OD'].includes(docType))
+      throw new Error('--doc-type must be NIT, CI, CEX, PAS or OD');
+    return {
+      documentType: docType as 'NIT' | 'CI' | 'CEX' | 'PAS' | 'OD',
+      documentNumber: requiredFlag('doc-number'),
+      complement: flag('complement') ?? null,
+      legalName: requiredFlag('legal-name'),
+      invoiceEmail: flag('email') ?? null,
+      invoiceRequested: true,
+    };
   };
   const positional = (i: number, name: string) => {
     const v = args.filter((a, j) => !a.startsWith('--') && !args[j - 1]?.startsWith('--'))[i];
@@ -275,6 +294,8 @@ runCli(async () => {
         return print({
           metrics: await s.invoicing.metrics(),
           jobs: await s.invoicing.listJobs(status as InvoiceJobStatus | null),
+          // Paid orders recorded "sin factura" (no NIT nor razón social): no job, no task, by design.
+          sinFactura: status === null ? await s.invoicing.listNotRequested() : undefined,
         });
       }
       case 'invoice-run':
@@ -333,20 +354,7 @@ runCli(async () => {
         const caseId = flag('case');
         if (!caseId) throw new Error('--case <caseId> is required (open case of the customer)');
         const docType = flag('doc-type');
-        const anonymous = args.includes('--anonymous');
-        if (docType !== undefined && !['NIT', 'CI', 'CEX', 'PAS', 'OD'].includes(docType))
-          throw new Error('--doc-type must be NIT, CI, CEX, PAS or OD');
-        const billing =
-          docType || anonymous
-            ? {
-                anonymous,
-                documentType: (docType ?? null) as 'NIT' | 'CI' | 'CEX' | 'PAS' | 'OD' | null,
-                documentNumber: flag('doc-number') ?? null,
-                complement: flag('complement') ?? null,
-                legalName: flag('legal-name') ?? null,
-                invoiceEmail: flag('email') ?? null,
-              }
-            : null;
+        const billing = docType ? billingFlags() : null;
         const r = await s.invoicing.reissue({
           chargeId: positional(0, 'chargeId'),
           caseId,
@@ -355,6 +363,22 @@ runCli(async () => {
         });
         return print({ ...r, run: await s.invoicing.runOnce() });
       }
+      case 'invoice-request-late': {
+        const r = await s.invoicing.requestLateInvoice({
+          orderId: requiredFlag('order'),
+          caseId: requiredFlag('case'),
+          billing: billingFlags(),
+          boardActor: actor,
+        });
+        return print({ ...r, run: await s.invoicing.runOnce() });
+      }
+      case 'invoice-smoke-test':
+        // Prints the smoke job id, the reference and the Resend e-mail id only (never addresses).
+        return print(
+          await s.invoiceSmoke.create({ deliveryEmail: requiredFlag('customer-email'), boardActor: actor }),
+        );
+      case 'invoice-smoke-status':
+        return print(await s.invoiceSmoke.status(requiredFlag('job')));
       case 'invoice-nit-exception':
         return print(await s.billing.approveNitException(arg(0, 'orderId'), actor));
       case 'invoice-health':

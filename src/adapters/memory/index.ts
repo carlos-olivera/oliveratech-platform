@@ -18,7 +18,12 @@ import type {
 } from '../../domain/accounts.js';
 import { DomainError } from '../../domain/errors.js';
 import { normalizeMessageId, type InboundEmail } from '../../domain/inbound-email.js';
-import { type BillingIdentity, type InvoiceJob, isLiveJob } from '../../domain/invoicing.js';
+import {
+  type BillingIdentity,
+  type InvoiceJob,
+  type InvoiceSmokeJob,
+  isLiveJob,
+} from '../../domain/invoicing.js';
 import type { KbCandidate, KbChunk, KbDocument, KbSearchFilter } from '../../domain/kb/model.js';
 import { GENESIS_HASH, ledgerEntryHash } from '../../domain/ledger.js';
 import type {
@@ -319,9 +324,17 @@ export function createMemoryRepos(): MemoryRepos {
   const reminders = new Table<RenewalReminder>();
   const billing = new Table<BillingIdentity>();
   const jobs = new Table<InvoiceJob>();
+  const smokeJobs = new Table<InvoiceSmokeJob>();
   const inbound = new Table<InboundEmail>();
   const webhookDeliveries = new Map<string, Date>();
   const conflict = (what: string) => new DomainError('conflict', `Duplicate record (${what})`);
+  /** Same as the Postgres CHECK: a reply matches a real job or a smoke job, never both. */
+  const assertOneMatch = (x: InboundEmail | undefined, p: Partial<InboundEmail>) => {
+    const real = p.matchedJobId !== undefined ? p.matchedJobId : (x?.matchedJobId ?? null);
+    const smoke = p.smokeJobId !== undefined ? p.smokeJobId : (x?.smokeJobId ?? null);
+    if (real !== null && smoke !== null)
+      throw new Error('inbound_emails check: matched_job_id and smoke_job_id');
+  };
   const byCreated = <T extends { createdAt: Date; id: string }>(a: T, b: T) =>
     a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id);
 
@@ -402,6 +415,7 @@ export function createMemoryRepos(): MemoryRepos {
       reminders: reminders.all(),
       billingIdentities: billing.all(),
       invoiceJobs: jobs.all(),
+      invoiceSmokeJobs: smokeJobs.all(),
       inboundEmails: inbound.all(),
     }),
     leads: {
@@ -1108,6 +1122,8 @@ export function createMemoryRepos(): MemoryRepos {
         let n = 0;
         for (const x of invoices.all()) {
           if (x.customerId !== customerId) continue;
+          // "Sin factura" orders deliberately keep no fiscal snapshot.
+          if (billing.get(x.orderId)?.invoiceRequested === false) continue;
           const legalName = x.legalName ?? identity.legalName;
           const nit = x.nit ?? identity.nit;
           if (legalName === x.legalName && nit === x.nit) continue;
@@ -1219,6 +1235,39 @@ export function createMemoryRepos(): MemoryRepos {
         billing.put(b.orderId, b);
       },
       listForOrders: async (ids) => billing.all().filter((b) => ids.includes(b.orderId)),
+      listNotRequested: async (limit) =>
+        billing
+          .all()
+          .filter((b) => !b.invoiceRequested)
+          .sort((a, b) => b.updatedAt.getTime() - a.updatedAt.getTime() || a.orderId.localeCompare(b.orderId))
+          .slice(0, limit),
+    },
+    invoiceSmokeJobs: {
+      insert: async (j) => {
+        if (smokeJobs.all().some((x) => x.providerReference === j.providerReference))
+          throw conflict('invoice_smoke_jobs_provider_reference_key');
+        if (smokeJobs.all().some((x) => x.idempotencyKey === j.idempotencyKey))
+          throw conflict('invoice_smoke_jobs_idempotency_key_key');
+        smokeJobs.put(j.id, j);
+      },
+      get: async (id) => smokeJobs.get(id),
+      getByReference: async (ref) => smokeJobs.all().find((x) => x.providerReference === ref) ?? null,
+      findByMessageIds: async (ids) => {
+        const wanted = new Set(ids.map(normalizeMessageId));
+        return smokeJobs
+          .all()
+          .filter((x) => wanted.has(normalizeMessageId(x.requestMessageId)))
+          .sort((a, b) => a.id.localeCompare(b.id));
+      },
+      findByOutboundEmailId: async (emailId) =>
+        smokeJobs.all().find((x) => x.requestEmailId === emailId) ?? null,
+      update: async (id, p) => smokeJobs.patch(id, p),
+      transition: async (id, from, p) => {
+        const x = smokeJobs.rows.get(id);
+        if (!x || !from.includes(x.status)) return false;
+        smokeJobs.patch(id, p);
+        return true;
+      },
     },
     invoiceJobs: {
       insertIfNew: async (j) => {
@@ -1371,10 +1420,14 @@ export function createMemoryRepos(): MemoryRepos {
         inbound.patch(id, { status: 'processing', lockedUntil: leaseUntil });
         return inbound.get(id);
       },
-      update: async (id, p) => inbound.patch(id, p),
+      update: async (id, p) => {
+        assertOneMatch(inbound.rows.get(id), p);
+        inbound.patch(id, p);
+      },
       updateIf: async (id, expect, p) => {
         const x = inbound.rows.get(id);
         if (!x || x.status !== expect.status) return false;
+        assertOneMatch(x, p);
         if (
           expect.lockedUntil !== undefined &&
           (x.lockedUntil?.getTime() ?? null) !== (expect.lockedUntil?.getTime() ?? null)
@@ -1404,7 +1457,10 @@ export function createMemoryRepos(): MemoryRepos {
             n++;
           }
         const old = (x: InboundEmail) => x.receivedAt < o.inboundBefore && x.fiscalDocumentRef === null;
-        const referenced = new Set(jobs.all().map((j) => j.inboundEmailId));
+        const referenced = new Set([
+          ...jobs.all().map((j) => j.inboundEmailId),
+          ...smokeJobs.all().map((j) => j.inboundEmailId),
+        ]);
         const victims = inbound.all().filter((x) => old(x) && !referenced.has(x.id));
         inbound.deleteWhere((x) => victims.some((v) => v.id === x.id));
         return n + victims.length;

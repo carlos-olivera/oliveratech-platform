@@ -10,13 +10,19 @@ import {
   parseEmailAddress,
   parseInvoiceNumber,
 } from '../domain/inbound-email.js';
-import { FOREIGN_UNREGISTERED_NUMBER, type InvoiceJob } from '../domain/invoicing.js';
+import {
+  FOREIGN_UNREGISTERED_NUMBER,
+  type InvoiceJob,
+  type InvoiceSmokeJob,
+  type SmokeMatchMethod,
+} from '../domain/invoicing.js';
 import { checkPdf, MAX_PDF_BYTES, pdfContentCheck } from '../domain/pdf.js';
 import { type InboundEmailDetail, InboundFetchError } from '../ports/invoicing.js';
 import type { InboundEmailPatch, Repos } from '../ports/repositories.js';
 import { type AppContext, createBoardTask, invoicingOf } from './context.js';
 import { auditInvoice, safeReason } from './invoice-audit.js';
 import { AWAITING_REPLY, type InvoiceIssuanceService } from './invoice-issuance-service.js';
+import { SMOKE_AWAITING_REPLY, type InvoiceSmokeService } from './invoice-smoke-service.js';
 
 const ACTOR = 'system:invoice-inbound';
 const MAX_FETCH_ATTEMPTS = 6;
@@ -39,6 +45,8 @@ export class InvoiceInboundService {
   constructor(
     private readonly ctx: AppContext,
     private readonly issuance: InvoiceIssuanceService,
+    /** Board smoke tests (replies to `PRUEBA` requests); absent in older wiring. */
+    private readonly smoke: InvoiceSmokeService | null = null,
   ) {}
 
   private get settings() {
@@ -99,6 +107,7 @@ export class InvoiceInboundService {
           status: 'pending',
           reason: null,
           matchedJobId: null,
+          smokeJobId: null,
           attachmentSha256: null,
           fiscalDocumentRef: null,
           attempts: 0,
@@ -116,7 +125,11 @@ export class InvoiceInboundService {
   /** Delivery events of our provider requests: a bounce means the provider never got it → a human. */
   private async onOutboundEvent(tx: Repos, type: string, emailId: string) {
     const job = await tx.invoiceJobs.findByOutboundEmailId(emailId);
-    if (!job) return; // another e-mail of the platform (OTP, reminders): not ours to handle here
+    if (!job) {
+      const smoke = this.smoke ? await tx.invoiceSmokeJobs.findByOutboundEmailId(emailId) : null;
+      if (smoke && BOUNCE_EVENTS.has(type)) await this.smoke?.onBounce(smoke, type);
+      return; // otherwise another e-mail of the platform (OTP, reminders): not ours to handle here
+    }
     await auditInvoice(this.ctx, {
       event: 'provider_email_event',
       actor: ACTOR,
@@ -263,13 +276,25 @@ export class InvoiceInboundService {
     // Match: stored Message-ID in In-Reply-To/References → subject → body.
     const ids = messageIdsFromHeaders(email.inReplyTo, email.references);
     const headerJobs = ids.length ? await this.ctx.repos.invoiceJobs.findByMessageIds(ids) : [];
+    const headerSmoke =
+      ids.length && this.smoke ? await this.ctx.repos.invoiceSmokeJobs.findByMessageIds(ids) : [];
     const decision = decideMatch({
-      headerRefs: headerJobs.map((j) => j.providerReference).filter((r): r is string => !!r),
+      headerRefs: [
+        ...headerJobs.map((j) => j.providerReference).filter((r): r is string => !!r),
+        ...headerSmoke.map((j) => j.providerReference),
+      ],
       subject: email.subject,
       text: email.text,
     });
     const job =
       decision.kind === 'match' ? await this.ctx.repos.invoiceJobs.getByReference(decision.reference) : null;
+    // A reply to a board smoke test: same checks, its own outcome (never an order or an invoice row).
+    const smokeJob =
+      !job && decision.kind === 'match' && this.smoke
+        ? await this.ctx.repos.invoiceSmokeJobs.getByReference(decision.reference)
+        : null;
+    if (smokeJob && decision.kind === 'match')
+      return this.processSmokeReply(row, email, smokeJob, decision.via, meta);
     if (!job) {
       await this.finish(row, 'needs_review', {
         ...meta,
@@ -354,6 +379,73 @@ export class InvoiceInboundService {
   }
 
   /**
+   * A reply to a smoke-test request: the sender was already checked; the PDF gets the same validation as
+   * for a real job (without the content check against buyer and issuer, which a test has not got).
+   */
+  private async processSmokeReply(
+    row: InboundEmail,
+    email: InboundEmailDetail,
+    job: InvoiceSmokeJob,
+    via: SmokeMatchMethod,
+    meta: InboundEmailPatch,
+  ): Promise<boolean> {
+    const smoke = this.smoke as InvoiceSmokeService;
+    const matched: InboundEmailPatch = { ...meta, smokeJobId: job.id };
+    const pdfs = email.attachments.filter(isPdfAttachment);
+    if (job.status === 'validated') {
+      if (pdfs.length === 0) {
+        await this.finish(row, 'ignored', { ...matched, reason: 'reply_after_validation' });
+        return true;
+      }
+      await this.finish(row, 'duplicate', { ...matched, reason: 'duplicate_reply' });
+      await smoke.duplicateTask(job);
+      return true;
+    }
+    if (!SMOKE_AWAITING_REPLY.includes(job.status)) {
+      await this.finish(row, 'needs_review', { ...matched, reason: 'job_not_awaiting_reply' });
+      return true;
+    }
+    const v = await this.fetchPdf(row, email);
+    if (v === 'retry') return this.retryLater(row, 'attachment_transient');
+    if (!v.ok) {
+      await this.finish(row, 'needs_review', {
+        ...matched,
+        reason: v.reason,
+        attachmentSha256: v.sha256 ?? null,
+      });
+      await smoke.markNeedsReview(job, v.reason, via);
+      return true;
+    }
+    const r = await smoke.accept(job, { pdf: v.pdf, sha256: v.sha256, inboundId: row.id, via });
+    if (r.status === 'not_awaiting') {
+      const current = await this.ctx.repos.invoiceSmokeJobs.get(job.id);
+      if (current?.inboundEmailId === row.id) {
+        await this.finish(row, 'accepted', {
+          ...matched,
+          reason: 'smoke_test',
+          attachmentSha256: current.pdfSha256,
+          fiscalDocumentRef: current.pdfRef,
+        });
+        return true;
+      }
+      await this.finish(row, 'duplicate', {
+        ...matched,
+        reason: 'duplicate_reply',
+        attachmentSha256: v.sha256,
+      });
+      if (current) await smoke.duplicateTask(current);
+      return true;
+    }
+    await this.finish(row, 'accepted', {
+      ...matched,
+      reason: 'smoke_test',
+      attachmentSha256: r.sha256,
+      fiscalDocumentRef: r.pdfRef,
+    });
+    return true;
+  }
+
+  /**
    * Exactly one PDF attachment, ≤ 5 MB, magic bytes, not encrypted; content check against the job's buyer
    * document number and the issuer NIT (`INVOICE_PDF_REQUIRE_CONTENT_MATCH` makes a miss a human matter).
    */
@@ -366,6 +458,29 @@ export class InvoiceInboundService {
     | { ok: true; pdf: Buffer; sha256: string; contentCheck: 'verified' | 'not_found' | 'unreadable' }
     | { ok: false; reason: string; sha256?: string }
     | 'retry'
+  > {
+    const f = await this.fetchPdf(row, email);
+    if (f === 'retry' || !f.ok) return f;
+    const { pdf, sha256 } = f;
+    const buyer = await this.ctx.repos.billingIdentities.get(job.orderId);
+    const needles = [
+      ...(buyer?.documentNumber && buyer.documentNumber !== FOREIGN_UNREGISTERED_NUMBER
+        ? [buyer.documentNumber]
+        : []),
+      ...(this.settings.issuer ? [this.settings.issuer.nit] : []),
+    ];
+    const contentCheck = pdfContentCheck(pdf, needles);
+    if (enforceContent && contentCheck !== 'verified')
+      return { ok: false, reason: `pdf_content_${contentCheck}`, sha256 };
+    return { ok: true, pdf, sha256, contentCheck };
+  }
+
+  /** Exactly one PDF attachment, ≤ 5 MB, magic bytes, `%%EOF`, not encrypted (no content check). */
+  private async fetchPdf(
+    row: Pick<InboundEmail, 'providerEmailId'>,
+    email: InboundEmailDetail,
+  ): Promise<
+    { ok: true; pdf: Buffer; sha256: string } | { ok: false; reason: string; sha256?: string } | 'retry'
   > {
     const source = this.settings.inbound.source;
     if (!source) return { ok: false, reason: 'inbound_not_configured' };
@@ -389,17 +504,7 @@ export class InvoiceInboundService {
     }
     const check = checkPdf(pdf);
     if (!check.ok) return { ok: false, reason: check.reason };
-    const buyer = await this.ctx.repos.billingIdentities.get(job.orderId);
-    const needles = [
-      ...(buyer && !buyer.anonymous && buyer.documentNumber !== FOREIGN_UNREGISTERED_NUMBER
-        ? [buyer.documentNumber]
-        : []),
-      ...(this.settings.issuer ? [this.settings.issuer.nit] : []),
-    ];
-    const contentCheck = pdfContentCheck(pdf, needles);
-    if (enforceContent && contentCheck !== 'verified')
-      return { ok: false, reason: `pdf_content_${contentCheck}`, sha256: check.sha256 };
-    return { ok: true, pdf, sha256: check.sha256, contentCheck };
+    return { ok: true, pdf, sha256: check.sha256 };
   }
 
   // ---------------------------------------------------------------- board
@@ -412,6 +517,7 @@ export class InvoiceInboundService {
       status: r.status,
       reason: r.reason,
       matchedJobId: r.matchedJobId,
+      smokeJobId: r.smokeJobId,
       senderAllowed: r.fromAddress !== null,
       attachmentSha256: r.attachmentSha256,
     }));
@@ -429,6 +535,12 @@ export class InvoiceInboundService {
       throw new DomainError(
         'conflict',
         `Inbound e-mail is ${row.status}: only replies that need review can be routed`,
+      );
+    // A reply to a smoke test (PRUEBA) never becomes a customer's invoice.
+    if (row.smokeJobId !== null)
+      throw new DomainError(
+        'conflict',
+        'This reply belongs to a smoke test; it cannot be routed to an invoice job',
       );
     // Take the row (compare-and-set): two concurrent board commands can never route one reply twice.
     const lease = new Date(this.ctx.clock.now().getTime() + this.settings.leaseSeconds * 1000);

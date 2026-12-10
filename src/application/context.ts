@@ -138,7 +138,7 @@ export interface InvoicingSettings {
   provider: InvoicingProvider;
   /** Issuer data (runtime configuration); required when enabled. */
   issuer: IssuerConfig | null;
-  /** INVOICE_REQUIRE_BILLING_IDENTITY: issue_charge refuses without NIT/CI + razón social (or anonymous ≤ Bs 1.000). */
+  /** INVOICE_REQUIRE_BILLING_IDENTITY: issue_charge refuses until NIT/CI + razón social or "sin factura" is recorded. */
   requireBillingIdentity: boolean;
   /** INVOICE_EMAIL_DIRECT_SEND: false = delivery e-mail waits for board approval like other outbound. */
   emailDirectSend: boolean;

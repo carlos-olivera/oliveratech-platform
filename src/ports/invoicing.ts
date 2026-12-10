@@ -8,7 +8,8 @@ import type { InvoiceRequest } from '../domain/invoice-request.js';
  */
 
 export interface ProviderRequestMessage {
-  kind: 'request' | 'resend';
+  /** `smoke`: board smoke test (subject and first line `PRUEBA`; synthetic line; never a real invoice). */
+  kind: 'request' | 'resend' | 'smoke';
   request: InvoiceRequest;
   /** Our Message-ID (`<ot-fac-…@domain>`), stored on the job before sending: replies quote it. */
   messageId: string;

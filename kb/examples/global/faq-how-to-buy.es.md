@@ -25,6 +25,11 @@ tu propio dominio), tarjetas virtuales prepago, recargas de saldo móvil y suscr
    antes de activar. La factura (PDF) te llega por correo cuando nuestro sistema de facturación autorizado la
    emite, y también queda en Mi cuenta.
 
+## ¿Puedo comprar sin factura?
+
+Sí. Si no nos das NIT y razón social, no emitimos factura. Puedes dejarlos en blanco: la compra sigue
+igual y en Mi cuenta el pedido figura "Sin factura".
+
 ## ¿Cuánto cuesta?
 
 Los precios dependen del producto, la cantidad y el plazo. El agente los consulta en el sistema en

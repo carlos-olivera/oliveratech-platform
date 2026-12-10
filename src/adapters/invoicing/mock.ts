@@ -50,7 +50,7 @@ export function sandboxPdf(lines: string[]): Buffer {
 }
 
 export interface MockSubmission {
-  kind: 'request' | 'resend' | 'void';
+  kind: 'request' | 'resend' | 'smoke' | 'void';
   reference: string;
   subject: string;
   text: string;
@@ -100,7 +100,7 @@ export class MockInvoicingProvider implements InvoicingProvider {
     this.calls.push(m.idempotencyKey);
     const g = this.gate();
     if (g) return g;
-    const e = invoiceRequestEmail(m.request, { resend: m.kind === 'resend' });
+    const e = invoiceRequestEmail(m.request, { resend: m.kind === 'resend', test: m.kind === 'smoke' });
     return this.record({
       kind: m.kind,
       reference: m.request.reference,

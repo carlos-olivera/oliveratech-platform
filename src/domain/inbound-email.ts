@@ -34,6 +34,8 @@ export interface InboundEmail {
   status: InboundStatus;
   reason: string | null;
   matchedJobId: string | null;
+  /** A reply to a board smoke-test request (invoice_smoke_jobs); never also a real job. */
+  smokeJobId: string | null;
   attachmentSha256: string | null;
   fiscalDocumentRef: string | null;
   attempts: number;

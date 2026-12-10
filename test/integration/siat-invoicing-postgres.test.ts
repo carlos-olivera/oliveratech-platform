@@ -9,6 +9,9 @@ import { PgFiscalDocumentStorage } from '../../src/adapters/postgres/fiscal-docu
 import { createPool, migrate, MIGRATIONS_DIR } from '../../src/adapters/postgres/db.js';
 import { createPgRepos, pgTx } from '../../src/adapters/postgres/repos.js';
 import { MemoryDocumentStorage } from '../../src/adapters/storage/index.js';
+import { MemoryEmailSender } from '../../src/adapters/email/index.js';
+import { EmailInvoicingProvider } from '../../src/adapters/invoicing/email.js';
+import { createLogger } from '../../src/observability/logger.js';
 import { ManualClock } from '../../src/domain/clock.js';
 import type { InboundEmail } from '../../src/domain/inbound-email.js';
 import { newInvoiceJob } from '../../src/domain/invoicing.js';
@@ -205,6 +208,7 @@ describe.skipIf(!DATABASE_URL)('SIAT invoicing on Postgres (integration)', () =>
       status: 'pending',
       reason: null,
       matchedJobId: null,
+      smokeJobId: null,
       attachmentSha256: null,
       fiscalDocumentRef: null,
       attempts: 0,
@@ -313,6 +317,8 @@ describe.skipIf(!DATABASE_URL)('SIAT invoicing on Postgres (integration)', () =>
     h.invoicer.behaviour = 'down';
     const r = await quoteAndCharge(h, { lead: { channel: 'whatsapp', handle: handle() }, ...order12 });
     await payQuote(h, r.quoteId);
+    // Let the worker pass kicked by the payment finish: it would otherwise race the inbound rows below.
+    await h.services.invoicing.runOnce();
     const charge = (await pgr.charges.getByQuote(r.quoteId))!;
     const mem = createMemoryRepos();
     await mem.orders.insert((await pgr.orders.get(r.orderId))!);
@@ -402,6 +408,7 @@ describe.skipIf(!DATABASE_URL)('SIAT invoicing on Postgres (integration)', () =>
         status: 'pending',
         reason: null,
         matchedJobId: null,
+        smokeJobId: null,
         attachmentSha256: null,
         fiscalDocumentRef: null,
         attempts: 0,
@@ -479,5 +486,164 @@ describe.skipIf(!DATABASE_URL)('SIAT invoicing on Postgres (integration)', () =>
       await expect(s.put({ contentType: 'application/pdf', body: Buffer.alloc(0) })).rejects.toThrow();
     }
     expect(out[0]).toEqual(out[1]);
+  });
+  it('"sin factura" on Postgres: stored tri-state, CHECKs, no job at payment, memory parity', async () => {
+    const h = await pgHarness();
+    const r = await quoteAndCharge(h, {
+      lead: { channel: 'whatsapp', handle: handle() },
+      ...order12,
+      billing: { invoice_requested: false },
+    });
+    await payQuote(h, r.quoteId);
+    await h.services.invoicing.runOnce();
+    const charge = (await h.repos.charges.getByQuote(r.quoteId))!;
+    expect(await h.repos.invoiceJobs.listForCharge(charge.id)).toHaveLength(0);
+    expect(
+      (await h.repos.boardTasks.listOpen()).filter(
+        (t) => t.kind === 'invoice_due' && t.orderId === r.orderId,
+      ),
+    ).toHaveLength(0);
+    const b = (await h.repos.billingIdentities.get(r.orderId))!;
+    expect(b).toMatchObject({
+      invoiceRequested: false,
+      documentType: null,
+      documentNumber: null,
+      legalName: null,
+      invoiceEmail: null,
+    });
+    expect((await h.repos.billingIdentities.listNotRequested(500)).map((x) => x.orderId)).toContain(
+      r.orderId,
+    );
+    // Document/name only NULL with "sin factura"; "sin factura" never carries fiscal data.
+    await expect(
+      pool.query(`UPDATE billing_identities SET invoice_requested = true WHERE order_id = $1`, [r.orderId]),
+    ).rejects.toThrow(/billing_identities/);
+    await expect(
+      pool.query(
+        `UPDATE billing_identities SET document_type = 5, document_number = '1000000010' WHERE order_id = $1`,
+        [r.orderId],
+      ),
+    ).rejects.toThrow(/billing_identities/);
+    await expect(
+      pool.query(`UPDATE billing_identities SET invoice_email = 'x@example.com' WHERE order_id = $1`, [
+        r.orderId,
+      ]),
+    ).rejects.toThrow(/billing_identities/);
+    const mem = createMemoryRepos();
+    await mem.orders.insert((await h.repos.orders.get(r.orderId))!);
+    await mem.billingIdentities.upsert(b);
+    expect(await mem.billingIdentities.listForOrders([r.orderId])).toEqual(
+      await h.repos.billingIdentities.listForOrders([r.orderId]),
+    );
+    expect((await mem.billingIdentities.listNotRequested(10)).map((x) => x.orderId)).toEqual([r.orderId]);
+  });
+
+  it('smoke test on Postgres: separate table, test PDF, inbound link, no invoices row; repo parity', async () => {
+    const providerMail = new MemoryEmailSender();
+    const h = await createHarness({
+      repos: createPgRepos(pool, { pool, inTx: false }),
+      tx: pgTx(pool),
+      clock: freshClock(),
+      prices: TEST_BOB_PRICES,
+      accounts: { storage: new PgFiscalDocumentStorage(pool) },
+      invoicing: {
+        enabled: false,
+        issuer: null,
+        provider: new EmailInvoicingProvider({
+          sender: providerMail,
+          from: 'Facturación <facturacion@facturas.example.com>',
+          to: 'facturas@provider.example',
+          logger: createLogger({ sink: () => undefined }),
+        }),
+      },
+    });
+    const invoicesBefore = Number((await pool.query('SELECT count(*) AS n FROM invoices')).rows[0].n);
+    const r = await h.services.invoiceSmoke.create({
+      deliveryEmail: 'operador@example.com',
+      boardActor: 'board:t',
+    });
+    expect(r.status).toBe('sent_to_provider');
+    const job = (await h.repos.invoiceSmokeJobs.get(r.jobId))!;
+    await providerReply(h, job, { pdfs: [invoicePdf('0000000')] });
+    const st = await h.services.invoiceSmoke.status(r.jobId);
+    expect(st).toMatchObject({ status: 'validated', matchMethod: 'header', delivered: true });
+    const doc = (
+      await pool.query('SELECT is_test, content_check FROM fiscal_documents WHERE sha256 = $1', [st.sha256])
+    ).rows[0];
+    expect(doc).toEqual({ is_test: true, content_check: null });
+    const inbound = (
+      await pool.query(
+        'SELECT status, smoke_job_id, matched_job_id FROM inbound_emails WHERE smoke_job_id = $1',
+        [r.jobId],
+      )
+    ).rows;
+    expect(inbound).toEqual([{ status: 'accepted', smoke_job_id: r.jobId, matched_job_id: null }]);
+    expect(Number((await pool.query('SELECT count(*) AS n FROM invoices')).rows[0].n)).toBe(invoicesBefore);
+    await expect(
+      pool.query(`UPDATE invoice_smoke_jobs SET is_test = false WHERE id = $1`, [r.jobId]),
+    ).rejects.toThrow(/invoice_smoke_jobs/);
+    await expect(
+      pool.query(`UPDATE invoice_smoke_jobs SET status = 'validated', pdf_ref = NULL WHERE id = $1`, [
+        r.jobId,
+      ]),
+    ).rejects.toThrow(/invoice_smoke_jobs/);
+
+    // Repository parity (memory vs Postgres) on a fresh smoke job.
+    const mem = createMemoryRepos();
+    const pgr = createPgRepos(pool, { pool, inTx: false });
+    const now = h.clock.now();
+    const ref = `OT-FAC-${['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'][randomInt(0, 8)]}${String(randomInt(0, 99999)).padStart(5, '0')}`;
+    const mid = `<ot-fac-x.${randomBytes(4).toString('hex')}@facturas.example.com>`;
+    const out: Record<string, unknown[]> = {};
+    for (const [name, x] of [
+      ['memory', mem],
+      ['postgres', pgr],
+    ] as const) {
+      const o: unknown[] = [];
+      const id = `ivs_${name}_${randomBytes(4).toString('hex')}`;
+      const emailId = `em_${randomBytes(4).toString('hex')}`;
+      await x.invoiceSmokeJobs.insert({
+        ...job,
+        id,
+        providerReference: ref,
+        idempotencyKey: `ot-fac-${ref.slice(7).toLowerCase()}-smoke-0`,
+        requestMessageId: mid,
+        requestEmailId: emailId,
+        status: 'sent_to_provider',
+        matchMethod: null,
+        pdfRef: null,
+        pdfSha256: null,
+        inboundEmailId: null,
+        validatedAt: null,
+        deliveryStatus: null,
+        deliveryEmailId: null,
+        deliveredAt: null,
+        createdAt: now,
+        updatedAt: now,
+      });
+      await expect(
+        x.invoiceSmokeJobs.insert({ ...job, id: `${id}x`, providerReference: ref }),
+      ).rejects.toThrow(/Duplicate record/);
+      o.push((await x.invoiceSmokeJobs.getByReference(ref))?.id === id);
+      o.push(
+        (await x.invoiceSmokeJobs.findByMessageIds([mid.slice(1, -1).toUpperCase()])).map((y) => y.id === id),
+      );
+      o.push((await x.invoiceSmokeJobs.findByOutboundEmailId(emailId))?.id === id);
+      o.push(await x.invoiceSmokeJobs.transition(id, ['validated'], { status: 'needs_review' }));
+      o.push(
+        await x.invoiceSmokeJobs.transition(id, ['sent_to_provider'], {
+          status: 'needs_review',
+          needsReviewReason: 'invalid_pdf',
+          matchMethod: 'subject',
+        }),
+      );
+      await x.invoiceSmokeJobs.update(id, { deliveryStatus: 'failed', updatedAt: now });
+      const g = (await x.invoiceSmokeJobs.get(id))!;
+      o.push(g.status, g.needsReviewReason, g.matchMethod, g.deliveryStatus, g.deliveryEmail);
+      out[name] = o;
+      // Postgres keeps the reference unique: free it for the next adapter.
+      if (name === 'postgres') await pool.query('DELETE FROM invoice_smoke_jobs WHERE id = $1', [id]);
+    }
+    expect(out.memory).toEqual(out.postgres);
   });
 });

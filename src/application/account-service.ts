@@ -16,12 +16,7 @@ import {
   type Subscription,
 } from '../domain/accounts.js';
 import { DomainError, notFound } from '../domain/errors.js';
-import {
-  type BillingIdentityInput,
-  documentTypeName,
-  fiscalBillingSnapshot,
-  NOMINATIVE_THRESHOLD_MINOR,
-} from '../domain/invoicing.js';
+import { type BillingIdentityInput, documentTypeName, fiscalBillingSnapshot } from '../domain/invoicing.js';
 import type { AgentIdentity, Order, SupportCase } from '../domain/model.js';
 import { formatMoney } from '../domain/money.js';
 import { boliviaDay } from '../domain/time.js';
@@ -461,15 +456,14 @@ export class AccountService {
       // The customer's own data (portal): the order's billing identity, else the customer record.
       billing: {
         required: invoicingOf(this.ctx).requireBillingIdentity,
-        anonymousAllowed: quote.currency === 'BOB' && quote.amountMinor <= NOMINATIVE_THRESHOLD_MINOR,
         current: current
           ? {
-              documentType: documentTypeName(current.documentType),
-              documentNumber: current.anonymous ? '' : current.documentNumber,
+              documentType: current.documentType === null ? 'NIT' : documentTypeName(current.documentType),
+              documentNumber: current.documentNumber ?? '',
               complement: current.complement,
-              legalName: current.anonymous ? '' : current.legalName,
+              legalName: current.legalName ?? '',
               invoiceEmail: current.invoiceEmail,
-              anonymous: current.anonymous,
+              invoiceRequested: current.invoiceRequested,
             }
           : customer?.nit && customer.legalName
             ? {
@@ -478,7 +472,7 @@ export class AccountService {
                 complement: null,
                 legalName: customer.legalName,
                 invoiceEmail: null,
-                anonymous: false,
+                invoiceRequested: true,
               }
             : null,
       },
@@ -508,7 +502,10 @@ export class AccountService {
         'The conditions changed after this quote was made; request a new quote',
       );
     }
-    if (input.billing && this.billing && view.order.state === 'quoted') {
+    // INVOICE_REQUIRE_BILLING_IDENTITY=false (legacy mode): a blank form records nothing, as before.
+    const blankWhileOptional =
+      input.billing?.invoiceRequested === false && !invoicingOf(this.ctx).requireBillingIdentity;
+    if (input.billing && this.billing && view.order.state === 'quoted' && !blankWhileOptional) {
       const { useCustomerRecord, ...data } = input.billing;
       const r = await this.billing.set({
         orderId: view.order.id,
@@ -567,10 +564,22 @@ export class AccountService {
     const threads = (await repos.threads.listForLead(customer.leadId))
       .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
       .slice(0, 10);
+    const subscriptions = await repos.subscriptions.listForCustomer(customer.id);
+    const invoices = await repos.invoices.listForCustomer(customer.id);
+    const orderIds = [
+      ...new Set([
+        ...invoices.map((i) => i.orderId),
+        ...subscriptions.map((x) => x.lastRenewalOrderId ?? x.createdFromOrderId),
+      ]),
+    ];
     return {
       customer,
-      subscriptions: await repos.subscriptions.listForCustomer(customer.id),
-      invoices: await repos.invoices.listForCustomer(customer.id),
+      subscriptions,
+      invoices,
+      // Orders recorded "sin factura" (the customer gave no NIT nor razón social): shown as such.
+      sinFacturaOrderIds: (await repos.billingIdentities.listForOrders(orderIds))
+        .filter((b) => !b.invoiceRequested)
+        .map((b) => b.orderId),
       contacts: await repos.contacts.listForCustomer(customer.id),
       cases: cases.map((c) => ({ ...c, summary: caseSummaryForCustomer(c) })),
       // Channel and date only: internal notes and post-call summaries are staff data, never shown.

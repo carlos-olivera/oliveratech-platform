@@ -435,8 +435,8 @@ export const TOOLS: readonly ToolDefinition[] = [
   define({
     name: 'issue_charge',
     description:
-      'Issue the payment QR for a valid, accepted quote (amount from code). Requires the billing details first ' +
-      '(set_billing_details; otherwise error datos_facturacion_faltantes). Idempotent per quote. Pass through the returned ' +
+      'Issue the payment QR for a valid, accepted quote (amount from code). Requires the invoice choice first ' +
+      '(set_billing_details: NIT/CI and razón social, or "sin factura"; otherwise error datos_facturacion_faltantes). Idempotent per quote. Pass through the returned ' +
       'QR link exactly; never build or edit QR links. Payment is confirmed only by the provider webhook.',
     capabilities: ['charge:issue'],
     readOnly: false,
@@ -473,9 +473,10 @@ export const TOOLS: readonly ToolDefinition[] = [
     name: 'get_billing_details',
     description:
       'Who the tax invoice (factura SIAT) of an order will be issued to, masked: document type, masked number and ' +
-      'legal name, whether it is required before the QR, whether an anonymous invoice is allowed for this amount, ' +
-      'and a proposal from the customer record (masked) that the customer can confirm with set_billing_details ' +
-      'use_customer_record=true. In a conversation opened from "Mi cuenta" only that customer\'s orders.',
+      'legal name, or sin_factura=true when the customer chose to leave NIT and razón social blank (then no ' +
+      'invoice is issued); billing=null means nothing was recorded yet (ask). Also whether it is required before ' +
+      'the QR and a proposal from the customer record (masked) that the customer can confirm with ' +
+      'set_billing_details use_customer_record=true. In a conversation opened from "Mi cuenta" only that customer\'s orders.',
     capabilities: ['billing:read'],
     readOnly: true,
     input: z.strictObject({ order_id: id('ord') }),
@@ -487,12 +488,15 @@ export const TOOLS: readonly ToolDefinition[] = [
   define({
     name: 'set_billing_details',
     description:
-      'Record who the tax invoice is issued to, BEFORE issue_charge (the QR is refused without it). Ask: "¿A nombre ' +
-      'de quién emitimos la factura? Necesito NIT o CI y razón social" and the e-mail for the invoice. document_type: ' +
-      'NIT, CI (complement only for CI, e.g. 1A), CEX, PAS or OD (OD with 99001 for a foreign company without a ' +
-      'Bolivian registration). anonymous=true ONLY if the customer explicitly declines and get_billing_details says ' +
-      'anonymous_allowed. use_customer_record=true confirms the recorded NIT and legal name. Never takes amounts. ' +
-      'After the QR the data is locked: this opens a case for a person instead.',
+      'Record the invoice choice BEFORE issue_charge (the QR is refused until it is recorded). Ask: "¿A nombre de ' +
+      'quién emitimos la factura? Necesito NIT o CI y razón social" and tell the customer once, without pressure: ' +
+      '"Si no nos das NIT y razón social, no emitimos factura." Then EITHER document_type + document_number + ' +
+      'legal_name (+ invoice_email optional): NIT, CI (complement only for CI, e.g. 1A), CEX, PAS or OD (OD with ' +
+      '99001 for a foreign company without a Bolivian registration); OR, only if the customer leaves both blank, ' +
+      'invoice_requested=false with no document or name ("sin factura": no invoice will be issued). Only one of ' +
+      'number and name → error datos_facturacion_incompletos. Never assume "sin factura" without the customer\'s ' +
+      'answer. use_customer_record=true confirms the recorded NIT and legal name. Never takes amounts. After the ' +
+      'QR the data is locked: this opens a case for a person instead.',
     capabilities: ['billing:write'],
     readOnly: false,
     input: z.strictObject({
@@ -502,7 +506,7 @@ export const TOOLS: readonly ToolDefinition[] = [
       complement: z.string().min(1).max(5).optional(),
       legal_name: z.string().min(1).max(200).optional(),
       invoice_email: z.string().min(3).max(254).optional(),
-      anonymous: z.boolean().optional(),
+      invoice_requested: z.boolean().optional(),
       use_customer_record: z.boolean().optional(),
     }),
     handler: async (i, c, s) => {
@@ -515,7 +519,7 @@ export const TOOLS: readonly ToolDefinition[] = [
           complement: i.complement ?? null,
           legalName: i.legal_name ?? null,
           invoiceEmail: i.invoice_email ?? null,
-          anonymous: i.anonymous ?? false,
+          invoiceRequested: i.invoice_requested ?? null,
         },
         useCustomerRecord: i.use_customer_record ?? false,
         actor: c.identity.agentId,
@@ -537,16 +541,20 @@ export const TOOLS: readonly ToolDefinition[] = [
   define({
     name: 'get_order',
     description:
-      'Order details for support/finance (state, accepted policies, provisioning result). No payment secrets.',
+      'Order details for support/finance (state, accepted policies, provisioning result, invoice choice: ' +
+      'requested, sin_factura = the customer gave no NIT nor razón social so no invoice is issued, or not_recorded). ' +
+      'No payment secrets, no buyer data.',
     capabilities: ['order:read'],
     readOnly: true,
     input: z.strictObject({ order_id: id('ord') }),
     handler: async (i, _c, s) => {
       const status = await s.charges.getOrderStatus(i.order_id);
       const o = await s.ctx.repos.orders.get(i.order_id);
+      const billing = o ? await s.ctx.repos.billingIdentities.get(o.id) : null;
       return {
         ...status,
         lead_id: o?.leadId,
+        invoice_choice: !billing ? 'not_recorded' : billing.invoiceRequested ? 'requested' : 'sin_factura',
         accepted_policies: o?.acceptedPolicies?.map((p) => `${p.docId}@${p.version}`) ?? null,
         provisioning: o?.provisioningResult
           ? { status: o.provisioningResult.status, reason: o.provisioningResult.reason }

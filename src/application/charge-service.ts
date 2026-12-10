@@ -119,8 +119,9 @@ export class ChargeService {
       );
     }
 
-    // SIAT invoice: who it is issued to must be known before the QR (fail closed, no provider call).
-    if (invoicingOf(this.ctx).requireBillingIdentity) await assertBillingReady(repos, order, quote);
+    // SIAT invoice: who it is issued to (or the explicit "sin factura" choice) must be known before the QR
+    // (fail closed, no provider call).
+    if (invoicingOf(this.ctx).requireBillingIdentity) await assertBillingReady(repos, order);
 
     // Provider limits are checked BEFORE issuing a QR. Unreadable limits → fail closed.
     let limits: ProviderLimits;
