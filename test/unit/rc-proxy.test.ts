@@ -156,6 +156,7 @@ describe('ResellerClub forward proxy (OT_RC_PROXY_URL)', () => {
     }).send('rc.balance.low', {
       event: 'rc.balance.low',
       delivery_id: 'a0b1c2d3-e4f5-4a6b-8c7d-9e0f1a2b3c4d',
+      currency: 'BOB',
       occurred_at: new Date().toISOString(),
       order: null,
       balance: {

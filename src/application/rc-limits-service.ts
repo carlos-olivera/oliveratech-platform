@@ -1,12 +1,6 @@
 import { createHash } from 'node:crypto';
 import { DomainError } from '../domain/errors.js';
-import {
-  type AccountCaps,
-  dec,
-  type FinanceWebhookFx,
-  type FinanceWebhookLimits,
-  RATE_SCALE,
-} from '../domain/rc-balance.js';
+import { type AccountCaps, dec, type FinanceWebhookLimits, RATE_SCALE } from '../domain/rc-balance.js';
 import {
   bpsToPct,
   changeBasisPoints,
@@ -132,7 +126,11 @@ const sha256 = (v: unknown) => createHash('sha256').update(JSON.stringify(v), 'u
 function boundedText(v: unknown, max: number, code: string, what: string): string {
   const s = typeof v === 'string' ? v.trim() : '';
   // No control characters: the value ends up in e-mails, logs-free audit rows and the webhook.
-  if (s.length < 1 || s.length > max || /[\u0000-\u001f\u007f]/.test(s))
+  if (
+    s.length < 1 ||
+    s.length > max ||
+    [...s].some((ch) => ch.charCodeAt(0) < 0x20 || ch.charCodeAt(0) === 0x7f)
+  )
     throw bad(code, `${what} is required (1–${max} characters, no control characters)`);
   return s;
 }

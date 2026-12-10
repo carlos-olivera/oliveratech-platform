@@ -12,6 +12,7 @@ runCli(async () => {
   print(
     await withRc(async (release, app) => {
       await app.services.rc?.sweep();
+      await app.services.rc?.limits.effective({ fresh: true });
       return release.slaCheck();
     }),
   );
