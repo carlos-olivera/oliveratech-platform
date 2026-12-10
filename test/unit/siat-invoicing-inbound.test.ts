@@ -464,7 +464,7 @@ describe('Resend Inbound client (injected fetch; SSRF guard)', () => {
     await expect(c.downloadAttachment('rcv_2', 'att_1', MAX_PDF_BYTES)).rejects.toMatchObject({
       code: 'download_url_refused',
     });
-    expect(calls.some((x) => x.url.includes('metadata.internal'))).toBe(false);
+    expect(calls.some((x) => new URL(x.url).hostname.startsWith('metadata.internal'))).toBe(false);
     await expect(c.downloadAttachment('rcv_1', 'att_1', 100)).rejects.toMatchObject({
       code: 'attachment_too_large',
     });
