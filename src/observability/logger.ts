@@ -19,6 +19,10 @@ const SENSITIVE_KEY_PARTS = [
   'cookie',
   'apikey',
   'api_key',
+  'api-key',
+  // reseller provider reseller id (auth-userid) and finance webhook HMAC values.
+  'userid',
+  'hmac',
   'signature',
   'credential',
   'private',
@@ -67,6 +71,8 @@ const SAFE_KEYS = new Set([
 ]);
 
 const PATTERNS: Array<[RegExp, string]> = [
+  // reseller provider-style credentials in query strings / form bodies: api-key=…, auth-userid=…
+  [/\b(api-key|auth-userid)=[^&\s"']+/gi, '$1=[REDACTED]'],
   // Credentials embedded in connection strings: scheme://user:password@host
   [/\b([a-z][a-z0-9+.-]*:\/\/)[^:/@\s]+:[^@\s]+@/gi, '$1[REDACTED_CREDENTIALS]@'],
   [/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, `Bearer ${REDACTED}`],

@@ -7,6 +7,7 @@ import { analyticsOf, type AppContext, createBoardTask } from './context.js';
 import type { FulfillmentService } from './fulfillment-service.js';
 import type { MessagingService } from './messaging-service.js';
 import { loadOrder, transitionOrder } from './orders.js';
+import type { RcBalanceService } from './rc-balance-service.js';
 
 export type IngestResult =
   | { httpStatus: 200; accepted: true; duplicate: boolean; eventId: string }
@@ -19,6 +20,8 @@ interface ProcessOutcome {
   paidOrderId?: string;
   /** Any order whose payment was recorded (held or not): applied to the customer account post-commit. */
   accountOrderId?: string;
+  /** The order became `paid` (held for review or not): tax-invoice hook post-commit, exactly once. */
+  invoiceOrderId?: string;
   /** Analytics events emitted only after the transaction committed. */
   analytics?: PendingAnalyticsEvent[];
 }
@@ -38,6 +41,8 @@ export class PaymentEventService {
     private readonly messaging: MessagingService,
     /** Customer accounts (customer + subscription from the paid order); absent in older wiring. */
     private readonly accounts: { applyPaidOrder(orderId: string): Promise<unknown> } | null = null,
+    /** Wholesaler balance gate (OT_RC_ENABLED=true): paid time and reservation pinning, in the payment tx. */
+    private readonly rc: RcBalanceService | null = null,
   ) {}
 
   async ingest(req: WebhookRequest): Promise<IngestResult> {
@@ -121,6 +126,7 @@ export class PaymentEventService {
         processed++;
         analyticsOf(this.ctx).emitAll(result.analytics);
         if (result.accountOrderId) await this.applyToAccount(result.accountOrderId);
+        if (result.invoiceOrderId) await this.enqueueInvoice(result.invoiceOrderId);
         if (result.paidOrderId) await this.afterPaid(result.paidOrderId);
       }
     }
@@ -136,6 +142,20 @@ export class PaymentEventService {
       await this.accounts.applyPaidOrder(orderId);
     } catch (err) {
       this.ctx.logger.error('customer account application failed; the sweep will retry', { orderId, err });
+    }
+  }
+
+  /**
+   * Tax-invoice hook (both wholesaler paths: reserved and pending-balance), at payment confirmation — not at
+   * activation. Post-commit; a failure is logged and never affects the payment. The `invoice_due` board task
+   * written in the payment transaction stays (see docs/reseller-provider-balance.md, "Invoicing hook").
+   */
+  private async enqueueInvoice(orderId: string) {
+    if (!this.ctx.invoices) return;
+    try {
+      await this.ctx.invoices.enqueueInvoice(orderId);
+    } catch (err) {
+      this.ctx.logger.error('invoice enqueue failed; the invoice_due board task remains', { orderId, err });
     }
   }
 
@@ -334,18 +354,23 @@ export class PaymentEventService {
         const reason = late ? 'late_payment_on_expired_quote' : 'payment_after_quote_expired';
         await transitionOrder(tx, paid, 'awaiting_human', now, reason);
         await this.task(tx, 'payment_review', reason, order.id, { eventId: ev.eventId });
+        // A held order's reservation (if any) is not pinned: it expires with its QR and the sweep frees it.
         return {
           status: 'processed',
           outcome: 'paid_held_for_review',
           analytics: confirmed(true),
           accountOrderId: order.id,
+          invoiceOrderId: order.id,
         };
       }
+      // Wholesaler gate: paid time (SLA base) and the reservation pinned until the activation.
+      if (this.rc?.appliesTo(order.productType)) await this.rc.onPaidInTx(tx, order.id, now);
       return {
         status: 'processed',
         outcome: late ? 'paid_late' : 'paid',
         paidOrderId: order.id,
         accountOrderId: order.id,
+        invoiceOrderId: order.id,
         analytics: confirmed(false),
       };
     }

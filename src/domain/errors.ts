@@ -23,7 +23,9 @@ export type DomainErrorCode =
   | 'kb_lint_failed'
   | 'send_blocked'
   | 'not_implemented'
-  | 'unauthenticated';
+  | 'unauthenticated'
+  /** pending_balance order: the customer has not accepted the activation notice yet (no QR). */
+  | 'balance_notice_not_accepted';
 
 export class DomainError extends Error {
   constructor(

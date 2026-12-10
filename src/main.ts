@@ -69,6 +69,15 @@ async function main() {
         : null,
       // Public landing analytics relay: only with PostHog key + host and ANALYTICS_RELAY_ENABLED.
       analyticsRelay,
+      // Finance release endpoint: only with OT_RC_ENABLED=true and OT_FINANCE_RELEASE_TOKEN set (else 404).
+      rcRelease:
+        services.rcRelease && config.OT_FINANCE_RELEASE_TOKEN
+          ? {
+              token: config.OT_FINANCE_RELEASE_TOKEN,
+              ratePerMinute: config.OT_FINANCE_RELEASE_RATE_PER_MINUTE,
+              trustProxy: config.TRUST_PROXY,
+            }
+          : null,
     },
   });
   server.requestTimeout = 30_000;
@@ -91,6 +100,20 @@ async function main() {
   accountTimer.unref();
   services.accounts.sync().catch((err: unknown) => logger.warn('account sync failed', { err }));
 
+  // Wholesaler gate housekeeping: expire reservations of lapsed quotes/QRs and run the activation SLA check
+  // (idempotent: once per order). Also exposed as `pnpm rc:sla-check`.
+  const rcTimer = services.rcRelease
+    ? setInterval(() => {
+        const rcRelease = services.rcRelease;
+        if (!rcRelease) return;
+        services.rc
+          ?.sweep()
+          .then(() => rcRelease.slaCheck())
+          .catch((err: unknown) => logger.warn('rc housekeeping failed', { err }));
+      }, 300_000)
+    : null;
+  rcTimer?.unref();
+
   // Server-side abandonment events (read + dedupe-insert only), only when analytics is enabled.
   const sweepTimer = app.analytics.enabled
     ? setInterval(() => {
@@ -111,6 +134,8 @@ async function main() {
       accountPortal: config.ACCOUNT_PORTAL_ENABLED,
       analytics: app.analytics.enabled ? 'posthog' : 'disabled',
       analyticsRelay: analyticsRelay !== null,
+      rcGate: config.OT_RC_ENABLED,
+      rcReleaseEndpoint: !!(services.rcRelease && config.OT_FINANCE_RELEASE_TOKEN),
     });
   });
 
@@ -118,6 +143,7 @@ async function main() {
     logger.info('shutting down');
     clearInterval(drainTimer);
     clearInterval(accountTimer);
+    if (rcTimer) clearInterval(rcTimer);
     if (sweepTimer) clearInterval(sweepTimer);
     server.close(() => {
       void app.close().then(() => process.exit(0));

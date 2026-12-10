@@ -24,6 +24,33 @@ const httpsUrl = z
 /** Treats an empty variable (e.g. cleared in a hosting dashboard) as unset. */
 const unsetIfEmpty = <T extends z.ZodType>(s: T) => z.preprocess((v) => (v === '' ? undefined : v), s);
 
+/** JSON object from an env var; invalid JSON becomes a validation issue (never echoes the value). */
+const jsonEnv = <T extends z.ZodType>(inner: T) =>
+  unsetIfEmpty(
+    z
+      .string()
+      .max(8192)
+      .transform((v, ctx) => {
+        try {
+          return JSON.parse(v) as unknown;
+        } catch {
+          ctx.addIssue({ code: 'custom', message: 'must be valid JSON' });
+          return z.NEVER;
+        }
+      })
+      .pipe(inner)
+      .optional(),
+  );
+const skuKey = z.string().regex(/^[a-z0-9-]{2,40}$/, 'SKU keys are lowercase letters, digits and -');
+const openingHours = z
+  .string()
+  .regex(/^([01]\d|2[0-3]):[0-5]\d-([01]\d|2[0-4]):[0-5]\d$/, 'must look like HH:MM-HH:MM')
+  .refine((v) => {
+    const [a, b] = v.split('-').map((x) => Number(x.slice(0, 2)) * 60 + Number(x.slice(3, 5)));
+    return (b as number) > (a as number) && (b as number) <= 24 * 60;
+  }, 'must end after it starts');
+const usdAmount = (def: number) => z.coerce.number().min(0).max(1_000_000).multipleOf(0.01).default(def);
+
 /** PostHog is used only with key + host + pseudonym key; otherwise analytics is a no-op. */
 export function analyticsMode(c: Config): 'posthog' | 'disabled' | 'disabled_missing_pseudonym_key' {
   if (!c.POSTHOG_API_KEY || !c.POSTHOG_HOST) return 'disabled';
@@ -242,6 +269,55 @@ const schema = z
         .regex(/^[a-z0-9_]{1,512}$/, 'WhatsApp template names are lowercase letters, digits and _')
         .optional(),
     ),
+
+    // Wholesaler (reseller provider) balance gate — docs/reseller-provider-balance.md. Inert unless OT_RC_ENABLED=true.
+    OT_RC_ENABLED: bool.default(false),
+    /** Must be overridable: calls must leave from the IP allow-listed at RC (e.g. via a proxy). */
+    OT_RC_API_BASE_URL: unsetIfEmpty(httpsUrl.optional()).default('https://httpapi.com'),
+    OT_RC_AUTH_USERID: unsetIfEmpty(
+      z
+        .string()
+        .regex(/^\d{1,20}$/, 'must be the numeric RC reseller id')
+        .optional(),
+    ),
+    OT_RC_API_KEY: unsetIfEmpty(z.string().min(16).max(256).optional()),
+    OT_RC_REGION: unsetIfEmpty(
+      z
+        .string()
+        .regex(/^[a-z]{2,8}$/, 'RC region path segment (e.g. gbl)')
+        .optional(),
+    ).default('gbl'),
+    OT_RC_CUSTOMER_ID: unsetIfEmpty(
+      z
+        .string()
+        .regex(/^\d{1,20}$/, 'must be the numeric RC customer id')
+        .optional(),
+    ),
+    /** SKU → RC plan id, e.g. {"ws-starter":"1234"}. */
+    OT_RC_PLAN_MAP_JSON: jsonEnv(z.record(skuKey, z.string().regex(/^[A-Za-z0-9_-]{1,40}$/))),
+    /** SKU → wholesale cost in USD minor units per seat per month (deployment config; never committed). */
+    OT_RC_COST_TABLE_JSON: jsonEnv(z.record(skuKey, z.number().int().min(0).max(100_000_000))),
+    OT_RC_BALANCE_MARGIN_PCT: z.coerce.number().min(0).max(100).multipleOf(0.01).default(10),
+    OT_RC_MAX_ORDER_USD: usdAmount(150),
+    OT_RC_MAX_DAY_USD: usdAmount(250),
+    /** Unset → 2 × the 12-month cost of ws-standard from OT_RC_COST_TABLE_JSON, else 100. */
+    OT_RC_LOW_BALANCE_USD: unsetIfEmpty(z.coerce.number().min(0).max(1_000_000).multipleOf(0.01).optional()),
+    OT_BUSINESS_HOURS_WEEKDAY: unsetIfEmpty(openingHours.optional()).default('08:00-18:00'),
+    /** Saturday opening hours; `closed` = Saturday closed. Sunday is always closed. */
+    OT_BUSINESS_HOURS_SATURDAY: unsetIfEmpty(z.union([openingHours, z.literal('closed')]).optional()).default(
+      '08:00-16:00',
+    ),
+    /** Finance alerts (e-mail via the Resend notices sender). Unset → alert e-mails skipped (warn log). */
+    OT_FINANCE_ALERT_EMAIL: unsetIfEmpty(z.string().email().max(254).optional()),
+    OT_GROKBOT_FINANCE_WEBHOOK_URL: unsetIfEmpty(httpsUrl.optional()),
+    OT_GROKBOT_FINANCE_WEBHOOK_SECRET: unsetIfEmpty(
+      z.string().min(32, 'must be at least 32 characters').max(512).optional(),
+    ),
+    /** Bearer token of POST /admin/rc/release-pending; unset = endpoint disabled (404). */
+    OT_FINANCE_RELEASE_TOKEN: unsetIfEmpty(
+      z.string().min(32, 'must be at least 32 characters').max(512).optional(),
+    ),
+    OT_FINANCE_RELEASE_RATE_PER_MINUTE: int(6, 1, 600),
   })
   .superRefine((c, ctx) => {
     const req = (cond: boolean, path: string, message: string) => {
@@ -376,6 +452,24 @@ const schema = z
       'VOICE_WARN_AT_SECONDS',
       'must be lower than VOICE_MAX_CALL_SECONDS',
     );
+    if (c.OT_RC_ENABLED && prod) {
+      for (const k of [
+        'OT_RC_AUTH_USERID',
+        'OT_RC_API_KEY',
+        'OT_RC_CUSTOMER_ID',
+        'OT_RC_PLAN_MAP_JSON',
+      ] as const)
+        req(c[k] !== undefined, k, 'required when OT_RC_ENABLED=true in production');
+    }
+    if (!!c.OT_GROKBOT_FINANCE_WEBHOOK_URL !== !!c.OT_GROKBOT_FINANCE_WEBHOOK_SECRET) {
+      req(
+        false,
+        c.OT_GROKBOT_FINANCE_WEBHOOK_URL
+          ? 'OT_GROKBOT_FINANCE_WEBHOOK_SECRET'
+          : 'OT_GROKBOT_FINANCE_WEBHOOK_URL',
+        'OT_GROKBOT_FINANCE_WEBHOOK_URL and OT_GROKBOT_FINANCE_WEBHOOK_SECRET must be set together',
+      );
+    }
     if (c.STORAGE === 'postgres')
       req(
         c.EMBEDDINGS_DIM === 256,

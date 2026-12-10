@@ -26,6 +26,7 @@ import { requireUsableCustomer } from './account-views.js';
 import { presentCharge, type ChargeService } from './charge-service.js';
 import { accountsOf, type AppContext, createBoardTask } from './context.js';
 import type { HandoffService } from './handoff-service.js';
+import type { RcBalanceService } from './rc-balance-service.js';
 import { isOrderPaid } from './orders.js';
 import type { QuoteService } from './quote-service.js';
 
@@ -57,6 +58,8 @@ export class AccountService {
     private readonly quotes: QuoteService,
     private readonly charges: ChargeService,
     private readonly handoffs: HandoffService,
+    /** Wholesaler balance gate (OT_RC_ENABLED=true): pending-balance notice on renewal quotes. */
+    private readonly rc: RcBalanceService | null = null,
   ) {}
 
   // ---------------------------------------------------------------- paid order → customer / subscription
@@ -438,10 +441,14 @@ export class AccountService {
     }
     const charge = await this.ctx.repos.charges.getByQuote(quote.id);
     const now = this.ctx.clock.now();
+    const gate = this.rc?.appliesTo(order.productType) ? await this.rc.getGate(order.id) : null;
     return {
       quote,
       order,
       policies,
+      /** pending_balance: the exact activation notice, shown next to the acceptance checkbox. */
+      activationNotice: this.rc?.noticeFor(gate) ?? null,
+      activationNoticeAccepted: !!gate?.noticeAcceptedAt,
       display: formatMoney(quote),
       expired: now >= quote.validUntil,
       termsAccepted: order.acceptedPolicies !== null,
@@ -470,6 +477,16 @@ export class AccountService {
       });
       await auditAccount(this.ctx, {
         event: 'renewal_terms_accepted',
+        outcome: 'ok',
+        actor: customerActor(input.customerId),
+        role: 'customer',
+      });
+    }
+    // The same checkbox covers the activation notice displayed above it (pending_balance only).
+    if (this.rc && view.activationNotice && !view.activationNoticeAccepted && view.order.state === 'quoted') {
+      await this.rc.acceptNotice({ orderId: view.order.id, quoteId: view.quote.id });
+      await auditAccount(this.ctx, {
+        event: 'activation_notice_accepted',
         outcome: 'ok',
         actor: customerActor(input.customerId),
         role: 'customer',

@@ -31,13 +31,21 @@ export interface WorkspaceSubscriptionRequest {
   seats: number;
   termMonths: number | null;
   idempotencyKey: string;
+  /** Our order id (wholesalers without idempotency keys are guarded by the order, see reseller provider). */
+  orderId?: string;
 }
 
 /** Generic wholesaler port. Funding / top-ups of the wholesaler balance are deliberately absent. */
 export interface WorkspaceWholesaler {
-  createSubscription(
-    req: WorkspaceSubscriptionRequest,
-  ): Promise<{ ok: true; subscriptionRef: string } | { ok: false; reason: string }>;
+  createSubscription(req: WorkspaceSubscriptionRequest): Promise<
+    | {
+        ok: true;
+        subscriptionRef: string;
+        /** What the wholesaler reported it debited (USD minor). */
+        vendorDebitUsdMinor?: number;
+      }
+    | { ok: false; reason: string }
+  >;
 }
 
 /** Default adapter until a real wholesaler integration exists: fails, so the order escalates. */
@@ -73,10 +81,14 @@ class WorkspaceProvisioner implements Provisioner {
       seats: order.quantity,
       termMonths: order.termMonths,
       idempotencyKey,
+      orderId: order.id,
     });
-    return res.ok
-      ? { status: 'succeeded', externalRef: res.subscriptionRef }
-      : { status: 'failed', reason: res.reason };
+    if (!res.ok) return { status: 'failed', reason: res.reason };
+    return {
+      status: 'succeeded',
+      externalRef: res.subscriptionRef,
+      ...(res.vendorDebitUsdMinor !== undefined ? { vendorDebitUsdMinor: res.vendorDebitUsdMinor } : {}),
+    };
   }
 }
 

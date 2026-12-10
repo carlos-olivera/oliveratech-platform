@@ -73,12 +73,15 @@ export class BoardService {
 
   /**
    * Releases an order held for cap review back to `quoted` (still subject to quote validity,
-   * provider limits and terms acceptance) or cancels it.
+   * provider limits and terms acceptance) or cancels it. A paid order waiting for the wholesaler balance
+   * (`awaiting_balance`) can only be cancelled here (refund decided and done by humans, outside the system).
    */
   async decideHeldOrder(orderId: string, decision: 'approve' | 'cancel', boardActor: string) {
     const { repos, clock } = this.ctx;
     const order = await loadOrder(repos, orderId);
-    if (order.state !== 'awaiting_human') throw new DomainError('conflict', `Order is ${order.state}`);
+    const cancellableAwaiting = decision === 'cancel' && order.state === 'awaiting_balance';
+    if (order.state !== 'awaiting_human' && !cancellableAwaiting)
+      throw new DomainError('conflict', `Order is ${order.state}`);
     if (decision === 'approve') {
       // Provider-limit holds are releasable after the board obtained a limit extension; issuing the
       // charge re-reads the limits anyway and holds again if they are still exceeded.

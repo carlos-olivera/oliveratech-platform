@@ -46,8 +46,15 @@ import type {
   WhatsAppUsageMonth,
 } from '../../domain/model.js';
 import type { OrderState } from '../../domain/order/state-machine.js';
+import type {
+  RcLedgerEntry,
+  RcLedgerKind,
+  RcOrderGate,
+  RcReservation,
+  ReservationStatus,
+} from '../../domain/rc-balance.js';
 import { boliviaDay } from '../../domain/time.js';
-import type { Repos, TransactionRunner } from '../../ports/repositories.js';
+import type { RcBalanceRepo, Repos, TransactionRunner } from '../../ports/repositories.js';
 import { contentTokens, cosine } from '../embeddings/index.js';
 
 /**
@@ -1217,6 +1224,145 @@ export function createMemoryRepos(): MemoryRepos {
       listForSubscription: async (id) => reminders.all().filter((r) => r.subscriptionId === id),
       deleteForSubscription: async (id) => reminders.deleteWhere((r) => r.subscriptionId === id),
     },
+    rc: createMemoryRcRepo((id) => orders.get(id)),
+  };
+}
+
+/** In-memory RC balance repository (same semantics as the Postgres adapter, without row locks). */
+function createMemoryRcRepo(getOrder: (id: string) => Order | null): RcBalanceRepo {
+  const gates = new Table<RcOrderGate>();
+  const reservations = new Table<RcReservation>();
+  const alerts = new Map<string, Date>();
+  const entries: RcLedgerEntry[] = [];
+  const t = (d: Date | null) => d?.getTime() ?? Number.POSITIVE_INFINITY;
+  const isLive = (r: RcReservation, at: Date) =>
+    r.status === 'active' && (r.expiresAt === null || r.expiresAt.getTime() > at.getTime());
+  const awaiting = () => gates.all().filter((g) => getOrder(g.orderId)?.state === 'awaiting_balance');
+  const sumOf = (kind: RcLedgerKind, pred: (e: RcLedgerEntry) => boolean) =>
+    entries.filter((e) => e.kind === kind && pred(e)).reduce((n, e) => n + e.amountUsdMinor, 0);
+  return {
+    lockState: async () => undefined,
+    insertGate: async (g) => {
+      if (gates.get(g.orderId)) throw new DomainError('conflict', 'Duplicate record (rc_order_gates_pkey)');
+      gates.put(g.orderId, g);
+    },
+    getGate: async (id) => gates.get(id),
+    updateGate: async (id, patch) => gates.patch(id, patch),
+    markSlaBreached: async (id, at) => {
+      const g = gates.get(id);
+      if (!g || g.slaBreachedAt) return false;
+      gates.patch(id, { slaBreachedAt: at, updatedAt: at });
+      return true;
+    },
+    sumRequiredCreatedBetween: async (from, to) =>
+      gates
+        .all()
+        .filter(
+          (g) =>
+            g.releasedAt === null &&
+            g.createdAt.getTime() >= from.getTime() &&
+            g.createdAt.getTime() < to.getTime(),
+        )
+        .reduce((n, g) => n + g.requiredUsdMinor, 0),
+    listAwaitingBalance: async (limit) =>
+      awaiting()
+        .sort(
+          (a, b) =>
+            t(a.paidAt) - t(b.paidAt) ||
+            a.createdAt.getTime() - b.createdAt.getTime() ||
+            a.orderId.localeCompare(b.orderId),
+        )
+        .slice(0, limit),
+    listSlaBreached: async (now, limit) =>
+      awaiting()
+        .filter(
+          (g) => g.slaDueAt !== null && g.slaDueAt.getTime() <= now.getTime() && g.slaBreachedAt === null,
+        )
+        .sort((a, b) => t(a.slaDueAt) - t(b.slaDueAt) || a.orderId.localeCompare(b.orderId))
+        .slice(0, limit),
+    listLapsedPending: async (limit) =>
+      gates
+        .all()
+        .filter((g) => {
+          const state = getOrder(g.orderId)?.state;
+          return (
+            g.mode === 'pending_balance' &&
+            g.releasedAt === null &&
+            g.paidAt === null &&
+            (state === 'expired' || state === 'cancelled')
+          );
+        })
+        .slice(0, limit),
+    insertReservation: async (r) => {
+      if (reservations.get(r.orderId))
+        throw new DomainError('conflict', 'Duplicate record (rc_reservations_order_id_key)');
+      reservations.put(r.orderId, r);
+    },
+    getReservation: async (id) => reservations.get(id),
+    updateReservation: async (id, patch, onlyIf: readonly ReservationStatus[] = ['active']) => {
+      const r = reservations.get(id);
+      if (!r || !onlyIf.includes(r.status)) return false;
+      reservations.patch(id, patch);
+      return true;
+    },
+    sumActiveReservations: async (at, exclude = null) =>
+      reservations
+        .all()
+        .filter((r) => isLive(r, at) && r.orderId !== exclude)
+        .reduce((n, r) => n + r.amountUsdMinor, 0),
+    expireDue: async (at) => {
+      const due = reservations
+        .all()
+        .filter(
+          (r) => r.status === 'active' && r.expiresAt !== null && r.expiresAt.getTime() <= at.getTime(),
+        );
+      for (const r of due) reservations.patch(r.orderId, { status: 'expired', updatedAt: at });
+      return due.map((r) => ({ ...r, status: 'expired' as const, updatedAt: at }));
+    },
+    reservationTotals: async () => {
+      const by = new Map<ReservationStatus, { count: number; sumUsdMinor: number }>();
+      for (const r of reservations.all()) {
+        const v = by.get(r.status) ?? { count: 0, sumUsdMinor: 0 };
+        by.set(r.status, { count: v.count + 1, sumUsdMinor: v.sumUsdMinor + r.amountUsdMinor });
+      }
+      return [...by]
+        .map(([status, v]) => ({ status, ...v }))
+        .sort((a, b) => a.status.localeCompare(b.status));
+    },
+    awaitingBalanceTotals: async () => {
+      const a = awaiting();
+      return { count: a.length, sumRequiredUsdMinor: a.reduce((n, g) => n + g.requiredUsdMinor, 0) };
+    },
+    claimAlert: async (kind, at, minIntervalMs) => {
+      const last = alerts.get(kind);
+      if (last && last.getTime() > at.getTime() - minIntervalMs) return false;
+      alerts.set(kind, new Date(at));
+      return true;
+    },
+    appendLedger: async (e, at) => {
+      if (!Number.isSafeInteger(e.amountUsdMinor))
+        throw new DomainError('invalid_input', 'RC ledger amount must be integer');
+      if (
+        (e.kind === 'rc_order_attempt' || e.kind === 'rc_debit') &&
+        entries.some((x) => x.kind === e.kind && x.orderId === e.orderId)
+      )
+        throw new DomainError('conflict', `Duplicate record (rc_ledger_${e.kind})`);
+      const entry: RcLedgerEntry = { ...clone(e), createdAt: new Date(at) };
+      entries.push(Object.freeze(entry));
+      return clone(entry);
+    },
+    hasLedgerEntry: async (id, kind) => entries.some((e) => e.orderId === id && e.kind === kind),
+    listLedgerForOrder: async (id) => entries.filter((e) => e.orderId === id).map(clone),
+    ledgerTotals: async () => {
+      const by = new Map<RcLedgerKind, { count: number; sumUsdMinor: number }>();
+      for (const e of entries) {
+        const v = by.get(e.kind) ?? { count: 0, sumUsdMinor: 0 };
+        by.set(e.kind, { count: v.count + 1, sumUsdMinor: v.sumUsdMinor + e.amountUsdMinor });
+      }
+      return [...by].map(([kind, v]) => ({ kind, ...v })).sort((a, b) => a.kind.localeCompare(b.kind));
+    },
+    sumLedgerBetween: async (kind, from, to) =>
+      sumOf(kind, (e) => e.createdAt.getTime() >= from.getTime() && e.createdAt.getTime() < to.getTime()),
   };
 }
 

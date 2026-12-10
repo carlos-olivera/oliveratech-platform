@@ -50,6 +50,14 @@ import type { WebhookRequest } from '../../src/ports/payments.js';
 import type { AnalyticsEvent, AnalyticsSink } from '../../src/ports/analytics.js';
 import { AnalyticsEmitter } from '../../src/application/analytics.js';
 import type { Repos, TransactionRunner } from '../../src/ports/repositories.js';
+import { RecordingInvoiceEnqueuer } from '../../src/adapters/invoicing/index.js';
+import { FakeResellerProviderClient } from '../../src/adapters/reseller-provider/fake-client.js';
+import { RecordingFinanceWebhookSender } from '../../src/adapters/reseller-provider/finance-webhook.js';
+import { ResellerProviderWorkspaceWholesaler } from '../../src/adapters/reseller-provider/workspace-wholesaler.js';
+import type { RcSettings } from '../../src/application/context.js';
+import { DEFAULT_BUSINESS_CALENDAR } from '../../src/domain/business-calendar.js';
+import type { LicenseActiveWhatsAppHook } from '../../src/ports/reseller-provider.js';
+import type { WorkspaceWholesaler } from '../../src/products/workspace/index.js';
 
 /** Fixture secret for HMAC tests only — not a real secret of any system. */
 export const TEST_WEBHOOK_SECRET = 'whsec_test_fixture_not_a_real_secret';
@@ -86,6 +94,26 @@ export class RecordingAnalyticsSink implements AnalyticsSink {
   }
 }
 
+/**
+ * Fictitious wholesale costs for tests (USD minor per seat per month) and the RC plan ids they map to.
+ * Not real prices of any business.
+ */
+export const TEST_RC_COSTS: Record<string, number> = { 'ws-starter': 100, 'ws-standard': 200 };
+export const TEST_RC_PLANS: Record<string, string> = {
+  'ws-starter': 'plan-fx-1',
+  'ws-standard': 'plan-fx-2',
+};
+export const TEST_RC_CUSTOMER_ID = '1000001';
+export const TEST_FINANCE_EMAIL = 'finanzas@example.com';
+
+/** Records the (no-op) WhatsApp licence-active hook calls. */
+export class RecordingWhatsAppHook implements LicenseActiveWhatsAppHook {
+  readonly orderIds: string[] = [];
+  async notifyLicenseActive(orderId: string) {
+    this.orderIds.push(orderId);
+  }
+}
+
 export const DEFAULT_RULES: BusinessRules = {
   quoteValidityHours: 24,
   caps: { maxQuantity: 50, maxAmountMinor: 500_000 },
@@ -111,6 +139,12 @@ export interface Harness {
   executor: ToolExecutor;
   logLines: string[];
   logger: Logger;
+  /** Recording tax-invoice hook (always wired). */
+  invoices: RecordingInvoiceEnqueuer;
+  /** reseller provider fakes when the harness was created with `rc`, else null. */
+  rcClient: FakeResellerProviderClient | null;
+  financeWebhook: RecordingFinanceWebhookSender | null;
+  waHook: RecordingWhatsAppHook | null;
   as(role: AgentRole, agentId?: string): AgentIdentity;
   call(role: AgentRole, tool: string, args: unknown): Promise<{ ok: boolean; data?: any; error?: any }>;
 }
@@ -144,6 +178,16 @@ export async function createHarness(
       session?: Partial<AccountSettings['session']>;
       reminders?: Partial<AccountSettings['reminders']>;
     };
+    /**
+     * Enables the reseller provider balance gate with a fake RC client (balance in USD minor, default 0), a
+     * recording finance webhook (null = webhook not configured) and fixture costs/plans, plus overrides.
+     */
+    rc?: Partial<Omit<RcSettings, 'client' | 'webhook'>> & {
+      balanceUsdMinor?: number;
+      webhook?: boolean;
+      /** Share one fake RC between harnesses (e.g. two service instances on one database). */
+      client?: FakeResellerProviderClient;
+    };
   } = {},
 ): Promise<Harness> {
   const clock = opts.clock ?? new ManualClock('2026-03-10T12:00:00.000Z');
@@ -156,13 +200,36 @@ export async function createHarness(
   const logger = createLogger({ level: 'debug', sink: (l) => logLines.push(l) });
   const provider = new FakePaymentProvider(() => clock.now());
   const wholesaler = opts.wholesaler ?? new FakeWholesaler();
+  const rcClient = opts.rc
+    ? (opts.rc.client ??
+      new FakeResellerProviderClient(opts.rc.balanceUsdMinor ?? 0, (req) => {
+        const sku = Object.keys(TEST_RC_PLANS).find((k) => TEST_RC_PLANS[k] === req.planId) ?? '';
+        return (TEST_RC_COSTS[sku] ?? 0) * req.seats * req.months;
+      }))
+    : null;
+  const financeWebhook = opts.rc && opts.rc.webhook !== false ? new RecordingFinanceWebhookSender() : null;
+  const waHook = opts.rc ? new RecordingWhatsAppHook() : null;
+  const workspaceWholesaler: WorkspaceWholesaler = rcClient
+    ? new ResellerProviderWorkspaceWholesaler({
+        client: rcClient,
+        customerId: TEST_RC_CUSTOMER_ID,
+        planMap: TEST_RC_PLANS,
+      })
+    : wholesaler;
+  const invoices = new RecordingInvoiceEnqueuer();
   const dns = new StaticDnsResolver({
     'example-customer.test': { ns: ['ns1.example.test'], mx: ['mx.mailhost.test'] },
     'existing-tenant.test': { ns: ['ns1.example.test'], mx: ['aspmx.suite-provider.test'] },
     'other-customer.test': { ns: ['ns1.example.test'], mx: ['mx.mailhost.test'] },
   });
   const products = new ProductRegistry()
-    .register(createWorkspacePlugin({ dns, wholesaler, existingTenantMxSuffixes: ['suite-provider.test'] }))
+    .register(
+      createWorkspacePlugin({
+        dns,
+        wholesaler: workspaceWholesaler,
+        existingTenantMxSuffixes: ['suite-provider.test'],
+      }),
+    )
     .register(virtualCardPlugin)
     .register(mobileTopupPlugin)
     .register(softwareSubscriptionPlugin);
@@ -231,6 +298,28 @@ export async function createHarness(
       },
     },
     accounts,
+    invoices,
+    rc:
+      opts.rc && rcClient && waHook
+        ? {
+            client: rcClient,
+            productType: 'workspace',
+            costTable: TEST_RC_COSTS,
+            marginPct: 5,
+            maxOrderUsdMinor: 150_00,
+            maxDayUsdMinor: 250_00,
+            lowBalanceUsdMinor: 2 * 12 * (TEST_RC_COSTS['ws-standard'] as number),
+            lowBalanceAlertIntervalMs: 12 * 3_600_000,
+            calendar: DEFAULT_BUSINESS_CALENDAR,
+            slaBusinessHours: 2,
+            financeAlertEmail: TEST_FINANCE_EMAIL,
+            whatsappHook: waHook,
+            ...Object.fromEntries(
+              Object.entries(opts.rc).filter(([k]) => !['balanceUsdMinor', 'webhook', 'client'].includes(k)),
+            ),
+            webhook: financeWebhook,
+          }
+        : null,
     ...(opts.analyticsSink
       ? {
           analytics: new AnalyticsEmitter(
@@ -271,6 +360,10 @@ export async function createHarness(
     executor,
     logLines,
     logger,
+    invoices,
+    rcClient,
+    financeWebhook,
+    waHook,
     as,
     call: async (role, tool, args) =>
       executor.execute(as(role), tool, args, `test-${++n}`) as Promise<{

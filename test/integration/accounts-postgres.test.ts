@@ -129,7 +129,8 @@ describe.skipIf(!DATABASE_URL)('customer accounts on Postgres (integration)', ()
        VALUES ('ses_pre6', $1, 'cus_pre6', NULL, 'google', 'example-customer.test', $2, $2, $3)`,
       [sessionTokenHash(legacyToken), at, new Date('2099-01-01T00:00:00Z')],
     );
-    expect(await migrate(pool)).toEqual(['006_invoice_billing_identity.sql']);
+    // 008 (RC balance gate, independent of accounts) applies with it.
+    expect(await migrate(pool)).toEqual(['006_invoice_billing_identity.sql', '008_rc_balance.sql']);
     expect(await migrate(pool)).toEqual([]);
     await pool.query(await readFile(join(MIGRATIONS_DIR, '006_invoice_billing_identity.sql'), 'utf8'));
     expect(

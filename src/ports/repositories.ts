@@ -44,6 +44,15 @@ import type {
   Subscription,
 } from '../domain/accounts.js';
 import type { KbCandidate, KbChunk, KbDocument, KbSearchFilter } from '../domain/kb/model.js';
+import type {
+  RcAlertKind,
+  RcLedgerEntry,
+  RcLedgerEntryInput,
+  RcLedgerKind,
+  RcOrderGate,
+  RcReservation,
+  ReservationStatus,
+} from '../domain/rc-balance.js';
 
 /**
  * Persistence ports. Two adapters implement them: in-memory (unit tests / dev) and Postgres.
@@ -478,6 +487,82 @@ export interface RenewalReminderRepo {
   deleteForSubscription(subscriptionId: string): Promise<void>;
 }
 
+// ---------------------------------------------------------------- wholesaler balance gate (reseller provider)
+
+/**
+ * Reservations, per-order gate decisions, alert throttling and the append-only RC ledger. Written only
+ * with OT_RC_ENABLED=true (docs/reseller-provider-balance.md).
+ */
+export interface RcBalanceRepo {
+  /**
+   * Inside a transaction: locks the single balance-state row until commit (Postgres: SELECT … FOR UPDATE),
+   * serializing reservations, activation claims and release runs across replicas. The in-memory adapter
+   * has no transactions; RcBalanceService serializes in-process instead.
+   */
+  lockState(): Promise<void>;
+
+  /** Fails with `conflict` when the order already has a gate. */
+  insertGate(g: RcOrderGate): Promise<void>;
+  getGate(orderId: string): Promise<RcOrderGate | null>;
+  updateGate(
+    orderId: string,
+    patch: Partial<
+      Pick<
+        RcOrderGate,
+        | 'noticeAcceptedAt'
+        | 'paidAt'
+        | 'slaDueAt'
+        | 'awaitingSince'
+        | 'activatedAt'
+        | 'releasedAt'
+        | 'updatedAt'
+      >
+    >,
+  ): Promise<void>;
+  /** Sets sla_breached_at only if still null; true only for the caller that set it (once per order). */
+  markSlaBreached(orderId: string, at: Date): Promise<boolean>;
+  /** Sum of required USD of gates created in [from, to) that still count (released_at null). */
+  sumRequiredCreatedBetween(from: Date, to: Date): Promise<number>;
+  /**
+   * Gates of orders in `awaiting_balance`, FIFO by paid_at (then created_at). With `lock` (inside a
+   * transaction) the order rows are locked with FOR UPDATE SKIP LOCKED.
+   */
+  listAwaitingBalance(limit: number, opts?: { lock?: boolean }): Promise<RcOrderGate[]>;
+  /** awaiting_balance orders whose SLA passed and that were not notified yet, oldest due first. */
+  listSlaBreached(now: Date, limit: number): Promise<RcOrderGate[]>;
+  /** pending_balance gates still counting toward the daily cap whose unpaid order expired or was cancelled. */
+  listLapsedPending(limit: number): Promise<RcOrderGate[]>;
+
+  /** Fails with `conflict` when the order already has a reservation (one per order). */
+  insertReservation(r: RcReservation): Promise<void>;
+  getReservation(orderId: string): Promise<RcReservation | null>;
+  /**
+   * Conditional update: applies only while the reservation's status is in `onlyIf` (default: active).
+   * Returns false when nothing was updated.
+   */
+  updateReservation(
+    orderId: string,
+    patch: Partial<Pick<RcReservation, 'status' | 'expiresAt' | 'amountUsdMinor' | 'updatedAt'>>,
+    onlyIf?: readonly ReservationStatus[],
+  ): Promise<boolean>;
+  /** Sum of active reservations not expired at `at` (pinned ones included), optionally excluding one order. */
+  sumActiveReservations(at: Date, excludeOrderId?: string | null): Promise<number>;
+  /** Active reservations with expires_at <= at become `expired`; returns them. */
+  expireDue(at: Date): Promise<RcReservation[]>;
+  reservationTotals(): Promise<Array<{ status: ReservationStatus; count: number; sumUsdMinor: number }>>;
+  awaitingBalanceTotals(): Promise<{ count: number; sumRequiredUsdMinor: number }>;
+
+  /** True (and records `at`) when the alert was never sent or last sent at or before `at − minIntervalMs`. */
+  claimAlert(kind: RcAlertKind, at: Date, minIntervalMs: number): Promise<boolean>;
+
+  /** Append-only. `conflict` on a second rc_order_attempt / rc_debit for the same order. */
+  appendLedger(e: RcLedgerEntryInput & { id: string }, at: Date): Promise<RcLedgerEntry>;
+  hasLedgerEntry(orderId: string, kind: RcLedgerKind): Promise<boolean>;
+  listLedgerForOrder(orderId: string): Promise<RcLedgerEntry[]>;
+  ledgerTotals(): Promise<Array<{ kind: RcLedgerKind; count: number; sumUsdMinor: number }>>;
+  sumLedgerBetween(kind: RcLedgerKind, from: Date, to: Date): Promise<number>;
+}
+
 export interface AgentRepo {
   insert(a: AgentRecord): Promise<void>;
   findByTokenHash(hash: string): Promise<AgentRecord | null>;
@@ -623,6 +708,7 @@ export interface Repos {
   otp: OtpChallengeRepo;
   sessions: CustomerSessionRepo;
   reminders: RenewalReminderRepo;
+  rc: RcBalanceRepo;
 }
 
 /** Runs `fn` atomically. The Postgres adapter binds all repos to one transaction. */

@@ -25,6 +25,8 @@ export const ACCOUNT_AUDIT_EVENTS = [
   'agent_handoff_created',
   'renewal_quote_created',
   'renewal_terms_accepted',
+  /** Wholesaler balance gate: the customer accepted the pending-balance activation notice in the portal. */
+  'activation_notice_accepted',
 ] as const;
 export type AccountAuditEvent = (typeof ACCOUNT_AUDIT_EVENTS)[number];
 

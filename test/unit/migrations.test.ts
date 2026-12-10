@@ -28,7 +28,17 @@ describe('M-1 migrations are frozen once committed', () => {
     expect(migrationChecksum(readFileSync(join(MIGRATIONS_DIR, f), 'utf8'))).toBe(manifest[f]);
   });
 
-  it('M-1: migration numbers are contiguous and start at 001', () => {
-    files.forEach((f, i) => expect(f.slice(0, 3)).toBe(String(i + 1).padStart(3, '0')));
+  /**
+   * Numbers start at 001, strictly increase and never repeat. Gaps are allowed: a number can be reserved by
+   * an unmerged branch (007 while 008_rc_balance.sql landed first). `migrate()` applies every file not
+   * recorded yet, in name order, so a lower number merged later is still applied — such a migration must
+   * not depend on higher-numbered ones.
+   */
+  it('M-1: migration numbers start at 001, are unique and increasing (gaps allowed)', () => {
+    const numbers = files.map((f) => Number(f.slice(0, 3)));
+    expect(numbers[0]).toBe(1);
+    numbers.forEach((n, i) => {
+      if (i > 0) expect(n).toBeGreaterThan(numbers[i - 1] as number);
+    });
   });
 });

@@ -31,6 +31,7 @@ import {
 } from '../application/account-views.js';
 import { ACCOUNT_CHANGE_KINDS } from '../domain/accounts.js';
 import type { CreateQuoteResult } from '../application/quote-service.js';
+import { pendingBalanceNoticeEs } from '../domain/customer-copy.js';
 import type { Capability } from './capabilities.js';
 import { isToolAllowed } from './roles.js';
 
@@ -85,6 +86,7 @@ function define<S extends z.ZodObject>(def: ToolDefinition<S>): ToolDefinition {
 
 /** create_quote / request_renewal_quote result: figures computed by code only. */
 function presentCreatedQuote(r: CreateQuoteResult) {
+  const pending = r.rcGate?.mode === 'pending_balance';
   return {
     order_id: r.order.id,
     order_state: r.order.state,
@@ -102,10 +104,21 @@ function presentCreatedQuote(r: CreateQuoteResult) {
       })),
     },
     eligibility_notes: r.eligibility.reasons,
+    // Wholesaler balance gate (only when enabled): how the licence will be activated.
+    ...(r.rcGate
+      ? {
+          fulfillment_mode: r.rcGate.mode,
+          activation_notice: pending ? pendingBalanceNoticeEs(r.rcGate.eta ?? 'within_business_hours') : null,
+        }
+      : {}),
     next_step:
-      r.order.state === 'quoted'
-        ? 'Disclose the policies (get_policy) and record acceptance with accept_quote_terms before issue_charge.'
-        : 'Order held for human review; tell the customer a team member will follow up.',
+      r.order.state !== 'quoted'
+        ? 'Order held for human review; tell the customer a team member will follow up.'
+        : pending
+          ? 'Disclose the policies (get_policy) and record acceptance with accept_quote_terms. Then READ activation_notice ' +
+            'to the customer word for word and ask whether they want to continue; only after an explicit yes call ' +
+            'accept_activation_notice, then issue_charge. Never promise an earlier activation.'
+          : 'Disclose the policies (get_policy) and record acceptance with accept_quote_terms before issue_charge.',
   };
 }
 
@@ -429,6 +442,27 @@ export const TOOLS: readonly ToolDefinition[] = [
         })),
       });
       return { order_id: r.orderId, accepted: r.acceptedPolicies.map((p) => `${p.docId}@${p.version}`) };
+    },
+  }),
+  define({
+    name: 'accept_activation_notice',
+    description:
+      'Only when create_quote returned fulfillment_mode=pending_balance: read activation_notice to the customer word ' +
+      'for word, ask whether they want to continue, and call this ONLY after their explicit yes (accepted=true). ' +
+      'issue_charge refuses (balance_notice_not_accepted) until it is recorded. Never paraphrase the notice into ' +
+      'a different promise.',
+    capabilities: ['terms:record'],
+    readOnly: false,
+    input: z.strictObject({ order_id: id('ord'), quote_id: id('quo'), accepted: z.literal(true) }),
+    handler: async (i, _c, s) => {
+      if (!s.rc) throw new DomainError('conflict', 'This order has no activation notice to accept');
+      const r = await s.rc.acceptNotice({ orderId: i.order_id, quoteId: i.quote_id });
+      return {
+        order_id: r.orderId,
+        accepted_at: r.acceptedAt.toISOString(),
+        activation_notice: r.notice,
+        next_step: 'issue_charge(quote_id) once the policies were accepted (accept_quote_terms).',
+      };
     },
   }),
   define({
@@ -798,6 +832,16 @@ export const TOOLS: readonly ToolDefinition[] = [
     readOnly: true,
     input: z.strictObject({}),
     handler: async (_i, _c, s) => s.finance.settlementInfo(),
+  }),
+  define({
+    name: 'get_wholesaler_reconciliation',
+    description:
+      'Read-only (finance): live reseller provider figures vs reservations, paid orders awaiting the wholesaler, and RC ' +
+      'ledger totals (USD, computed by code). Never moves money.',
+    capabilities: ['finance:read'],
+    readOnly: true,
+    input: z.strictObject({}),
+    handler: async (_i, _c, s) => (s.rcRelease ? s.rcRelease.reconcile() : { enabled: false }),
   }),
   define({
     name: 'list_board_tasks',
