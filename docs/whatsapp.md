@@ -57,13 +57,14 @@ exist (404) and nothing is sent over WhatsApp.
 | `WHATSAPP_APP_SECRET`           | —                    | secret, HMAC key for `X-Hub-Signature-256`                               |
 | `WHATSAPP_ACCESS_TOKEN`         | —                    | secret, system-user token for the Graph API                              |
 | `WHATSAPP_PHONE_NUMBER_ID`      | —                    | numeric; batches for other numbers are ignored                           |
-| `WHATSAPP_WABA_ID`              | —                    | numeric; required for completeness and operations (not used per request) |
+| `WHATSAPP_WABA_ID`              | —                    | numeric; also used to read the licence-active template's approval status |
 | `WHATSAPP_GRAPH_VERSION`        | `v27.0`              | Graph API version (`vNN.0`); v27.0 was current on 2026-12-05             |
 | `WHATSAPP_GRAPH_TIMEOUT_MS`     | `10000`              | per request, 1000–30000                                                  |
 | `WHATSAPP_TEMPLATE_LANGUAGE`    | `es`                 | language code of the registered templates                                |
 | `WHATSAPP_MAX_BODY_BYTES`       | `262144`             | webhook body limit (413 above it)                                        |
 | `WHATSAPP_FREE_SERVICE_MONTHLY` | `1000`               | free service messages per calendar month                                 |
 | `WHATSAPP_FREE_SERVICE_WARN_AT` | `800`                | warning threshold (≤ monthly)                                            |
+| `LICENSE_ACTIVE_WA_TEMPLATE`    | empty                | licence-active utility template name (e.g. `service_activated`); see §4  |
 
 Keep secrets in the host's secret store. The token and the recipients' numbers are never logged.
 
@@ -127,9 +128,30 @@ Templates (register them in WhatsApp Manager with these names, category **Utilit
 | `payment_confirmed` | order id |                    |                 |             |          |
 | `purchase_details`  | order id | product × quantity | order state     |             |          |
 | renewal reminder¹   | domain   | expiry date        | Mi cuenta link  |             |          |
+| licence active²     | name     | domain             | plan title      | users       |          |
 
 ¹ Name configured in `RENEWAL_REMINDER_WA_TEMPLATE` (utility), sent only by the reminder job at 1 day before
 expiry and, by default, only after board approval ([customer-accounts.md](customer-accounts.md)).
+
+² Name configured in `LICENSE_ACTIVE_WA_TEMPLATE` (register it as `service_activated`, category **Utility**,
+language `WHATSAPP_TEMPLATE_LANGUAGE`). Sent by code only — once per order, when the order becomes `active`
+(instant activation after payment or finance release; [automatic-sale.md](automatic-sale.md)) — never by agents.
+`{{1}}` is the order's billing razón social, else the customer's legal name, else the lead's name, else
+`cliente`; `{{2}}` the domain (`tu dominio` if missing); `{{3}}` the plan title; `{{4}}` the number of users.
+Example body: «Hola EMPRESA FICTICIA S.R.L.: tu servicio Starter seat para example.bo (2 usuarios) ya está
+activo.» Gating, all fail closed:
+
+- **Approval.** Before creating the message (and again at delivery) code reads the template from WhatsApp
+  Manager: `GET https://graph.facebook.com/<WHATSAPP_GRAPH_VERSION>/<WHATSAPP_WABA_ID>/message_templates?name=<name>&fields=name,status,category,language`
+  (same token). Only an exact name + language match with `status=APPROVED` and `category=UTILITY` is sent. Answers
+  are cached 10 minutes per process; errors are not cached and mean "not approved" (reason code logged:
+  `template_not_configured`, `template_not_found`, `template_not_approved`, `template_category_not_utility`,
+  `template_status_unavailable`). Unset variable → no Graph call at all.
+- **Send policy.** `license_active` is a system template: `never` unless the order is `active`; `auto` in a
+  customer-initiated thread or with transactional opt-in; otherwise a board draft, as for every template.
+- **Recipient.** Only a lead whose contact channel is WhatsApp; others get the e-mail only.
+- **At most once.** The order-notice worker marks the WhatsApp step before sending; a crash mid-send is never
+  repeated. A Graph failure is not retried (outbox `failed`, as for every message).
 
 Parameter values are customer-facing Spanish, never empty, and the rendered body reuses the same
 strings (only the displayed text changes; stored dates stay ISO / `timestamptz`):
@@ -220,6 +242,8 @@ offer the handoff link with `reason: voice_note` instead of asking the customer 
   to the web voice agent).
 - No case-follow-up template for human answers after 24 h yet; use an existing utility template or
   escalate.
+- Only the licence-active template is checked against WhatsApp Manager before sending; the other templates are
+  sent as configured (Meta rejects an unapproved one and the outbox message becomes `failed`).
 - Meta's business-scoped user ids (if a webhook omits `from`) are not handled yet; such messages are
   dropped by the parser.
 - A single business phone number per deployment.

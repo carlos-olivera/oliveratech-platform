@@ -136,6 +136,31 @@ export function licenseActiveEmailEs(r: {
   };
 }
 
+/** Fallback of the licence-active WhatsApp greeting when no name is on file. */
+export const LICENSE_ACTIVE_NAME_FALLBACK_ES = 'cliente';
+
+/**
+ * WhatsApp licence-active notice (utility template `LICENSE_ACTIVE_WA_TEMPLATE`, Meta name e.g.
+ * `service_activated`). Body parameters in order: {{1}} customer name, {{2}} domain, {{3}} plan title,
+ * {{4}} number of users. Never empty; the stored body reuses the same strings.
+ */
+export function licenseActiveWhatsAppCopy(r: {
+  name: string | null;
+  domain: string | null;
+  plan: string;
+  seats: number;
+}): { text: string; params: string[] } {
+  const name = r.name?.trim() || LICENSE_ACTIVE_NAME_FALLBACK_ES;
+  const domain = r.domain?.trim() || 'tu dominio';
+  const seats = String(r.seats);
+  return {
+    text:
+      `Hola ${name}: tu servicio ${r.plan} para ${domain} (${seats} ${r.seats === 1 ? 'usuario' : 'usuarios'}) ` +
+      'ya está activo.',
+    params: [name, domain, r.plan, seats],
+  };
+}
+
 /** E-mail to the customer when the promised activation time passed (delay notice + refund option). */
 export function activationDelayEmailEs(r: { orderId: string }): { subject: string; text: string } {
   return {

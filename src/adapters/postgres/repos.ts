@@ -12,6 +12,7 @@ import type {
   LedgerEntry,
   LedgerEntryInput,
   Order,
+  OrderNotice,
   OutboxMessage,
   PaymentEventRecord,
   Quote,
@@ -424,6 +425,39 @@ const toSession = (r: Row): CustomerSession => ({
   revokedAt: dn(r.revoked_at),
   revokedReason: r.revoked_reason,
 });
+
+const toOrderNotice = (r: Row): OrderNotice => ({
+  id: r.id,
+  orderId: r.order_id,
+  kind: r.kind,
+  status: r.status,
+  attempts: num(r.attempts),
+  nextAttemptAt: d(r.next_attempt_at),
+  lockedUntil: dn(r.locked_until),
+  lockToken: r.lock_token,
+  emailOutcome: r.email_outcome,
+  whatsappOutcome: r.whatsapp_outcome,
+  lastErrorCode: r.last_error_code,
+  createdAt: d(r.created_at),
+  updatedAt: d(r.updated_at),
+  completedAt: dn(r.completed_at),
+});
+
+const NOTICE_COLUMNS: Record<string, string> = {
+  status: 'status',
+  nextAttemptAt: 'next_attempt_at',
+  lockedUntil: 'locked_until',
+  lockToken: 'lock_token',
+  emailOutcome: 'email_outcome',
+  whatsappOutcome: 'whatsapp_outcome',
+  lastErrorCode: 'last_error_code',
+  updatedAt: 'updated_at',
+  completedAt: 'completed_at',
+};
+
+/** Same predicate as the memory adapter: pending and due, or processing with an expired lease. */
+const NOTICE_CLAIMABLE_SQL = `((status = 'pending' AND next_attempt_at <= $2)
+  OR (status = 'processing' AND (locked_until IS NULL OR locked_until < $2)))`;
 
 const toReminder = (r: Row): RenewalReminder => ({
   id: r.id,
@@ -1379,6 +1413,15 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
       },
       get: (id) => one('SELECT * FROM orders WHERE id = $1', [id], toOrder),
       listForLead: (id) => many('SELECT * FROM orders WHERE lead_id = $1 ORDER BY created_at', [id], toOrder),
+      async listStalledForAdvance(before, limit) {
+        const r = await q(
+          `SELECT id FROM orders
+           WHERE (state = 'data_confirmed' OR (state = 'paid' AND confirmation IS NOT NULL)) AND updated_at < $1
+           ORDER BY updated_at, id LIMIT $2`,
+          [before, limit],
+        );
+        return r.rows.map((x) => String(x.id));
+      },
       async transition(id, from, to, at, holdReason) {
         const r = await q(
           'UPDATE orders SET state = $3, hold_reason = $5, updated_at = $4 WHERE id = $1 AND state = $2',
@@ -2963,6 +3006,61 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
         ),
       async deleteForSubscription(id) {
         await q('DELETE FROM renewal_reminders WHERE subscription_id = $1', [id]);
+      },
+    },
+    orderNotices: {
+      async insertIfNew(x) {
+        const r = await q(
+          `INSERT INTO order_notices (id, order_id, kind, status, attempts, next_attempt_at, locked_until, lock_token, email_outcome, whatsapp_outcome, last_error_code, created_at, updated_at, completed_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) ON CONFLICT (order_id, kind) DO NOTHING`,
+          [
+            x.id,
+            x.orderId,
+            x.kind,
+            x.status,
+            x.attempts,
+            x.nextAttemptAt,
+            x.lockedUntil,
+            x.lockToken,
+            x.emailOutcome,
+            x.whatsappOutcome,
+            x.lastErrorCode,
+            x.createdAt,
+            x.updatedAt,
+            x.completedAt,
+          ],
+        );
+        return r.rowCount === 1;
+      },
+      get: (orderId, kind) =>
+        one('SELECT * FROM order_notices WHERE order_id = $1 AND kind = $2', [orderId, kind], toOrderNotice),
+      async listDue(now, limit) {
+        const r = await q(
+          `SELECT id FROM order_notices WHERE status IN ('pending','processing')
+             AND ${NOTICE_CLAIMABLE_SQL.replaceAll('$2', '$1')} ORDER BY next_attempt_at, id LIMIT $2`,
+          [now, limit],
+        );
+        return r.rows.map((x) => String(x.id));
+      },
+      // One statement: the row is locked with SKIP LOCKED (a concurrent worker gets nothing) and leased.
+      claim: (id, now, leaseUntil, token) =>
+        one(
+          `UPDATE order_notices SET status = 'processing', attempts = attempts + 1,
+             locked_until = $3, lock_token = $4, updated_at = $2
+           WHERE id = (SELECT id FROM order_notices WHERE id = $1 AND ${NOTICE_CLAIMABLE_SQL} FOR UPDATE SKIP LOCKED)
+           RETURNING *`,
+          [id, now, leaseUntil, token],
+          toOrderNotice,
+        ),
+      async patchLeased(id, token, patch) {
+        const { sets, values } = setClause(patch, NOTICE_COLUMNS, 2);
+        if (sets.length === 0) return true;
+        const r = await q(`UPDATE order_notices SET ${sets.join(', ')} WHERE id = $1 AND lock_token = $2`, [
+          id,
+          token,
+          ...values,
+        ]);
+        return r.rowCount === 1;
       },
     },
     rc: {

@@ -11,6 +11,7 @@ import { createPool } from './adapters/postgres/db.js';
 import { PgPriceTable } from './adapters/postgres/price-table.js';
 import { createPgRepos, pgTx } from './adapters/postgres/repos.js';
 import { GraphWhatsAppClient } from './adapters/whatsapp/graph-client.js';
+import { GraphWhatsAppTemplateStatusReader } from './adapters/whatsapp/template-status.js';
 import { MetaWhatsAppWebhookVerifier } from './adapters/whatsapp/webhook.js';
 import { NoopAnalyticsSink, PostHogAnalyticsSink } from './adapters/analytics/index.js';
 import { ElevenLabsAccountClient } from './adapters/elevenlabs/account.js';
@@ -35,7 +36,6 @@ import type {
   RcSettings,
   WebAgentSettings,
 } from './application/context.js';
-import { NoopLicenseActiveWhatsAppHook } from './adapters/invoicing/index.js';
 import { FakeResellerProviderClient } from './adapters/reseller-provider/fake-client.js';
 import { HttpFinanceWebhookSender } from './adapters/reseller-provider/finance-webhook.js';
 import { HttpResellerProviderClient } from './adapters/reseller-provider/http-client.js';
@@ -152,7 +152,6 @@ export function buildRcSettings(config: Config, logger: Logger, now: () => Date)
             now,
           })
         : null,
-    whatsappHook: new NoopLicenseActiveWhatsAppHook(),
   };
 }
 
@@ -256,7 +255,18 @@ export async function buildApp(config: Config, opts: { logger?: Logger } = {}): 
           templateLanguage: config.WHATSAPP_TEMPLATE_LANGUAGE,
           freeServiceMonthly: config.WHATSAPP_FREE_SERVICE_MONTHLY,
           freeServiceWarnAt: config.WHATSAPP_FREE_SERVICE_WARN_AT,
+          licenseActiveTemplate: config.LICENSE_ACTIVE_WA_TEMPLATE ?? null,
         },
+        // Approval gate of code-sent templates (read-only Graph call, cached 10 min); only when one is configured.
+        templateStatus: config.LICENSE_ACTIVE_WA_TEMPLATE
+          ? new GraphWhatsAppTemplateStatusReader({
+              accessToken: config.WHATSAPP_ACCESS_TOKEN as string,
+              wabaId: config.WHATSAPP_WABA_ID as string,
+              graphVersion: config.WHATSAPP_GRAPH_VERSION,
+              timeoutMs: config.WHATSAPP_GRAPH_TIMEOUT_MS,
+              logger,
+            })
+          : null,
       }
     : null;
   // Analytics: PostHog only with key + host + pseudonym key (fail closed on privacy, never crash).

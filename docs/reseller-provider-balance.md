@@ -48,13 +48,14 @@ verified charge.paid (PaymentEventService)
   │ tax invoice enqueued IN the payment transaction (enqueueInvoiceInTx) — both paths, once per charge
   ├─ reserved: reservation pinned; after data confirmation:
   │     live balance − other reservations ≥ required ? ─► provisioning: rc_order_attempt row, provider add order
-  │                                                         ├─ ok ─► active, reservation consumed, rc_debit
+  │                                                         ├─ ok ─► active, reservation consumed, rc_debit,
+  │                                                         │        customer "licencia activa" (e-mail + WhatsApp)
   │                                                         └─ fail ─► failed (+ board task), reservation released
   │                                                  : no ─► awaiting_balance (alerts)
   └─ pending_balance ─► awaiting_balance at once (finance e-mail + rc.order.awaiting_balance webhook)
 awaiting_balance
   ├─ finance release (POST /admin/rc/release-pending, pnpm rc:release): real balance, FIFO by paid_at,
-  │     activate while it fits and the caps allow ─► customer e-mail "licencia activa" ─► rc.release.completed
+  │     activate while it fits and the caps allow ─► customer "licencia activa" (same notice) ─► rc.release.completed
   ├─ SLA (paid_at + 2 business hours) passed ─► once: finance alert + rc.order.sla_breached,
   │     customer delay notice offering a refund, board task refund_option
   └─ board cancel (pnpm board cancel-order) — refund handled manually
@@ -275,8 +276,10 @@ export function verify(secret, header, rawBody, nowSeconds = Math.floor(Date.now
   at most once per 12 h.
 - **Proxy missing** (production, §9a): finance e-mail + `rc.proxy.missing` webhook + `escalation` board task, at
   most once per 12 h.
-- Customer: "Tu licencia ya está activa" e-mail after a release. WhatsApp: `LicenseActiveWhatsAppHook` is a
-  no-op (`TODO(whatsapp-license-active-template)`): outside the 24 h window it needs an approved Meta template.
+- Customer: "Tu licencia ya está activa" e-mail **and** the WhatsApp template `LICENSE_ACTIVE_WA_TEMPLATE` (when
+  approved at Meta) for every activation — instant after payment or by the finance release — exactly once per order
+  (durable `order_notices` row written with the activation, retried by the 5-minute sweep). See
+  [automatic-sale.md](automatic-sale.md).
 
 ## 7. Invoicing (SIAT, wired)
 
@@ -440,7 +443,10 @@ fixed IP: `OT_RC_PROXY_URL=http://user:pass@host:3128` (secret).
 - No automatic retry of failed reseller provider orders; no reconciliation against provider invoices/transactions beyond the ledger
   totals (the provider statement remains the source of truth).
 - The notice text says "sábados hasta las 16:00" verbatim even if `OT_BUSINESS_HOURS_SATURDAY` changes.
-- WhatsApp licence-active notice needs an approved Meta template (hook is a no-op).
+- WhatsApp licence-active notice is sent only once the `service_activated` template is approved at Meta and
+  `LICENSE_ACTIVE_WA_TEMPLATE` is set ([automatic-sale.md](automatic-sale.md)).
+- The automatic sale end to end, step by step, and the points still needing an owner decision:
+  [automatic-sale.md §3–4](automatic-sale.md).
 - `manual_adjustment` ledger rows have no board command yet.
 
 ## 13. Caps and FX administration (DB-backed, audited)

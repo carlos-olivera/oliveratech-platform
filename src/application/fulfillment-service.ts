@@ -2,6 +2,7 @@ import { DomainError } from '../domain/errors.js';
 import type { Order } from '../domain/model.js';
 import type { ProvisioningOutcome } from '../domain/products/plugin.js';
 import { analyticsOf, type AppContext, createBoardTask } from './context.js';
+import type { LicenseActiveNotifier } from './license-active-notifier.js';
 import { loadOrder, transitionOrder } from './orders.js';
 import type { RcBalanceService } from './rc-balance-service.js';
 
@@ -19,6 +20,8 @@ export class FulfillmentService {
     private readonly onActive: ((orderId: string) => Promise<void>) | null = null,
     /** Wholesaler balance gate (OT_RC_ENABLED=true); null keeps the ungated behaviour. */
     private readonly rc: RcBalanceService | null = null,
+    /** Customer "licence active" notice (durable row in the activation tx, processed post-commit). */
+    private readonly notices: LicenseActiveNotifier | null = null,
   ) {}
 
   private gateFor(order: Order): RcBalanceService | null {
@@ -115,8 +118,38 @@ export class FulfillmentService {
   }
 
   /**
+   * Crash-safety sweep of the automatic activation: re-runs `advance` (idempotent, guarded transitions; the
+   * wholesaler gate re-reads the balance and keeps its unique reseller provider attempt row) for orders left in
+   * `data_confirmed`, or `paid` with confirmed data, for longer than `olderThanMs` — e.g. the process died
+   * between the payment commit and the post-commit `advance`. Never touches `provisioning` (a reseller provider call may
+   * have happened: humans check) nor held orders. Never throws.
+   */
+  async resumeStalled(opts: { olderThanMs?: number; limit?: number } = {}): Promise<{ resumed: number }> {
+    const before = new Date(this.ctx.clock.now().getTime() - (opts.olderThanMs ?? 10 * 60_000));
+    let resumed = 0;
+    try {
+      for (const id of await this.ctx.repos.orders.listStalledForAdvance(before, opts.limit ?? 20)) {
+        try {
+          const after = await this.advance(id);
+          resumed++;
+          this.ctx.logger.warn('stalled paid order advanced by the sweep', {
+            orderId: id,
+            state: after.state,
+          });
+        } catch (err) {
+          this.ctx.logger.error('stalled order advance failed', { orderId: id, err });
+        }
+      }
+    } catch (err) {
+      this.ctx.logger.warn('stalled order sweep failed', { err });
+    }
+    return { resumed };
+  }
+
+  /**
    * Runs the provisioner for an order already claimed (state `provisioning`) and records the outcome.
-   * Also used by the wholesaler release run (awaiting_balance → provisioning).
+   * Also used by the wholesaler release run (awaiting_balance → provisioning), so both activation paths
+   * share the post-activation steps (account update, licence-active notice).
    */
   async provisionClaimed(order: Order, balanceBeforeMinor: number | null = null): Promise<Order> {
     const { clock } = this.ctx;
@@ -143,7 +176,10 @@ export class FulfillmentService {
           now,
         );
         await tx.leads.update(order.leadId, { stage: 'won', lastActivityAt: now });
-        return transitionOrder(tx, order, 'active', now);
+        const active = await transitionOrder(tx, order, 'active', now);
+        // Same transaction: the notice exists iff the activation committed (exactly once per order).
+        await this.notices?.enqueueIn(tx, active, now);
+        return active;
       }
       await tx.orders.setProvisioningResult(
         order.id,
@@ -174,6 +210,8 @@ export class FulfillmentService {
         });
       }
     }
+    // After the account update (it records the confirmed admin e-mail the notice goes to). Never throws.
+    if (final.state === 'active' && this.notices) await this.notices.afterActive(final.id);
     return final;
   }
 }

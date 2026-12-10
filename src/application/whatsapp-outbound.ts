@@ -1,7 +1,11 @@
 import type { Lead, OutboxMessage, Thread, WhatsAppMessageRecord } from '../domain/model.js';
 import type { TransactionalTemplate } from '../domain/send-policy.js';
 import { isServiceWindowOpen, usageMonth, type WhatsAppTemplateCategory } from '../domain/whatsapp.js';
-import type { WhatsAppClient, WhatsAppWebhookVerifier } from '../ports/whatsapp.js';
+import type {
+  WhatsAppClient,
+  WhatsAppTemplateStatusReader,
+  WhatsAppWebhookVerifier,
+} from '../ports/whatsapp.js';
 import { accountsOf, type AppContext, createBoardTask } from './context.js';
 
 export interface WhatsAppSettings {
@@ -10,6 +14,11 @@ export interface WhatsAppSettings {
   /** Free service (free-form) messages per calendar month (UTC) and the warning threshold. */
   freeServiceMonthly: number;
   freeServiceWarnAt: number;
+  /**
+   * WhatsApp name of the licence-active utility template (`LICENSE_ACTIVE_WA_TEMPLATE`); null/absent = the
+   * notice is never sent over WhatsApp.
+   */
+  licenseActiveTemplate?: string | null;
 }
 
 /** Everything the WhatsApp channel needs; null in AppContext when the channel is disabled. */
@@ -17,6 +26,8 @@ export interface WhatsAppChannel {
   client: WhatsAppClient;
   verifier: WhatsAppWebhookVerifier;
   settings: WhatsAppSettings;
+  /** Template status in WhatsApp Manager (approval gate of code-sent templates); absent = never approved. */
+  templateStatus?: WhatsAppTemplateStatusReader | null;
 }
 
 /**
@@ -62,9 +73,36 @@ export class WhatsAppOutbound {
 
   /** Templates of deterministic jobs; their WhatsApp name is configuration (unset = not configured). */
   private systemTemplate(templateId: string): { name: string; category: WhatsAppTemplateCategory } | null {
-    if (templateId !== 'renewal_reminder') return null;
-    const name = accountsOf(this.ctx).reminders.whatsappTemplate;
+    const name =
+      templateId === 'renewal_reminder'
+        ? accountsOf(this.ctx).reminders.whatsappTemplate
+        : templateId === 'license_active'
+          ? (this.wa.settings.licenseActiveTemplate ?? null)
+          : null;
     return name ? { name, category: 'utility' } : null;
+  }
+
+  /**
+   * Approval gate of the licence-active template: configured AND reported by WhatsApp Manager as APPROVED in
+   * category UTILITY for the configured language. Fail closed: unset, unknown, unreadable (any error) or
+   * another category → not approved (reason code logged, nothing else).
+   */
+  async licenseActiveTemplateApproved(): Promise<{ approved: true } | { approved: false; reason: string }> {
+    const name = this.wa.settings.licenseActiveTemplate;
+    if (!name) return { approved: false, reason: 'template_not_configured' };
+    const reader = this.wa.templateStatus;
+    let reason: string;
+    if (!reader) reason = 'template_status_unavailable';
+    else {
+      const r = await reader.lookup(name, this.wa.settings.templateLanguage).catch(() => null);
+      if (!r || !r.ok) reason = 'template_status_unavailable';
+      else if (!r.template) reason = 'template_not_found';
+      else if (r.template.status.toUpperCase() !== 'APPROVED') reason = 'template_not_approved';
+      else if (r.template.category.toUpperCase() !== 'UTILITY') reason = 'template_category_not_utility';
+      else return { approved: true };
+    }
+    this.ctx.logger.warn('licence-active whatsapp template not usable', { errorCode: reason });
+    return { approved: false, reason };
   }
 
   async deliver(input: {
@@ -83,6 +121,11 @@ export class WhatsAppOutbound {
       : null;
     if (msg.templateId && (!tpl || !input.templateParams))
       return { ok: false, recordId: null, reason: 'template_not_configured', errorCode: null };
+    if (msg.templateId === 'license_active') {
+      // Re-checked at delivery (a board-approved draft may come later): never send an unapproved template.
+      const gate = await this.licenseActiveTemplateApproved();
+      if (!gate.approved) return { ok: false, recordId: null, reason: gate.reason, errorCode: null };
+    }
     if (!tpl && !this.channelRules(thread).freeTextWindowOpen) {
       // No API call: Meta would reject it (131047) and it must not be sent anyway.
       return { ok: false, recordId: null, reason: 'service_window_closed', errorCode: null };

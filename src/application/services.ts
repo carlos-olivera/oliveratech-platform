@@ -14,6 +14,8 @@ import { CustomerAuthService } from './customer-auth-service.js';
 import { FinanceService } from './finance-service.js';
 import { FulfillmentService } from './fulfillment-service.js';
 import { HandoffService } from './handoff-service.js';
+import { LicenseActiveNotifier } from './license-active-notifier.js';
+import { WhatsAppLicenseActiveHook } from './license-active-whatsapp.js';
 import type { KbService } from './kb-service.js';
 import { MessagingService } from './messaging-service.js';
 import { PaymentEventService } from './payment-event-service.js';
@@ -51,6 +53,8 @@ export interface Services {
   /** Wholesaler (reseller provider) balance gate and its release/SLA/reconcile service; null when OT_RC_ENABLED=false. */
   rc: RcBalanceService | null;
   rcRelease: RcReleaseService | null;
+  /** "Licence active" customer notices (order_notices worker + sweep); null when OT_RC_ENABLED=false. */
+  licenseNotices: LicenseActiveNotifier | null;
   billing: BillingIdentityService;
   invoicing: InvoiceIssuanceService;
   invoiceInbound: InvoiceInboundService;
@@ -64,6 +68,17 @@ export function createServices(
 ): Services {
   const crm = new CrmService(ctx);
   const rc = ctx.rc ? new RcBalanceService(ctx, ctx.rc) : null;
+  const waOutbound = ctx.whatsapp ? new WhatsAppOutbound(ctx, ctx.whatsapp) : null;
+  const messaging = new MessagingService(ctx, crm, waOutbound);
+  // "Licence active" notice for every activation of the gated product (instant and finance release).
+  const licenseNotices =
+    ctx.rc && rc
+      ? new LicenseActiveNotifier(
+          ctx,
+          ctx.rc.whatsappHook ?? new WhatsAppLicenseActiveHook(ctx, messaging, waOutbound),
+          (order) => rc.appliesTo(order.productType),
+        )
+      : null;
   // The account service is built below; activation reaches it through this late-bound hook.
   let accounts: AccountService | null = null;
   const fulfillment = new FulfillmentService(
@@ -72,9 +87,8 @@ export function createServices(
       await accounts?.onOrderActive(orderId);
     },
     rc,
+    licenseNotices,
   );
-  const waOutbound = ctx.whatsapp ? new WhatsAppOutbound(ctx, ctx.whatsapp) : null;
-  const messaging = new MessagingService(ctx, crm, waOutbound);
   const quotes = new QuoteService(ctx, rc);
   const charges = new ChargeService(ctx, chargeOpts, rc);
   const handoffs = new HandoffService(ctx);
@@ -111,6 +125,7 @@ export function createServices(
     renewalReminders: new RenewalReminderService(ctx, crm, messaging),
     rc,
     rcRelease: rc ? new RcReleaseService(ctx, rc, fulfillment) : null,
+    licenseNotices,
     billing,
     invoicing,
     invoiceInbound,

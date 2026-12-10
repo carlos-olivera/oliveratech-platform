@@ -2,6 +2,7 @@ import { formatBoliviaDate, type Subscription } from '../domain/accounts.js';
 import {
   CHARGE_EXPIRY_MISSING_ES,
   CHARGE_REFERENCE_MISSING_ES,
+  licenseActiveWhatsAppCopy,
   orderStateLabelEs,
   policyLabelEs,
   renewalReminderCopy,
@@ -27,7 +28,8 @@ export interface SendMessageInput {
   leadId: string;
   threadId: string | null;
   kind: OutboundKind;
-  templateId: TransactionalTemplate | null;
+  /** `license_active` is a system template (order-notice worker only; MCP accepts transactional ones). */
+  templateId: TransactionalTemplate | 'license_active' | null;
   orderId: string | null;
   /** Free text (replies, marketing drafts). Ignored for templates: code renders their body. */
   body: string | null;
@@ -59,7 +61,7 @@ export class MessagingService {
   ) {}
 
   private async renderTemplate(
-    templateId: TransactionalTemplate,
+    templateId: TransactionalTemplate | 'license_active',
     order: Order,
     lead: Lead,
   ): Promise<RenderedTemplate> {
@@ -132,7 +134,34 @@ export class MessagingService {
           params: [order.id, item, state],
         };
       }
+      case 'license_active': {
+        if (order.state !== 'active') throw new DomainError('invalid_input', 'Order is not active');
+        let plan = order.sku;
+        try {
+          plan = this.ctx.products.sku(order.productType, order.sku).title;
+        } catch {
+          // unknown SKU: keep the code
+        }
+        const copy = licenseActiveWhatsAppCopy({
+          name: await this.customerNameOf(order, lead),
+          domain: typeof order.facts.domain === 'string' ? order.facts.domain : null,
+          plan,
+          seats: order.quantity,
+        });
+        return { body: copy.text, params: copy.params };
+      }
     }
+  }
+
+  /** Greeting name: the order's billing legal name, else the customer's, else the lead's display name. */
+  private async customerNameOf(order: Order, lead: Lead): Promise<string | null> {
+    if (lead.erasedAt) return null;
+    const { repos } = this.ctx;
+    const identity = await repos.billingIdentities.get(order.id);
+    if (identity?.legalName) return identity.legalName;
+    const customer = await repos.customers.getByLead(order.leadId);
+    if (customer && !customer.erasedAt && customer.legalName) return customer.legalName;
+    return lead.displayName;
   }
 
   async send(input: SendMessageInput): Promise<{
@@ -421,8 +450,9 @@ export class MessagingService {
       try {
         const order = msg.orderId ? await repos.orders.get(msg.orderId) : null;
         if (msg.templateId && order)
-          templateParams = (await this.renderTemplate(msg.templateId as TransactionalTemplate, order, lead))
-            .params;
+          templateParams = (
+            await this.renderTemplate(msg.templateId as TransactionalTemplate | 'license_active', order, lead)
+          ).params;
       } catch (e) {
         if (!(e instanceof DomainError)) throw e;
         await repos.outbox.decide(msg.id, 'failed', by, this.ctx.clock.now());

@@ -12,6 +12,7 @@ import type {
   LedgerEntry,
   LedgerEntryInput,
   Order,
+  OrderNotice,
   OutboxMessage,
   PaymentEventRecord,
   Quote,
@@ -148,6 +149,11 @@ export interface OrderRepo {
   setProvisioningResult(id: string, r: Order['provisioningResult'], at: Date): Promise<void>;
   /** Data-subject erasure: replaces customer facts and confirmed values with a redaction marker. */
   redactPersonalData(id: string, at: Date): Promise<void>;
+  /**
+   * Activation sweep: ids of orders a post-payment `advance` should have moved on but did not (crash after
+   * the payment commit) — `data_confirmed`, or `paid` with confirmed data — last updated before `before`.
+   */
+  listStalledForAdvance(before: Date, limit: number): Promise<string[]>;
 }
 
 export interface QuoteRepo {
@@ -636,6 +642,39 @@ export interface RenewalReminderRepo {
   deleteForSubscription(subscriptionId: string): Promise<void>;
 }
 
+/**
+ * Order notices (transactional outbox, one row per order and kind). Claimable: `pending` and due, or
+ * `processing` with an expired lease (crash while sending).
+ */
+export interface OrderNoticeRepo {
+  /** Returns false when the (order, kind) row exists (exactly once). */
+  insertIfNew(n: OrderNotice): Promise<boolean>;
+  get(orderId: string, kind: OrderNotice['kind']): Promise<OrderNotice | null>;
+  /** Ids of claimable rows, oldest due first. */
+  listDue(now: Date, limit: number): Promise<string[]>;
+  /** Atomic claim with a lease (`processing`, attempts + 1); null when another worker holds it or it is done. */
+  claim(id: string, now: Date, leaseUntil: Date, token: string): Promise<OrderNotice | null>;
+  /** Updates the row only while this worker still holds the lease (same token). */
+  patchLeased(
+    id: string,
+    token: string,
+    patch: Partial<
+      Pick<
+        OrderNotice,
+        | 'status'
+        | 'nextAttemptAt'
+        | 'lockedUntil'
+        | 'lockToken'
+        | 'emailOutcome'
+        | 'whatsappOutcome'
+        | 'lastErrorCode'
+        | 'updatedAt'
+        | 'completedAt'
+      >
+    >,
+  ): Promise<boolean>;
+}
+
 // ---------------------------------------------------------------- wholesaler balance gate (reseller provider)
 
 /**
@@ -879,6 +918,7 @@ export interface Repos {
   invoiceSmokeJobs: InvoiceSmokeJobRepo;
   invoiceJobs: InvoiceJobRepo;
   inboundEmails: InboundEmailRepo;
+  orderNotices: OrderNoticeRepo;
 }
 
 /** Runs `fn` atomically. The Postgres adapter binds all repos to one transaction. */

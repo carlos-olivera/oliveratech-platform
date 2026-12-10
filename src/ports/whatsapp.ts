@@ -79,3 +79,27 @@ export interface WhatsAppWebhookVerifier {
   /** Parses a (verified) payload into normalized batches; unknown shapes yield empty batches. */
   parse(payload: unknown): WhatsAppBatch[];
 }
+
+// ---------------------------------------------------------------- template status (WhatsApp Manager)
+
+/** A template as WhatsApp Manager reports it (Graph `message_templates`); values as Meta returns them. */
+export interface WhatsAppTemplateInfo {
+  name: string;
+  language: string;
+  /** e.g. `APPROVED`, `PENDING`, `REJECTED`, `PAUSED`, `DISABLED`. */
+  status: string;
+  /** e.g. `UTILITY`, `MARKETING`, `AUTHENTICATION`. */
+  category: string;
+}
+
+export type WhatsAppTemplateLookup =
+  | { ok: true; template: WhatsAppTemplateInfo | null }
+  | { ok: false; reason: 'timeout' | 'network' | 'http_error' | 'invalid_response' };
+
+/**
+ * Read-only status of a registered template (is it approved, in which category). Implementations never
+ * throw and never log the token; callers treat anything but an approved UTILITY template as "do not send".
+ */
+export interface WhatsAppTemplateStatusReader {
+  lookup(name: string, language: string): Promise<WhatsAppTemplateLookup>;
+}

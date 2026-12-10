@@ -1,5 +1,4 @@
 import { addBusinessHours, isOpen } from '../domain/business-calendar.js';
-import { normalizeEmail } from '../domain/accounts.js';
 import { pendingBalanceNoticeEs } from '../domain/customer-copy.js';
 import { DomainError, notFound } from '../domain/errors.js';
 import { BILLING_ERRORS, type BillingIdentity, isSinFactura } from '../domain/invoicing.js';
@@ -21,6 +20,7 @@ import { boliviaDay, boliviaDayRange } from '../domain/time.js';
 import { RC_PROXY_NOT_CONFIGURED, RcUnavailableError } from '../ports/reseller-provider.js';
 import type { Repos } from '../ports/repositories.js';
 import { type AppContext, createBoardTask, invoicingOf, type RcSettings } from './context.js';
+import { customerNoticeEmail } from './customer-contacts.js';
 import { loadOrder, transitionOrder } from './orders.js';
 import { availableOf, type BalanceSnapshot, RcAlerts } from './rc-alerts.js';
 import { RcLimitsService } from './rc-limits-service.js';
@@ -802,22 +802,8 @@ export class RcBalanceService {
   }
 
   /** The customer's e-mail on file: account contacts (verified first), the confirmed admin e-mail, the lead. */
-  async customerEmailOf(order: Order): Promise<string | null> {
-    const customer = await this.ctx.repos.customers.getByLead(order.leadId);
-    if (customer && !customer.erasedAt) {
-      const emails = (await this.ctx.repos.contacts.listForCustomer(customer.id)).filter(
-        (c) => c.kind === 'email' && !c.removedAt,
-      );
-      const best = emails.find((c) => c.verifiedAt) ?? emails[0];
-      if (best) return best.value;
-    }
-    const confirmed = order.confirmation?.values.adminEmail;
-    const fromConfirmation = typeof confirmed === 'string' ? normalizeEmail(confirmed) : null;
-    if (fromConfirmation) return fromConfirmation;
-    const lead = await this.ctx.repos.leads.get(order.leadId);
-    if (lead && !lead.erasedAt && lead.contactChannel === 'email' && lead.contactHandle)
-      return normalizeEmail(lead.contactHandle);
-    return null;
+  customerEmailOf(order: Order): Promise<string | null> {
+    return customerNoticeEmail(this.ctx.repos, order);
   }
 
   /** Read view for get_order_status / create_quote (no balance figures for customer-facing roles). */

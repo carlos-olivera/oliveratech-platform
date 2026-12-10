@@ -309,6 +309,29 @@ export interface OutboxMessage {
   invoiceJobId?: string | null;
 }
 
+/**
+ * Durable customer notice tied to an order event (transactional outbox, `order_notices`): written in the
+ * transaction that made the order `active`, processed after the commit, retried by a sweep. Exactly one
+ * per (order, kind). Holds reason codes only — never addresses, names or message text.
+ */
+export interface OrderNotice {
+  id: string;
+  orderId: string;
+  kind: 'license_active';
+  status: 'pending' | 'processing' | 'done' | 'failed';
+  attempts: number;
+  nextAttemptAt: Date;
+  lockedUntil: Date | null;
+  lockToken: string | null;
+  /** Per-channel outcome (`sent`, a skip/failure reason code); null = still to do. */
+  emailOutcome: string | null;
+  whatsappOutcome: string | null;
+  lastErrorCode: string | null;
+  createdAt: Date;
+  updatedAt: Date;
+  completedAt: Date | null;
+}
+
 // ---------------------------------------------------------------- WhatsApp channel
 
 /**

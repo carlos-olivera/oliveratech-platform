@@ -43,6 +43,7 @@ privacidad y sus bases legales a su jurisdicción.
 | Códigos de inicio de sesión      | `auth_otp_challenges`                                        | solo HMAC del correo, del código y de la IP (con clave `AUTH_CODE_PEPPER`)                                                                                                                                                                                                             | inicio de sesión sin contraseña, límites de tasa                                   |
 | Sesiones del portal              | `customer_sessions`                                          | ids de cliente/contacto, método, marcas de tiempo, sha256 del token de la cookie                                                                                                                                                                                                       | autenticación                                                                      |
 | Recordatorios de renovación      | `renewal_reminders` (+ `outbox`)                             | suscripción, hito, canal, id de contacto; el cuerpo del mensaje vive en `outbox`                                                                                                                                                                                                       | avisos de renovación (aprobados por el directorio por defecto)                     |
+| Avisos de pedido                 | `order_notices` (+ `outbox` para WhatsApp)                   | ninguno: id del pedido, estado, códigos de motivo por canal, marcas de tiempo; el cuerpo de WhatsApp (nombre, dominio) vive en `outbox`                                                                                                                                                | aviso de "licencia activa" exactamente una vez por pedido                          |
 | Compuerta de saldo del mayorista | tablas `rc_*` (ver docs/reseller-provider-balance.es.md)     | ninguno: ids de pedido, montos en la moneda de la cuenta del proveedor reseller, marcas de tiempo, códigos de motivo, ids de pedido del proveedor reseller; la auditoría de topes/tipo de cambio (`rc_admin_audit`) también guarda la etiqueta `requested_by` del operador y el motivo | comprar licencias al mayorista, conciliación                                       |
 
 **Agente web (ElevenLabs).** El webhook post-llamada nunca guarda la transcripción ni el audio (habilita en
@@ -174,9 +175,11 @@ Según la configuración:
 - **Alertas de finanzas** (solo cuando están configuradas): la dirección de correo de finanzas
   (`OT_FINANCE_ALERT_EMAIL`, vía Resend) y el webhook del agente de finanzas reciben el id del pedido, el SKU, la
   cantidad, el plazo, los montos en la moneda de la cuenta del proveedor reseller (BOB) y la razón social del cliente — nunca el
-  NIT, el correo, el teléfono ni el dominio. Cuando se libera un pedido retenido por saldo del mayorista, el
-  cliente recibe un aviso de "licencia activa" en su correo registrado, y un aviso de demora si se incumple el
-  SLA de activación (transaccional, sobre su propio pedido pagado).
+  NIT, el correo, el teléfono ni el dominio. Cuando se activa un pedido (justo después del pago o cuando se libera
+  un pedido retenido por saldo del mayorista), el cliente recibe un aviso de "licencia activa" en su correo
+  registrado, y un aviso de demora si se incumple el SLA de activación (transaccional, sobre su propio pedido
+  pagado); solo los leads de WhatsApp, una vez aprobada la plantilla, reciben además la plantilla de WhatsApp de
+  "licencia activa" (Meta recibe su número, nombre o razón social, dominio, plan y cantidad de usuarios).
 - **Proveedor de hosting y de base de datos** elegido por quien despliega.
 
 ## Seguridad del tratamiento

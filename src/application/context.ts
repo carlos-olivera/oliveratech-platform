@@ -171,7 +171,11 @@ export interface RcSettings {
   financeAlertEmail: string | null;
   /** Signed finance webhook; null → skipped. */
   webhook: FinanceWebhookSender | null;
-  whatsappHook: LicenseActiveWhatsAppHook;
+  /**
+   * Override of the WhatsApp licence-active notice (tests). Absent/null: the real hook
+   * (`WhatsAppLicenseActiveHook`), itself a no-op while `LICENSE_ACTIVE_WA_TEMPLATE` is unset or not approved.
+   */
+  whatsappHook?: LicenseActiveWhatsAppHook | null;
 }
 
 /** Replies of the invoicing provider through Resend Inbound (docs/siat-invoicing.md §5). */

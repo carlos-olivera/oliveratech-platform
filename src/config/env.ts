@@ -476,6 +476,16 @@ const schema = z
         .regex(/^[a-z0-9_]{1,512}$/, 'WhatsApp template names are lowercase letters, digits and _')
         .optional(),
     ),
+    /**
+     * Approved WhatsApp UTILITY template of the licence-active notice (e.g. `service_activated`); empty = no
+     * WhatsApp notice. Sent only while WhatsApp Manager reports it APPROVED (docs/whatsapp.md).
+     */
+    LICENSE_ACTIVE_WA_TEMPLATE: unsetIfEmpty(
+      z
+        .string()
+        .regex(/^[a-z0-9_]{1,512}$/, 'WhatsApp template names are lowercase letters, digits and _')
+        .optional(),
+    ),
 
     // Wholesaler (reseller provider) balance gate — docs/reseller-provider-balance.md. Inert unless OT_RC_ENABLED=true.
     OT_RC_ENABLED: bool.default(false),

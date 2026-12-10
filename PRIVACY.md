@@ -43,6 +43,7 @@ its jurisdiction.
 | Sign-in codes            | `auth_otp_challenges`                                        | HMAC of the e-mail, code and IP only (keyed with `AUTH_CODE_PEPPER`)                                                                                                                                                      | passwordless sign-in, rate limits                          |
 | Portal sessions          | `customer_sessions`                                          | customer/contact ids, method, timestamps, sha256 of the cookie token                                                                                                                                                      | authentication                                             |
 | Renewal reminders        | `renewal_reminders` (+ `outbox`)                             | subscription, milestone, channel, contact id; the message body lives in `outbox`                                                                                                                                          | renewal notices (approved by the board by default)         |
+| Order notices            | `order_notices` (+ `outbox` for WhatsApp)                    | none: order id, status, per-channel reason codes, timestamps; the WhatsApp body (name, domain) lives in `outbox`                                                                                                          | "licencia activa" notice exactly once per order            |
 | Wholesaler balance gate  | `rc_*` tables (see docs/reseller-provider-balance.md)        | none: order ids, amounts in the reseller provider account currency, timestamps, reason codes, reseller provider order ids; the caps/FX audit (`rc_admin_audit`) also keeps the operator's `requested_by` label and reason | buying licences at the wholesaler, reconciliation          |
 
 **Web agent (ElevenLabs).** The post-call webhook never stores the transcript or audio (enable only the
@@ -164,9 +165,11 @@ Depending on configuration:
   scope here).
 - **Finance alerts** (only when configured): the finance e-mail address (`OT_FINANCE_ALERT_EMAIL`, via Resend)
   and the finance agent webhook receive the order id, SKU, quantity, term, amounts in the reseller provider account currency (BOB) and the customer's razón
-  social — never NIT, e-mail, phone or domain. When an order held for wholesaler balance is released, the customer
-  receives a "licence active" notice at their e-mail on file, and a delay notice if the activation SLA is breached
-  (transactional, about their own paid order).
+  social — never NIT, e-mail, phone or domain. When an order is activated (right after payment or when an order held
+  for wholesaler balance is released), the customer receives a "licence active" notice at their e-mail on file, and a
+  delay notice if the activation SLA is breached (transactional, about their own paid order); WhatsApp leads only,
+  once the template is approved, also get the "licencia activa" WhatsApp template (Meta receives their number, name
+  or razón social, domain, plan and number of users).
 - **Hosting and database provider** chosen by the deployer.
 
 ## Security of processing

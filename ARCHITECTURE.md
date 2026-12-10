@@ -45,7 +45,8 @@ src/
                    WhatsAppClient + WhatsAppWebhookVerifier, PostCallWebhookVerifier + ElevenLabsAccount,
                    EmailSender, DocumentStorage, GoogleOidcClient (accounts.ts), InvoicingProvider +
                    InboundEmailSource + EmailWebhookVerifier (invoicing.ts), AnalyticsSink (analytics.ts),
-                   ResellerProviderClient, FinanceWebhookSender, LicenseActiveWhatsAppHook (reseller-provider.ts)
+                   ResellerProviderClient, FinanceWebhookSender, LicenseActiveWhatsAppHook (reseller-provider.ts),
+                   WhatsAppTemplateStatusReader (whatsapp.ts)
   application/     Use cases: quote, charge, payment events, fulfillment, messaging, CRM, KB, KB sync,
                    privacy, finance, board, channel gateway (WhatsApp inbound) + WhatsApp outbound,
                    analytics (metrics, KB gaps, abandonment sweep), WhatsApp → web handoff,
@@ -53,14 +54,15 @@ src/
                    customer accounts (account, customer auth, renewal reminders),
                    SIAT invoicing (billing identity, invoice request worker, provider replies, smoke test),
                    Reseller provider balance gate (rc-balance-service, rc-release-service, rc-alerts,
-                   rc-limits-service)
+                   rc-limits-service), licence-active notice (license-active-notifier + WhatsApp hook,
+                   order_notices outbox)
   adapters/        postgres/ (pg + pgvector), memory/, payments/fake-provider.ts,
                    payments/kaia-pay/{rest-provider,webhook-verifier}.ts, embeddings/, file price table,
                    recording channel gateway, whatsapp/{graph-client,webhook,fake-client}.ts,
                    analytics/ (no-op and PostHog sinks), elevenlabs/{webhook,account}.ts,
                    email/ (Resend sender, Resend Inbound client, Svix webhook verifier, fakes), storage/
                    (not configured + memory), postgres/fiscal-documents.ts, invoicing/ (not-configured, e-mail
-                   provider, mock, no-op WhatsApp licence hook), google/oidc.ts,
+                   provider, mock), google/oidc.ts, whatsapp/template-status.ts (approval gate),
                    reseller-provider/{http-client,fake-client,workspace-wholesaler,finance-webhook}.ts
   products/        workspace plugin + stub plugins (virtual-card, mobile-topup, software-subscription)
   mcp/             tools.ts (catalogue), roles.ts (deny-by-default allow-lists per role: attention,
@@ -390,7 +392,9 @@ breaches and `pnpm rc:reconcile` is a read-only reconciliation view. USD caps pe
 audited, adjustable with `pnpm rc:limits` or `/admin/rc/limits`; the USD→account-currency rate with `pnpm rc:fx` or
 `/admin/rc/fx-rate`) send everything else to humans; an `rc_order_attempt` entry in the append-only reseller provider ledger
 (`rc_ledger`, unique per order) is written before every reseller provider call, so nothing is bought twice. Nothing moves money
-(no top-ups, no refunds). Tax invoicing is not a gate step: the verified payment transaction enqueues it once per
+(no top-ups, no refunds). Every activation (instant or released) writes a durable `order_notices` row in its
+transaction and the customer gets the "licencia activa" e-mail and, when approved at Meta, the WhatsApp template
+exactly once ([docs/automatic-sale.md](docs/automatic-sale.md)). Tax invoicing is not a gate step: the verified payment transaction enqueues it once per
 charge in both paths (SIAT invoicing below). Details: [docs/reseller-provider-balance.md](docs/reseller-provider-balance.md).
 
 ### SIAT invoicing

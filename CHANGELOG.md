@@ -7,6 +7,29 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+### Fixed / Added (automatic sale: licence-active notice on both activation paths)
+
+- **Instant activation now notifies the customer.** The "Tu licencia ya está activa" notice was sent only by the
+  finance release; an order activated right after payment (balance covering it) got nothing. Both paths now share
+  `LicenseActiveNotifier`: a durable `order_notices` row (new migration `010_order_notices.sql`, unique per order
+  and kind) is written in the activation transaction and processed after the commit; the release service no longer
+  sends its own copy. Exactly once: leased claim (`FOR UPDATE SKIP LOCKED`), e-mail idempotency key
+  `license-active-<orderId>`, WhatsApp step at most once. Failed e-mails are retried by the 5-minute reseller provider
+  housekeeping sweep (and `pnpm rc:sla-check`) with back-off, then an `escalation` board task (`license_active_notice_failed`).
+  The activation is never blocked or rolled back. Inert with `OT_RC_ENABLED=false`.
+- **WhatsApp `service_activated`.** `NoopLicenseActiveWhatsAppHook` is replaced by `WhatsAppLicenseActiveHook`: the
+  utility template named by the new `LICENSE_ACTIVE_WA_TEMPLATE` (empty = off) with `{{1}}` name, `{{2}}` domain,
+  `{{3}}` plan, `{{4}}` users, through the send policy (`license_active` system template, `never` unless the order
+  is `active`), the outbox and `WhatsAppOutbound`, to WhatsApp leads only. Sent only while WhatsApp Manager reports
+  the template APPROVED in category UTILITY (`GraphWhatsAppTemplateStatusReader`, cached 10 min, fail closed,
+  re-checked at delivery).
+- **Stalled activations resumed.** A paid order whose post-payment `advance` never ran (crash after the payment
+  commit) is advanced again by the 5-minute account sweep (`FulfillmentService.resumeStalled`, orders older than
+  10 min in `data_confirmed` or `paid` with confirmed data; never `provisioning`).
+- New [docs/automatic-sale.md](docs/automatic-sale.md): the happy path traced step by step (automatic vs human),
+  and the points left for an owner decision (payment confirmation for e-mail leads, "Mi cuenta" renewals at the reseller provider,
+  the `customer_billing_data_missing` review task, `INVOICE_EMAIL_DIRECT_SEND`, Meta template setup).
+
 ### Changed (public-repo scrub: neutral provider name, no real figures or hosts)
 
 - The wholesaler is named neutrally ("reseller provider" / «proveedor reseller») in code, logs, finance e-mail

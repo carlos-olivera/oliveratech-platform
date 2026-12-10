@@ -87,11 +87,12 @@ describe.skipIf(!DATABASE_URL)('SIAT invoicing on Postgres (integration)', () =>
       clock: freshClock(),
     });
     expect((await h.call('sales', 'upsert_lead', { channel: 'whatsapp', handle: handle() })).ok).toBe(true);
-    // 008/009 (reseller provider balance gate) follow 007 in the same run.
+    // 008/009 (reseller provider balance gate) and 010 (order notices) follow 007 in the same run.
     expect(await migrate(pool)).toEqual([
       '007_siat_invoicing.sql',
       '008_rc_balance.sql',
       '009_rc_limits.sql',
+      '010_order_notices.sql',
     ]);
     expect(await migrate(pool)).toEqual([]);
     await pool.query(await readFile(join(MIGRATIONS_DIR, '007_siat_invoicing.sql'), 'utf8'));
