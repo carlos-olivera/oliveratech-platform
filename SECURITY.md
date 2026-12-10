@@ -44,7 +44,7 @@ Core design answers:
   messages name variables, never values.
 - Secrets in scope: `KAIA_PAY_API_KEY`, `KAIA_PAY_WEBHOOK_SECRET`, `KAIA_PAY_WEBHOOK_SECRET_PREVIOUS`,
   `EMBEDDINGS_API_KEY`, `DATABASE_URL` credentials, agent bearer tokens, `BOARD_TOKEN`, `AUTH_CODE_PEPPER`,
-  `RESEND_API_KEY`, `GOOGLE_OAUTH_CLIENT_SECRET`, `OT_RC_API_KEY` (and `OT_RC_AUTH_USERID`),
+  `RESEND_API_KEY`, `GOOGLE_OAUTH_CLIENT_SECRET`, `OT_RC_API_KEY` (and `OT_RC_AUTH_USERID`), `OT_RC_PROXY_URL`,
   `OT_GROKBOT_FINANCE_WEBHOOK_SECRET`, `OT_FINANCE_RELEASE_TOKEN`. Keep them in a
   secret manager; never commit `.env`, real price tables or the private KB (all git-ignored).
 - Agent tokens are 256-bit random values shown once by `pnpm board create-agent`; only their SHA-256 is

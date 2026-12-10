@@ -66,13 +66,25 @@ export interface App {
 export function buildRcSettings(config: Config, logger: Logger, now: () => Date): RcSettings {
   let client: ResellerProviderClient;
   if (config.OT_RC_AUTH_USERID && config.OT_RC_API_KEY) {
+    // RC calls (and only those) go through the forward proxy with the fixed egress IP. Production without it
+    // boots, but every RC call fails closed (rc_proxy_not_configured) and raises an alert.
+    const requireProxy = config.NODE_ENV === 'production';
     client = new HttpResellerProviderClient({
       baseUrl: config.OT_RC_API_BASE_URL,
       authUserId: config.OT_RC_AUTH_USERID,
       apiKey: config.OT_RC_API_KEY,
       region: config.OT_RC_REGION,
+      proxyUrl: config.OT_RC_PROXY_URL ?? null,
+      requireProxy,
       logger,
     });
+    if (!config.OT_RC_PROXY_URL)
+      logger[requireProxy ? 'error' : 'warn'](
+        requireProxy
+          ? 'OT_RC_PROXY_URL not set: reseller provider calls are refused (rc_proxy_not_configured)'
+          : 'OT_RC_PROXY_URL not set: reseller provider calls go direct (non-production only)',
+        { errorCode: 'rc_proxy_not_configured' },
+      );
   } else {
     logger.warn('OT_RC_ENABLED without reseller provider credentials: using the fake client (development only)');
     client = new FakeResellerProviderClient(0);

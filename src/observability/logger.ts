@@ -20,9 +20,10 @@ const SENSITIVE_KEY_PARTS = [
   'apikey',
   'api_key',
   'api-key',
-  // reseller provider reseller id (auth-userid) and finance webhook HMAC values.
+  // reseller provider reseller id (auth-userid), finance webhook HMAC values, the RC forward proxy URL.
   'userid',
   'hmac',
+  'proxy',
   'signature',
   'credential',
   'private',

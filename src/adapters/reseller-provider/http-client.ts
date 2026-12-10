@@ -1,5 +1,7 @@
+import { type Dispatcher, fetch as undiciFetch, ProxyAgent } from 'undici';
 import type { Logger } from '../../observability/logger.js';
 import {
+  RC_PROXY_NOT_CONFIGURED,
   type RcOrderResult,
   RcUnavailableError,
   type RcWorkspaceOrderRequest,
@@ -8,8 +10,10 @@ import {
 
 /**
  * reseller provider HTTP API adapter (`https://httpapi.com` by default). Used only with OT_RC_ENABLED=true and
- * credentials set. Calls must leave from the IP allow-listed at RC, so the base URL is configurable (e.g. a
- * forward proxy with a static egress IP).
+ * credentials set. Calls must leave from the IP allow-listed at RC: with `proxyUrl` (OT_RC_PROXY_URL) every
+ * request of THIS adapter goes through an HTTP(S) forward proxy via its own undici `ProxyAgent` dispatcher —
+ * never a global dispatcher or HTTP(S)_PROXY, so no other outbound call of the app uses the proxy. With
+ * `requireProxy` (production) and no proxy, nothing is sent: calls fail closed with `rc_proxy_not_configured`.
  *
  * Credentials: RC authenticates with `auth-userid` + `api-key` parameters (query string for the GET balance
  * read, form body for the POST order). Neither URLs nor response bodies are ever logged or put in an error.
@@ -25,8 +29,32 @@ export interface HttpResellerProviderOptions {
   /** Path segment of the Workspace (gapps) endpoints, e.g. `gbl`, `us`, `in`. */
   region: string;
   logger: Logger;
+  /** Forward proxy `http(s)://user:pass@host:port` (secret: never logged). */
+  proxyUrl?: string | null;
+  /** Production: refuse direct calls when no proxy is configured. */
+  requireProxy?: boolean;
   timeoutMs?: number;
+  /** Test seam; receives `dispatcher` in the init when a proxy is configured. */
   fetchImpl?: typeof fetch;
+}
+
+export { RC_PROXY_NOT_CONFIGURED };
+
+/**
+ * Per-client proxy dispatcher. Credentials are taken out of the URI and sent as a Basic
+ * `Proxy-Authorization` token, so the URI held by undici (and any error it raises) carries none.
+ */
+export function createRcProxyAgent(proxyUrl: string): ProxyAgent {
+  const u = new URL(proxyUrl);
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new RangeError('proxy must be http(s)');
+  const user = decodeURIComponent(u.username);
+  const pass = decodeURIComponent(u.password);
+  u.username = '';
+  u.password = '';
+  return new ProxyAgent({
+    uri: u.origin,
+    ...(user || pass ? { token: `Basic ${Buffer.from(`${user}:${pass}`).toString('base64')}` } : {}),
+  });
 }
 
 /** RC decimal amounts may carry up to 6 decimals; balances are floored to the cent (never overstated). */
@@ -86,8 +114,20 @@ export function parseRcAddOrder(body: unknown): RcOrderResult {
 
 export class HttpResellerProviderClient implements ResellerProviderClient {
   private readonly base: string;
+  private readonly dispatcher: Dispatcher | null;
   constructor(private readonly opts: HttpResellerProviderOptions) {
     this.base = opts.baseUrl.replace(/\/+$/, '');
+    this.dispatcher = opts.proxyUrl ? createRcProxyAgent(opts.proxyUrl) : null;
+  }
+
+  /** True when calls would be refused (production without a proxy). */
+  get proxyMissing(): boolean {
+    return !!this.opts.requireProxy && !this.dispatcher;
+  }
+
+  /** Whether requests go through the forward proxy (for boot logs / tests; never the URL). */
+  get usesProxy(): boolean {
+    return this.dispatcher !== null;
   }
 
   private auth(): URLSearchParams {
@@ -100,24 +140,29 @@ export class HttpResellerProviderClient implements ResellerProviderClient {
     path: string,
     params: URLSearchParams,
   ): Promise<{ status: number; body: unknown } | null> {
-    const f = this.opts.fetchImpl ?? fetch;
+    // With a proxy, undici's own fetch is used with the per-client dispatcher (the dispatcher must come from
+    // the same undici as the fetch); without one, the runtime fetch (direct: non-production / tests only).
+    const f = this.opts.fetchImpl ?? (this.dispatcher ? (undiciFetch as unknown as typeof fetch) : fetch);
     try {
+      const init = {
+        method,
+        headers: {
+          accept: 'application/json',
+          ...(method === 'POST' ? { 'content-type': 'application/x-www-form-urlencoded' } : {}),
+        },
+        ...(method === 'POST' ? { body: params.toString() } : {}),
+        signal: AbortSignal.timeout(this.opts.timeoutMs ?? 15_000),
+        ...(this.dispatcher ? { dispatcher: this.dispatcher } : {}),
+      };
       const res = await f(
         method === 'GET' ? `${this.base}${path}?${params.toString()}` : `${this.base}${path}`,
-        {
-          method,
-          headers: {
-            accept: 'application/json',
-            ...(method === 'POST' ? { 'content-type': 'application/x-www-form-urlencoded' } : {}),
-          },
-          ...(method === 'POST' ? { body: params.toString() } : {}),
-          signal: AbortSignal.timeout(this.opts.timeoutMs ?? 15_000),
-        },
+        init as RequestInit,
       );
       const body = (await res.json().catch(() => null)) as unknown;
       return { status: res.status, body };
     } catch (err) {
-      // Deliberately not the error object: fetch errors can echo the request URL (credentials).
+      // Deliberately not the error object or message: fetch/proxy errors can echo the request URL (RC
+      // credentials) or the proxy address.
       this.opts.logger.warn('reseller provider request failed', {
         path,
         errorName: err instanceof Error ? err.name : 'unknown',
@@ -129,6 +174,7 @@ export class HttpResellerProviderClient implements ResellerProviderClient {
   async getBalance(): Promise<{ availableUsdMinor: number }> {
     // Documented by RC as GET with query parameters: this URL carries the credentials, so it is never
     // logged here, and an egress proxy in front must tunnel HTTPS (CONNECT) without logging URLs.
+    if (this.proxyMissing) throw new RcUnavailableError(RC_PROXY_NOT_CONFIGURED);
     const r = await this.call('GET', '/api/billing/reseller-balance.json', this.auth());
     if (!r) throw new RcUnavailableError('network');
     if (r.status < 200 || r.status >= 300) throw new RcUnavailableError(`http_${r.status}`);
@@ -136,6 +182,8 @@ export class HttpResellerProviderClient implements ResellerProviderClient {
   }
 
   async addWorkspaceOrder(req: RcWorkspaceOrderRequest): Promise<RcOrderResult> {
+    // Definitive refusal: nothing was sent, so the order certainly does not exist at RC.
+    if (this.proxyMissing) return { ok: false, reason: RC_PROXY_NOT_CONFIGURED };
     const params = this.auth();
     params.set('domain-name', req.domain);
     params.set('months', String(req.months));

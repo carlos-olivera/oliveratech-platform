@@ -15,7 +15,7 @@ import {
   wholesaleCost,
 } from '../domain/rc-balance.js';
 import { boliviaDay, boliviaDayRange } from '../domain/time.js';
-import { RcUnavailableError } from '../ports/reseller-provider.js';
+import { RC_PROXY_NOT_CONFIGURED, RcUnavailableError } from '../ports/reseller-provider.js';
 import type { Repos } from '../ports/repositories.js';
 import { type AppContext, createBoardTask, type RcSettings } from './context.js';
 import { loadOrder, transitionOrder } from './orders.js';
@@ -84,10 +84,12 @@ export class RcBalanceService {
       if (!Number.isSafeInteger(b.availableUsdMinor)) throw new RcUnavailableError('balance_not_integer');
       return b.availableUsdMinor;
     } catch (e) {
+      const reason = e instanceof RcUnavailableError ? e.reason : 'unknown';
       this.ctx.logger.warn('rc balance unavailable', {
         errorCode: 'rc_balance_unavailable',
-        outcome: e instanceof RcUnavailableError ? e.reason : 'unknown',
+        outcome: reason,
       });
+      if (reason === RC_PROXY_NOT_CONFIGURED) this.raiseProxyMissing();
       return null;
     }
   }
@@ -136,6 +138,32 @@ export class RcBalanceService {
       balanceUsdMinor: b,
       reservedUsdMinor: await this.ctx.repos.rc.sumActiveReservations(this.ctx.clock.now()),
     };
+  }
+
+  /**
+   * Missing forward proxy in production: finance e-mail + `rc.proxy.missing` webhook + board task, at most
+   * once per alert interval (persisted claim, same throttling as the low-balance alert). Never throws.
+   */
+  raiseProxyMissing(): void {
+    this.ctx.logger.error('reseller provider calls refused: forward proxy not configured', {
+      errorCode: RC_PROXY_NOT_CONFIGURED,
+    });
+    this.alerts.track('rc.proxy.missing', async () => {
+      const now = this.ctx.clock.now();
+      if (
+        !(await this.ctx.repos.rc.claimAlert('proxy_missing', now, this.settings.lowBalanceAlertIntervalMs))
+      )
+        return;
+      await createBoardTask(this.ctx.repos, this.ctx, {
+        kind: 'escalation',
+        reason: RC_PROXY_NOT_CONFIGURED,
+        createdBy: ACTOR,
+      });
+      await this.alerts.proxyMissing({
+        balanceUsdMinor: null,
+        reservedUsdMinor: await this.ctx.repos.rc.sumActiveReservations(now),
+      });
+    });
   }
 
   /** Low-balance alert: at most once per interval (persisted claim), only with a readable balance. */

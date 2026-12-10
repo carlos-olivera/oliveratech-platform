@@ -187,6 +187,21 @@ export class RcAlerts {
     ]);
   }
 
+  /** Production RC calls are refused because OT_RC_PROXY_URL is not configured (no proxy details in it). */
+  async proxyMissing(snap: BalanceSnapshot) {
+    await Promise.all([
+      this.financeEmail('rc_proxy_missing', '[RC] Proxy de salida no configurado: reseller provider bloqueado', [
+        'Las llamadas a proveedor reseller están bloqueadas: falta OT_RC_PROXY_URL (proxy con IP fija).',
+        'No se hace ninguna llamada directa. Los pedidos nuevos quedan en espera de saldo (pending_balance /',
+        'awaiting_balance) hasta que se configure el proxy y se ejecute la liberación.',
+        '',
+        `Reservado: USD ${usd(snap.reservedUsdMinor)}`,
+        'Código: rc_proxy_not_configured',
+      ]),
+      this.webhook('rc.proxy.missing', this.payload('rc.proxy.missing', snap, null, null, null)),
+    ]);
+  }
+
   async releaseCompleted(snap: BalanceSnapshot, shortfallUsdMinor: number) {
     await this.webhook(
       'rc.release.completed',

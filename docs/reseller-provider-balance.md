@@ -135,7 +135,7 @@ Headers: `X-OT-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256(secret, "<t>.<raw
 
 ```json
 {
-  "event": "rc.order.awaiting_balance | rc.order.sla_breached | rc.balance.low | rc.release.completed",
+  "event": "rc.order.awaiting_balance | rc.order.sla_breached | rc.balance.low | rc.release.completed | rc.proxy.missing",
   "delivery_id": "uuid",
   "occurred_at": "2026-03-10T12:00:00.000Z",
   "order": {
@@ -159,7 +159,7 @@ Headers: `X-OT-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256(secret, "<t>.<raw
 }
 ```
 
-`order` is `null` for `rc.balance.low` and `rc.release.completed`. Amounts are decimal strings in USD.
+`order` is `null` for `rc.balance.low`, `rc.release.completed` and `rc.proxy.missing`. Amounts are decimal strings in USD.
 `billing_name` (razón social) is the only customer datum; never NIT, e-mail, phone or domain.
 
 Verification (receiver, Node):
@@ -189,6 +189,8 @@ export function verify(secret, header, rawBody, nowSeconds = Math.floor(Date.now
 - **SLA breached**: once per order (`sla_breached_at` set atomically): finance e-mail + webhook, customer
   delay e-mail offering a refund, board task `refund_option`.
 - **Release completed**: webhook only.
+- **Proxy missing** (production, §9a): finance e-mail + `rc.proxy.missing` webhook + `escalation` board task, at
+  most once per 12 h.
 - Customer: "Tu licencia ya está activa" e-mail after a release. WhatsApp: `LicenseActiveWhatsAppHook` is a
   no-op (`TODO(whatsapp-license-active-template)`): outside the 24 h window it needs an approved Meta template.
 
@@ -212,7 +214,7 @@ enqueuer must only enqueue (fast, idempotent by order id).
   activation times, `released_at` (day-cap accounting).
 - `rc_reservations` — one per order: amount, `active | consumed | released | expired`, `expires_at` (null =
   pinned).
-- `rc_alert_state` — last low-balance alert.
+- `rc_alert_state` — last throttled alert per kind (`balance_low`, `proxy_missing`).
 - `rc_ledger` — append-only (UPDATE/DELETE/TRUNCATE rejected by trigger): `reservation`,
   `reservation_release`, `rc_order_attempt` (unique per order, written before calling RC), `rc_debit` (unique
   per order; RC-reported amount, else the estimated cost — see `detail`), `rc_debit_failed`,
@@ -228,7 +230,8 @@ depend on 007.
 | Variable                                                  | Default                      | Notes                                                               |
 | --------------------------------------------------------- | ---------------------------- | ------------------------------------------------------------------- |
 | `OT_RC_ENABLED`                                           | `false`                      | master switch                                                       |
-| `OT_RC_API_BASE_URL`                                      | `https://httpapi.com`        | https; point it at the egress proxy with the allow-listed static IP |
+| `OT_RC_API_BASE_URL`                                      | `https://httpapi.com`        | https                                                               |
+| `OT_RC_PROXY_URL`                                         | —                            | secret; forward proxy with the fixed IP, required in production §9a |
 | `OT_RC_AUTH_USERID`, `OT_RC_API_KEY`                      | —                            | secrets manager; required in production when enabled                |
 | `OT_RC_REGION`                                            | `gbl`                        | path segment of `/api/gapps/{region}/add.json`                      |
 | `OT_RC_CUSTOMER_ID`                                       | —                            | RC customer the orders are placed under; required in production     |
@@ -246,12 +249,38 @@ depend on 007.
 With `OT_RC_ENABLED=true` and no credentials outside production, the in-memory fake client (balance 0) is
 used with a warning, so every order is pending_balance and nothing is bought.
 
+## 9a. Fixed egress IP: forward proxy (`OT_RC_PROXY_URL`)
+
+RC accepts API calls only from allow-listed IPs, so RC traffic leaves through an HTTP(S) forward proxy with a
+fixed IP: `OT_RC_PROXY_URL=http://user:pass@host:3128` (secret).
+
+- **Only the RC adapter uses it.** `HttpResellerProviderClient` builds its own undici `ProxyAgent` and passes it as
+  the `dispatcher` of its own requests (undici's `fetch`, pinned `undici ~7.30.5`). Nothing sets
+  `setGlobalDispatcher`, `HTTP_PROXY` or `HTTPS_PROXY`: Kaia Pay, Resend, PostHog, ElevenLabs, Google, the
+  embeddings provider and the finance webhook keep going direct (tested, including a source scan that only
+  `src/adapters/reseller-provider/http-client.ts` references undici/dispatchers).
+- HTTPS targets are tunnelled (CONNECT), so the proxy sees only `host:443`, not the URL that carries the RC
+  credentials. The proxy credentials are taken out of the URI and sent as a Basic `Proxy-Authorization` token.
+- **Secret handling**: validated as an `http(s)://[user:password@]host:port` URL at boot (errors name the
+  variable, never the value); redacted by key (`proxy`) and by the URL-credentials pattern; never logged — on a
+  proxy/network failure only the error name is logged and the error is `reseller provider unavailable: network`.
+- **Missing in production** (`NODE_ENV=production`, `OT_RC_ENABLED=true`, HTTP adapter): the app still boots
+  (the rest of the platform keeps running; boot logs `rc_proxy_not_configured`), but the adapter never makes a
+  direct call. Balance reads fail with `rc_proxy_not_configured` → quotes become `pending_balance`, paid orders
+  wait in `awaiting_balance`, the release run answers 503; an order call would return
+  `{ ok: false, reason: 'rc_proxy_not_configured' }` (nothing sent). Each refusal raises the
+  `rc.proxy.missing` alert: finance e-mail + webhook (`order: null`) + an `escalation` board task, at most
+  once per 12 h (persisted claim `proxy_missing`, like the low-balance alert). Refusing to boot was rejected:
+  it would take down sales, payments and support for a wholesaler-only misconfiguration.
+- **Outside production** (or with the fake client) calls may go direct; with `OT_RC_PROXY_URL` set they use
+  the proxy there too.
+
 ## 10. reseller provider API (to verify before enabling)
 
 - `GET {base}/api/billing/reseller-balance.json?auth-userid=…&api-key=…` → parsed as `availablebalance`, else
   `sellingcurrencybalance − lockedbalance`; a selling currency other than USD fails closed. Decimals floored to
-  the cent. The credentials travel in the query string (as documented by RC): this URL is never logged, and an
-  egress proxy must tunnel HTTPS (CONNECT) without logging URLs.
+  the cent. The credentials travel in the query string (as documented by RC): this URL is never logged, and the
+  forward proxy (§9a) only sees the CONNECT target.
 - `POST {base}/api/gapps/{region}/add.json` (form body: `auth-userid`, `api-key`, `domain-name`, `months`,
   `no-of-accounts`, `customer-id`, `plan-id`, `invoice-option=NoInvoice`) → `entityid` (or `orderid`) as the RC
   order id; `sellingamount` (absolute value) as the reported debit when present; `status: ERROR` /
@@ -276,11 +305,13 @@ used with a warning, so every order is pending_balance and nothing is bought.
 | Webhook endpoint down                   | one retry, then logged; money path unaffected                                              |
 | Finance e-mail unset / Resend down      | warn log; the order still waits; the SLA check still runs                                  |
 | Alert storms                            | low balance ≤ 1 per 12 h; SLA once per order; awaiting alert once per entry                |
+| Proxy unset in production               | no direct call; `rc_proxy_not_configured`; pending/awaiting; alert ≤ 1 per 12 h            |
+| Proxy down / wrong credentials          | `rc_unavailable` (network): same fail-closed paths; nothing about the proxy is logged      |
 
 ## 12. Open gaps and assumptions
 
-- RC response formats are unverified (see §10). Admin/customer account setup at RC, the IP allow-list and the
-  egress proxy are out of scope.
+- RC response formats are unverified (see §10). Admin/customer account setup at RC, the IP allow-list and
+  running the forward proxy itself are out of scope; the proxy must not log request lines or bodies.
 - One RC customer id for every order (`OT_RC_CUSTOMER_ID`); per-customer RC accounts are not modelled.
 - Public holidays are not in the business calendar.
 - No automatic retry of failed RC orders; no reconciliation against RC invoices/transactions beyond the ledger
