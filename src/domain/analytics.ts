@@ -131,6 +131,14 @@ const currency = z.string().regex(/^[A-Z]{3}$/);
 const amountMinor = z.number().int().min(0).max(1_000_000_000_000);
 const localeProp = z.string().regex(/^[a-z]{2}(-[A-Z]{2})?$/);
 
+/** Why an automatic invoice did not get validated (codes only; provider codes never leave the service). */
+export const INVOICE_FAILURE_REASONS = [
+  'rejected',
+  'needs_review',
+  'max_attempts',
+  'provider_sla_exceeded',
+] as const;
+
 /**
  * Allow-list: each event has an explicit strict schema of bounded enums, integers, booleans and short
  * slugs. Unknown keys reject the event. Never add ids of people, contact data, names, free text, facts,
@@ -185,6 +193,10 @@ export const ANALYTICS_EVENT_SCHEMAS = {
     channel: z.enum(['web_voice', 'web_chat']),
     via_handoff: z.boolean(),
   }),
+  invoice_issued: z.strictObject({ product_type: slug }),
+  invoice_failed: z.strictObject({ product_type: slug, reason: z.enum(INVOICE_FAILURE_REASONS) }),
+  /** Paid order recorded "sin factura" (the customer left NIT and razón social blank): no invoice. */
+  invoice_not_requested: z.strictObject({ product_type: slug }),
   voice_minutes: z.strictObject({
     // One decimal, bounded (a call is capped far below 10 h).
     minutes: z

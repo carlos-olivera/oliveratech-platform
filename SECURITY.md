@@ -44,7 +44,7 @@ Core design answers:
   messages name variables, never values.
 - Secrets in scope: `KAIA_PAY_API_KEY`, `KAIA_PAY_WEBHOOK_SECRET`, `KAIA_PAY_WEBHOOK_SECRET_PREVIOUS`,
   `EMBEDDINGS_API_KEY`, `DATABASE_URL` credentials, agent bearer tokens, `BOARD_TOKEN`, `AUTH_CODE_PEPPER`,
-  `RESEND_API_KEY`, `GOOGLE_OAUTH_CLIENT_SECRET`. Keep them in a
+  `RESEND_API_KEY`, `RESEND_WEBHOOK_SECRET`, `GOOGLE_OAUTH_CLIENT_SECRET`. Keep them in a
   secret manager; never commit `.env`, real price tables or the private KB (all git-ignored).
 - Agent tokens are 256-bit random values shown once by `pnpm board create-agent`; only their SHA-256 is
   stored. The board credential is checked by comparing SHA-256(`BOARD_TOKEN`) with `BOARD_TOKEN_SHA256` in
@@ -77,6 +77,29 @@ Details: [docs/payments-kaia-pay.md](docs/payments-kaia-pay.md).
 - Sign-in codes are the single documented exception to "outbound needs approval" (owner decision, 6 Dec 2026).
 - Details and threats: [docs/customer-accounts.md](docs/customer-accounts.md), threat model §19.
 
+## Tax invoicing (SIAT)
+
+- Invoices are requested by e-mail from an authorized provider only by the invoicing worker after a verified
+  payment, exactly once per charge (transactional outbox, one live job per charge, a unique `OT-FAC` reference,
+  Message-ID and Resend idempotency key reused on retries, `SKIP LOCKED` leases, compare-and-set acceptance of the
+  reply). No MCP tool can request, resend, void, accept replies or add lines (`invoice:issue`, `invoice:void`
+  forbidden); those are board CLI commands, voids with an open case.
+- Automatic e-mail goes only to the single configured provider address (documented exception); customer e-mails
+  wait for approval by default.
+- Provider replies: Svix-verified, replay-protected webhook; sender allow-list plus DMARC or aligned DKIM; SSRF-guarded,
+  size-capped attachment download; bounded PDF checks (never rendered); unmatched/conflicting/duplicate replies go
+  to a human, never to a customer.
+- Amounts come only from the paid charge and quote and must reconcile to the centavo. Issuer data is runtime
+  configuration; buyer data, addresses and secrets are never logged; PDFs are stored with their sha256 in an
+  append-only table. The `mock` provider is refused in production.
+- Details: [docs/siat-invoicing.md](docs/siat-invoicing.md), threat model §20.
+
+## Webhook verification (Resend)
+
+- `POST /webhooks/email/resend` exists only with `INVOICE_INBOUND_ENABLED=true` and `RESEND_WEBHOOK_SECRET`.
+  Svix headers, HMAC-SHA256 over `${svix-id}.${svix-timestamp}.${raw body}`, constant-time, ±5 min; delivery ids
+  and received e-mail ids are unique (replays are no-ops); 401 on failure.
+
 ## Least privilege
 
 - **Agents:** per-role tool allow-lists, deny by default; the tool list itself is filtered per role; every
@@ -90,8 +113,8 @@ Details: [docs/payments-kaia-pay.md](docs/payments-kaia-pay.md).
 
 ## Hardening checklist for operators
 
-- `NODE_ENV=production` (enables the boot guards: Postgres required, fake provider and dev bootstrap
-  rejected, example KB rejected, explicit price source required, `DNS_RESOLVER=node` required).
+- `NODE_ENV=production` (enables the boot guards: Postgres required, fake payment provider, mock invoicing
+  provider and dev bootstrap rejected, example KB rejected, explicit price source required, `DNS_RESOLVER=node` required).
 - HTTPS termination in front of the service; expose only `/mcp`, the webhook paths, `/healthz` and (when the
   portal is enabled) `/cuenta`. Set `TRUST_PROXY=true` only behind a proxy that appends `X-Forwarded-For`.
 - Rotate agent tokens (`deactivate-agent` + `create-agent`) and webhook secrets periodically.

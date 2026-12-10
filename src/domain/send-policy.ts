@@ -26,9 +26,10 @@ export type TransactionalTemplate = (typeof TRANSACTIONAL_TEMPLATES)[number];
 
 /**
  * Templates used only by deterministic jobs (never by agents through send_message): the renewal
- * reminder is rendered by code from the subscription and goes through this same policy.
+ * reminder is rendered by code from the subscription and goes through this same policy; the invoice
+ * delivery e-mail (fiscal documents attached) and the void notice are rendered by the invoicing worker.
  */
-export const SYSTEM_TEMPLATES = ['renewal_reminder'] as const;
+export const SYSTEM_TEMPLATES = ['renewal_reminder', 'invoice_delivery', 'invoice_void_notice'] as const;
 export type SystemTemplate = (typeof SYSTEM_TEMPLATES)[number];
 
 export interface SendPolicyInput {

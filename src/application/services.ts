@@ -1,4 +1,8 @@
 import { AccountService } from './account-service.js';
+import { BillingIdentityService } from './billing-identity-service.js';
+import { InvoiceSmokeService } from './invoice-smoke-service.js';
+import { InvoiceInboundService } from './invoice-inbound-service.js';
+import { InvoiceIssuanceService } from './invoice-issuance-service.js';
 import { AbandonmentSweep, AnalyticsService } from './analytics-service.js';
 import { BoardService } from './board-service.js';
 import { ChannelGatewayService } from './channel-gateway-service.js';
@@ -42,6 +46,10 @@ export interface Services {
   accounts: AccountService;
   customerAuth: CustomerAuthService;
   renewalReminders: RenewalReminderService;
+  billing: BillingIdentityService;
+  invoicing: InvoiceIssuanceService;
+  invoiceInbound: InvoiceInboundService;
+  invoiceSmoke: InvoiceSmokeService;
 }
 
 export function createServices(
@@ -60,7 +68,13 @@ export function createServices(
   const quotes = new QuoteService(ctx);
   const charges = new ChargeService(ctx, chargeOpts);
   const handoffs = new HandoffService(ctx);
-  accounts = new AccountService(ctx, quotes, charges, handoffs);
+  const billing = new BillingIdentityService(ctx, crm);
+  accounts = new AccountService(ctx, quotes, charges, handoffs, billing);
+  const invoicing = new InvoiceIssuanceService(ctx, accounts, messaging, billing);
+  accounts.beforeManualInvoice = (chargeId, actor) => invoicing.prepareManualRecord(chargeId, actor);
+  const invoiceSmoke = new InvoiceSmokeService(ctx);
+  const invoiceInbound = new InvoiceInboundService(ctx, invoicing, invoiceSmoke);
+  invoicing.inbound = invoiceInbound;
   return {
     ctx,
     crm,
@@ -68,7 +82,7 @@ export function createServices(
     charges,
     fulfillment,
     messaging,
-    paymentEvents: new PaymentEventService(ctx, verifier, fulfillment, messaging, accounts),
+    paymentEvents: new PaymentEventService(ctx, verifier, fulfillment, messaging, accounts, invoicing),
     finance: new FinanceService(ctx),
     board: new BoardService(ctx),
     privacy: new PrivacyService(ctx, crm, accounts),
@@ -85,5 +99,9 @@ export function createServices(
     accounts,
     customerAuth: new CustomerAuthService(ctx),
     renewalReminders: new RenewalReminderService(ctx, crm, messaging),
+    billing,
+    invoicing,
+    invoiceInbound,
+    invoiceSmoke,
   };
 }

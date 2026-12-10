@@ -2,6 +2,8 @@ import { readFile } from 'node:fs/promises';
 import { PgPriceTable } from '../adapters/postgres/price-table.js';
 import { presentQuestion } from '../application/analytics-service.js';
 import { UNANSWERED_STATUSES, type UnansweredStatus } from '../domain/analytics.js';
+import { INBOUND_STATUSES, type InboundStatus } from '../domain/inbound-email.js';
+import { INVOICE_JOB_STATUSES, type InvoiceJobStatus } from '../domain/invoicing.js';
 import { bootstrap, print, requireBoardCredential, runCli } from './common.js';
 import { parseCreateAgentArgs } from './create-agent-args.js';
 
@@ -47,13 +49,36 @@ import { parseCreateAgentArgs } from './create-agent-args.js';
  *   3. pnpm board erase-subject <leadId>. While any subscription is not cancelled it returns
  *      { deferred: true, reason: 'vendor_subscription_active', caseId, … } and erases nothing.
  *   Invoice/receipt rows keep the razón social/NIT snapshot (~5 years, to be confirmed with a lawyer).
+ *
+ * SIAT invoicing through the e-mail provider (docs/siat-invoicing.md):
+ *   pnpm board invoice-jobs [--status queued|sending|sent_to_provider|needs_review|validated|…]
+ *   pnpm board invoice-run                                   # one worker pass (requests, SLA, replies, e-mails)
+ *   pnpm board invoice-retry <jobId>                         # resume a job whose SENDING was escalated
+ *   pnpm board invoice-resend --job <jobId>                  # REENVÍO, same reference (never automatic)
+ *   pnpm board invoice-void --job <jobId> --reason <1-4> --case <caseId>   # ANULACION e-mail, SIN window
+ *   pnpm board invoice-void-confirm --job <jobId>            # after reading the provider's answer
+ *   pnpm board invoice-reissue <chargeId> --case <caseId> [--doc-type NIT|CI|CEX|PAS|OD --doc-number <n>
+ *        [--complement <c>] --legal-name "<razón social>" [--email <e-mail>]]
+ *   pnpm board invoice-request-late --order <orderId> --case <caseId> --doc-type NIT|CI|CEX|PAS|OD
+ *        --doc-number <n> [--complement <c>] --legal-name "<razón social>" [--email <e-mail>]
+ *        # a "sin factura" order whose customer asks for the invoice after paying
+ *   pnpm board invoice-add-users --charge <chargeId> --quantity <n> --amount-bs <amount = the paid charge>
+ *   pnpm board invoice-inbound [--status needs_review|…]     # received replies (no addresses/subjects)
+ *   pnpm board invoice-accept-inbound --inbound <inboundId> --job <jobId>
+ *   pnpm board invoice-nit-exception <orderId>              # human confirms the NIT → codigoExcepcion = 1
+ *   pnpm board invoice-health
+ *   pnpm board invoice-smoke-test --customer-email <your test address>   # live round-trip, PRUEBA, Bs 1,00
+ *   pnpm board invoice-smoke-status --job <smokeJobId>
  */
 const HELP = `Usage: pnpm board <command> [args]
 Commands: approve-draft, reject-draft, list-drafts, list-tasks, resolve-task, resolve-case, release-order, cancel-order,
           create-agent, deactivate-agent, load-prices, ledger-reverse, export-subject, erase-subject,
           kb-gaps, kb-gap-resolve, kaia-pay-webhook-help, whatsapp-usage, channel-usage,
           renewal-reminders, accounts-sync, record-invoice, customer-set-billing, customer-contact-add,
-          customer-contact-remove, subscription-apply-order, subscription-activate, subscription-cancel
+          customer-contact-remove, subscription-apply-order, subscription-activate, subscription-cancel,
+          invoice-jobs, invoice-run, invoice-retry, invoice-resend, invoice-void, invoice-void-confirm,
+          invoice-reissue, invoice-request-late, invoice-add-users, invoice-inbound, invoice-accept-inbound,
+          invoice-nit-exception, invoice-health, invoice-smoke-test, invoice-smoke-status
 Erasure of a customer: cancel at ResellerClub first, then subscription-cancel each subscription, then
           erase-subject (it defers and opens/reuses the erasure case while any subscription is not cancelled).
 Roles for create-agent: attention, web_attention (ElevenLabs web agent), sales, support, marketing,
@@ -86,6 +111,25 @@ runCli(async () => {
   const flag = (name: string): string | undefined => {
     const i = args.indexOf(`--${name}`);
     return i >= 0 ? args[i + 1] : undefined;
+  };
+  const requiredFlag = (name: string): string => {
+    const v = flag(name);
+    if (!v || v.startsWith('--')) throw new Error(`Missing --${name} <value>`);
+    return v;
+  };
+  /** A complete billing identity from `--doc-type --doc-number [--complement] --legal-name [--email]`. */
+  const billingFlags = () => {
+    const docType = requiredFlag('doc-type');
+    if (!['NIT', 'CI', 'CEX', 'PAS', 'OD'].includes(docType))
+      throw new Error('--doc-type must be NIT, CI, CEX, PAS or OD');
+    return {
+      documentType: docType as 'NIT' | 'CI' | 'CEX' | 'PAS' | 'OD',
+      documentNumber: requiredFlag('doc-number'),
+      complement: flag('complement') ?? null,
+      legalName: requiredFlag('legal-name'),
+      invoiceEmail: flag('email') ?? null,
+      invoiceRequested: true,
+    };
   };
   const positional = (i: number, name: string) => {
     const v = args.filter((a, j) => !a.startsWith('--') && !args[j - 1]?.startsWith('--'))[i];
@@ -243,6 +287,102 @@ runCli(async () => {
       case 'subscription-cancel':
         // Records a cancellation already done at the vendor (ResellerClub); it calls no vendor API.
         return print(await s.accounts.cancelSubscription(arg(0, 'subscriptionId'), actor));
+      case 'invoice-jobs': {
+        const status = flag('status') ?? null;
+        if (status !== null && !(INVOICE_JOB_STATUSES as readonly string[]).includes(status))
+          throw new Error(`--status must be one of ${INVOICE_JOB_STATUSES.join(', ')}`);
+        return print({
+          metrics: await s.invoicing.metrics(),
+          jobs: await s.invoicing.listJobs(status as InvoiceJobStatus | null),
+          // Paid orders recorded "sin factura" (no NIT nor razón social): no job, no task, by design.
+          sinFactura: status === null ? await s.invoicing.listNotRequested() : undefined,
+        });
+      }
+      case 'invoice-run':
+        return print(await s.invoicing.runOnce());
+      case 'invoice-retry': {
+        const r = await s.invoicing.retry(arg(0, 'jobId'), actor);
+        return print({ ...r, run: await s.invoicing.runOnce() });
+      }
+      case 'invoice-resend':
+        return print(await s.invoicing.resend(requiredFlag('job'), actor));
+      case 'invoice-void': {
+        const reason = Number.parseInt(flag('reason') ?? '', 10);
+        const caseId = flag('case');
+        if (!caseId) throw new Error('--case <caseId> is required (open case of the customer)');
+        return print(
+          await s.invoicing.requestVoid({
+            jobId: requiredFlag('job'),
+            reasonCode: reason,
+            caseId,
+            boardActor: actor,
+          }),
+        );
+      }
+      case 'invoice-void-confirm':
+        return print(await s.invoicing.confirmVoid(requiredFlag('job'), actor));
+      case 'invoice-add-users': {
+        const quantity = Number(requiredFlag('quantity'));
+        const amount = requiredFlag('amount-bs').trim();
+        // Bs with two decimals or none: 2988 / 2988.00 / 2988,00 (no thousands separators).
+        const m = /^(\d{1,10})(?:[.,](\d{2}))?$/.exec(amount);
+        if (!m) throw new Error('--amount-bs must look like 2988.00 (no thousands separators)');
+        return print(
+          await s.invoicing.addUsers({
+            chargeId: requiredFlag('charge'),
+            quantity,
+            amountMinor: Number(m[1]) * 100 + Number(m[2] ?? '0'),
+            boardActor: actor,
+          }),
+        );
+      }
+      case 'invoice-inbound': {
+        const status = flag('status') ?? 'needs_review';
+        if (status !== 'all' && !(INBOUND_STATUSES as readonly string[]).includes(status))
+          throw new Error(`--status must be one of ${INBOUND_STATUSES.join(', ')}, all`);
+        return print(await s.invoiceInbound.list(status === 'all' ? null : (status as InboundStatus)));
+      }
+      case 'invoice-accept-inbound': {
+        const r = await s.invoiceInbound.acceptInbound({
+          inboundId: requiredFlag('inbound'),
+          jobId: requiredFlag('job'),
+          boardActor: actor,
+        });
+        return print({ ...r, run: await s.invoicing.runOnce() });
+      }
+      case 'invoice-reissue': {
+        const caseId = flag('case');
+        if (!caseId) throw new Error('--case <caseId> is required (open case of the customer)');
+        const docType = flag('doc-type');
+        const billing = docType ? billingFlags() : null;
+        const r = await s.invoicing.reissue({
+          chargeId: positional(0, 'chargeId'),
+          caseId,
+          billing,
+          boardActor: actor,
+        });
+        return print({ ...r, run: await s.invoicing.runOnce() });
+      }
+      case 'invoice-request-late': {
+        const r = await s.invoicing.requestLateInvoice({
+          orderId: requiredFlag('order'),
+          caseId: requiredFlag('case'),
+          billing: billingFlags(),
+          boardActor: actor,
+        });
+        return print({ ...r, run: await s.invoicing.runOnce() });
+      }
+      case 'invoice-smoke-test':
+        // Prints the smoke job id, the reference and the Resend e-mail id only (never addresses).
+        return print(
+          await s.invoiceSmoke.create({ deliveryEmail: requiredFlag('customer-email'), boardActor: actor }),
+        );
+      case 'invoice-smoke-status':
+        return print(await s.invoiceSmoke.status(requiredFlag('job')));
+      case 'invoice-nit-exception':
+        return print(await s.billing.approveNitException(arg(0, 'orderId'), actor));
+      case 'invoice-health':
+        return print({ ...(await s.invoicing.health()), metrics: await s.invoicing.metrics() });
       default:
         throw new Error(`Unknown command ${cmd}\n${HELP}`);
     }

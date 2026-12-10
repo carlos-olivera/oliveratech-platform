@@ -29,11 +29,14 @@ export interface HttpOptions {
   } | null;
   /** Public landing analytics relay (POST ANALYTICS_RELAY_ROUTE); null/absent = route does not exist. */
   analyticsRelay?: AnalyticsRelay | null;
+  /** Resend Inbound webhook (POST EMAIL_INBOUND_WEBHOOK_ROUTE); null/absent = route does not exist. */
+  emailInbound?: { maxBodyBytes: number } | null;
 }
 
 export const ELEVENLABS_WEBHOOK_ROUTE = '/webhooks/elevenlabs/post-call';
 export const PUBLIC_STATUS_ROUTE = '/public/web-agent/status';
 export const ANALYTICS_RELAY_ROUTE = '/public/analytics/event';
+export const EMAIL_INBOUND_WEBHOOK_ROUTE = '/webhooks/email/resend';
 
 /** Hostname of the Host header (port stripped). Null if missing or unparseable. */
 export function requestHostname(req: IncomingMessage): string | null {
@@ -242,6 +245,22 @@ export function createHttpServer(deps: {
     json(res, 200, { ok: true });
   }
 
+  async function handleEmailInbound(req: IncomingMessage, res: ServerResponse) {
+    if (!services.invoiceInbound.enabled) return json(res, 404, { error: 'not_found' });
+    if (req.method !== 'POST') return json(res, 405, { error: 'method_not_allowed' }, { allow: 'POST' });
+    let raw: Buffer;
+    try {
+      raw = await readRawBody(req, options.emailInbound?.maxBodyBytes ?? options.webhookMaxBodyBytes);
+    } catch (e) {
+      return json(res, e instanceof BodyTooLarge ? 413 : 400, { error: 'bad_request' });
+    }
+    // Svix signature over the raw bytes first; then persist and answer fast (processing is asynchronous).
+    const r = await services.invoiceInbound.ingestWebhook({ rawBody: raw, headers: req.headers });
+    if (r.status !== 200) return json(res, r.status, { ok: false });
+    json(res, 200, { ok: true });
+    if (r.queued) services.invoicing.kick();
+  }
+
   function clientIp(req: IncomingMessage): string {
     return clientIpOf(req, options.publicStatus?.trustProxy ?? false);
   }
@@ -284,6 +303,7 @@ export function createHttpServer(deps: {
       if (options.whatsapp && route === options.whatsapp.path) return handleWhatsApp(req, res, url);
       if (options.elevenlabs && route === ELEVENLABS_WEBHOOK_ROUTE) return handleElevenLabs(req, res);
       if (options.publicStatus && route === PUBLIC_STATUS_ROUTE) return handlePublicStatus(req, res, url);
+      if (options.emailInbound && route === EMAIL_INBOUND_WEBHOOK_ROUTE) return handleEmailInbound(req, res);
       if (options.analyticsRelay && route === ANALYTICS_RELAY_ROUTE)
         return options.analyticsRelay.handle(req, res);
       if (portal && (route === '/cuenta' || route.startsWith('/cuenta/'))) return portal(req, res, url);

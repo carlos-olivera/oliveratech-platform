@@ -69,6 +69,10 @@ async function main() {
         : null,
       // Public landing analytics relay: only with PostHog key + host and ANALYTICS_RELAY_ENABLED.
       analyticsRelay,
+      // Resend Inbound (invoice provider replies): only with INVOICE_INBOUND_ENABLED and the secret.
+      emailInbound: services.invoiceInbound.enabled
+        ? { maxBodyBytes: config.RESEND_WEBHOOK_MAX_BODY_BYTES }
+        : null,
     },
   });
   server.requestTimeout = 30_000;
@@ -91,6 +95,14 @@ async function main() {
   accountTimer.unref();
   services.accounts.sync().catch((err: unknown) => logger.warn('account sync failed', { err }));
 
+  // SIAT invoicing worker: due requests, provider SLA escalations, received replies, delivery e-mail retries.
+  // Kicked right after each payment commit too; the job table is the durable queue.
+  const invoiceTimer = setInterval(() => {
+    services.invoicing.kick();
+  }, config.INVOICE_WORKER_INTERVAL_SECONDS * 1000);
+  invoiceTimer.unref();
+  services.invoicing.kick();
+
   // Server-side abandonment events (read + dedupe-insert only), only when analytics is enabled.
   const sweepTimer = app.analytics.enabled
     ? setInterval(() => {
@@ -109,6 +121,9 @@ async function main() {
       whatsapp: config.WHATSAPP_ENABLED,
       elevenlabs: config.ELEVENLABS_ENABLED,
       accountPortal: config.ACCOUNT_PORTAL_ENABLED,
+      invoicing: config.INVOICING_ENABLED,
+      invoicingEmailProvider: config.INVOICING_PROVIDER === 'email',
+      invoiceInbound: services.invoiceInbound.enabled,
       analytics: app.analytics.enabled ? 'posthog' : 'disabled',
       analyticsRelay: analyticsRelay !== null,
     });
@@ -118,6 +133,7 @@ async function main() {
     logger.info('shutting down');
     clearInterval(drainTimer);
     clearInterval(accountTimer);
+    clearInterval(invoiceTimer);
     if (sweepTimer) clearInterval(sweepTimer);
     server.close(() => {
       void app.close().then(() => process.exit(0));

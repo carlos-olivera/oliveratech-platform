@@ -12,7 +12,7 @@ import { addBoliviaDays, boliviaDay, boliviaDayStart } from '../../src/domain/ti
 import { createHarness, paidCustomer, payQuote, quoteAndCharge, type Harness } from '../helpers/harness.js';
 
 /**
- * Migrations 005/006 and the customer-account repositories on Postgres: additive on top of 001–004 (and
+ * Migrations 005/006/007 and the customer-account repositories on Postgres: additive on top of 001–004 (and
  * 006 on top of 005), re-runnable, constraints, atomic OTP verification under concurrency, exactly-once
  * order application, parity with the in-memory adapter (invoice billing-identity snapshots included), and
  * erasure order with foreign keys (deferred while a subscription is not cancelled; invoices keep NIT and
@@ -74,8 +74,7 @@ describe.skipIf(!DATABASE_URL)('customer accounts on Postgres (integration)', ()
     );
     await copyFile(join(MIGRATIONS_DIR, '005_customer_accounts.sql'), join(tmp, '005_customer_accounts.sql'));
     expect(await migrate(pool, tmp)).toEqual(['005_customer_accounts.sql']);
-    expect(await migrate(pool, tmp)).toEqual([]);
-    // Re-runnable as plain SQL too.
+    expect(await migrate(pool, tmp)).toEqual([]); // Re-runnable as plain SQL too.
     await pool.query(await readFile(join(MIGRATIONS_DIR, '005_customer_accounts.sql'), 'utf8'));
     expect(
       (await pool.query(`SELECT thread_id, customer_id, reason FROM handoff_links WHERE id = 'hof_pre5'`))
@@ -129,9 +128,10 @@ describe.skipIf(!DATABASE_URL)('customer accounts on Postgres (integration)', ()
        VALUES ('ses_pre6', $1, 'cus_pre6', NULL, 'google', 'example-customer.test', $2, $2, $3)`,
       [sessionTokenHash(legacyToken), at, new Date('2099-01-01T00:00:00Z')],
     );
-    expect(await migrate(pool)).toEqual(['006_invoice_billing_identity.sql']);
+    expect(await migrate(pool)).toEqual(['006_invoice_billing_identity.sql', '007_siat_invoicing.sql']);
     expect(await migrate(pool)).toEqual([]);
     await pool.query(await readFile(join(MIGRATIONS_DIR, '006_invoice_billing_identity.sql'), 'utf8'));
+    await pool.query(await readFile(join(MIGRATIONS_DIR, '007_siat_invoicing.sql'), 'utf8'));
     expect(
       (
         await pool.query(
@@ -241,7 +241,7 @@ describe.skipIf(!DATABASE_URL)('customer accounts on Postgres (integration)', ()
 
   it('parity: the same account scenario gives the same results on memory and Postgres', async () => {
     const scenario = async (h: Harness, email: string) => {
-      const c = await paidCustomer(h, { handle: email, termMonths: 1, quantity: 2 });
+      const c = await paidCustomer(h, { handle: email, termMonths: 1, quantity: 2, billing: null });
       const contact = (await h.repos.contacts.listForCustomer(c.customer.id))[0]!;
       await h.repos.contacts.markVerified(contact.id, h.clock.now());
       // Billing identity recorded after the first receipt: backfilled there, snapshotted on the renewal's.
@@ -310,7 +310,7 @@ describe.skipIf(!DATABASE_URL)('customer accounts on Postgres (integration)', ()
   it('erasure respects foreign keys: sessions, reminders, outbox, contacts, links go; invoices stay', async () => {
     const h = await pgHarness();
     const email = handle();
-    const c = await paidCustomer(h, { handle: email, termMonths: 1 });
+    const c = await paidCustomer(h, { handle: email, termMonths: 1, billing: null });
     await h.services.customerAuth.requestOtp({ email, ip: '192.0.2.40' });
     await h.services.customerAuth.flush();
     const code = /es (\d{6})/.exec(h.email.sent.at(-1)!.text)![1]!;
