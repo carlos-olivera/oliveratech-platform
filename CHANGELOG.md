@@ -7,6 +7,17 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+### Documentation (bilingual)
+
+- English `README.md` is now the main README, with a banner, badges, "Why it's different" cards, an architecture
+  diagram, screenshot placeholders and a Contribute section; the Spanish README moved to `README.es.md`.
+- Every documentation file now has a sibling in the other language (`X.es.md`, or `X.en.md` for the Spanish
+  runbook), with a language switcher under the title, and both READMEs include a documentation index.
+- Docs brought up to date with the code: MCP tools, board and `rc:*` CLIs, configuration groups for later
+  features, network exposure, invoice delivery (`INVOICE_EMAIL_DIRECT_SEND`), invoicing × balance-gate flow.
+- Public-repo hygiene: figures (FX rates, caps, ceilings, balance examples, plan ids), the owner's name and
+  deployment hosts replaced by placeholders or generic wording in the docs.
+
 ### Changed (reseller provider pending-balance notice × invoice choice)
 
 - The pending-balance activation notice announces the invoice only when one will be issued: «Tu factura está
@@ -45,27 +56,27 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `sellingcurrencylockedbalance`, available = balance − locked (≥ 0), rounded down exactly; logs never carry
   URLs, query strings or credentials.
 - `OT_RC_COST_TABLE_JSON` entries are BOB centavos per seat-month (RC's `reseller-price.json`, priced at RC's
-  own internal rate ≈ 11.00 Bs/USD for the gbl catalogue), either one number or `{ "new": n, "renewal": n }`.
+  own internal USD→BOB rate for the gbl catalogue), either one number or `{ "new": n, "renewal": n }`.
   Fallback cost = the quote amount in the account currency.
 - Finance webhook payload: `currency` added; `required`, `rc_balance`, `reserved`, `available`, `shortfall`,
   `low_threshold` (no `_usd` suffix). Release/reconcile responses likewise (`currency`, `required`, `balance`,
-  `available`, `shortfall`). `OT_RC_LOW_BALANCE_USD` → `OT_RC_LOW_BALANCE` (account currency; default 2 × 12
-  months of ws-standard, else USD 100 at the stored rate).
-- **Default caps** `OT_RC_MAX_ORDER_USD` **100** and `OT_RC_MAX_DAY_USD` **400** (USD; Bs 400 / Bs 10,000 at
-  10.00), converted with the stored FX rate at every check (exact integer math).
+  `available`, `shortfall`). `OT_RC_LOW_BALANCE_USD` → `OT_RC_LOW_BALANCE` (account currency; default derived
+  from the cost table, else a fixed USD fallback at the stored rate).
+- **Default caps** `OT_RC_MAX_ORDER_USD` and `OT_RC_MAX_DAY_USD` (USD, defaults in code, set per deployment),
+  converted with the stored FX rate at every check (exact integer math).
 - **Workspace is sold with a 12-month term only** (`termsMonths: [12]`): a 1-month term was priced at the
   annual per-month price, below RC's monthly cost. `create_quote` with any other term fails with
   `term_not_supported` (supported term in the message). Prices and Terms text unchanged.
 
 ### Added (RC caps and FX administration; safety)
 
-- DB-backed, audited caps: migration `009_rc_limits.sql` (`rc_limits`, `rc_fx_rate` seeded with the BCB rate
-  Bs 10.00 of 2026-12-10, append-only `rc_admin_audit` with UPDATE/DELETE/TRUNCATE trigger). `GET/POST
+- DB-backed, audited caps: migration `009_rc_limits.sql` (`rc_limits`, `rc_fx_rate` seeded with an initial BCB
+  rate, append-only `rc_admin_audit` with UPDATE/DELETE/TRUNCATE trigger). `GET/POST
 /admin/rc/limits` and `GET/POST /admin/rc/fx-rate` (own Bearer `OT_RC_LIMITS_ADMIN_TOKEN`, never the release
   token; per-IP rate limit before auth `OT_RC_LIMITS_RATE_PER_MINUTE`; strict ≤ 2 KB bodies; 404 when disabled),
   `pnpm rc:limits` and `pnpm rc:fx`. Idempotent by `request_id`, dry runs, temporary raises with auto-revert,
-  ceilings `OT_RC_LIMITS_CEILING_ORDER_USD` (900) / `_DAY_USD` (1900), ±10 % FX guard (force + reason ≥ 20
-  chars), bounds `OT_RC_FX_MIN`/`MAX` (3–20), fallback `OT_RC_FX_USD_BOB_FALLBACK` (10.00). Changes apply without
+  ceilings `OT_RC_LIMITS_CEILING_ORDER_USD` / `_DAY_USD`, ±10 % FX guard (force + reason ≥ 20
+  chars), bounds `OT_RC_FX_MIN`/`MAX`, fallback `OT_RC_FX_USD_BOB_FALLBACK`. Changes apply without
   restart (≤ 5 s cache). Finance e-mail + webhook `rc.limits.changed`, `rc.limits.reverted`,
   `rc.fx_rate.changed`, `rc.fx_rate.stale` (rate older than 72 h: still applied, alert ≤ 1 per 12 h).
 - **RC auto-renew is always off**: every RC order call sends `auto-renew=false`. If RC reports auto-renew on,
@@ -123,12 +134,12 @@ cancelled`), counted as paid. Entering it sends a finance e-mail (`OT_FINANCE_AL
 ### Fixed
 
 - The sign-in code page now names the configured lifetime ("El código vence en 10 minutos", or "1 minuto").
-- `GET /` on the "Mi cuenta" origin (`ACCOUNT_PORTAL_ORIGIN`, e.g. cuenta.oliveratech.com) redirects to
+- `GET /` on the "Mi cuenta" origin (`ACCOUNT_PORTAL_ORIGIN`, e.g. `https://<your-portal-host>`) redirects to
   `/cuenta`. The API origin is unchanged (still 404).
 
 ### Added (automatic SIAT invoicing at payment)
 
-- Invoices are requested from an authorized invoicing provider **by e-mail** and its PDF reply is received
+- Invoices are requested from an invoicing provider **by e-mail** and its PDF reply is received
   through Resend Inbound. Everything is off by default (`INVOICING_ENABLED`, `INVOICING_PROVIDER=none`,
   `INVOICE_INBOUND_ENABLED=false`).
 - Migration `007_siat_invoicing.sql` (on top of `006_invoice_billing_identity.sql`) (additive):

@@ -1,5 +1,7 @@
 # Code of Conduct
 
+[English](CODE_OF_CONDUCT.md) · [Español](CODE_OF_CONDUCT.es.md)
+
 This project adopts the **Contributor Covenant, version 2.1**:
 <https://www.contributor-covenant.org/version/2/1/code_of_conduct/>
 

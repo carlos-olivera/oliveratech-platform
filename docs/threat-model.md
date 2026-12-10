@@ -1,5 +1,7 @@
 # Threat model
 
+[English](threat-model.md) · [Español](threat-model.es.md)
+
 Scope: the `oliveratech-platform` service (MCP server, webhook endpoint, payment-event worker, board
 CLI), its PostgreSQL database and its integrations (payment provider, embeddings provider, channel
 gateways). STRIDE categories are noted per threat (S = spoofing, T = tampering, R = repudiation,
@@ -28,7 +30,7 @@ flowchart LR
   WEB[Website widget - public] --> ST[/GET /public/web-agent/status/]
   BRW[Customer browser - untrusted] -- cookie + CSRF --> PORTAL[/cuenta/*/]
   PORTAL --> CORE
-  CORE --> RES[Resend - sign-in codes, approved reminders]
+  CORE --> RES[Resend - sign-in codes, invoice and notice e-mails, approved reminders]
   BRW -- OIDC + PKCE --> GOO[Google]
   ELW --> CORE
   ST --> CORE
@@ -116,7 +118,8 @@ _Customer text tries to make an agent grant discounts, declare payment, skip ter
 
 - `pnpm-lock.yaml` committed; installs should be frozen (`pnpm install --frozen-lockfile`).
 - `pnpm audit`, Dependabot updates and CodeQL analysis in CI; GitHub Actions pinned to major versions.
-- Small dependency set (`@modelcontextprotocol/sdk`, `zod`, `pg`, `jose`, `yaml`); no web framework or ORM.
+- Small dependency set (`@modelcontextprotocol/sdk`, `zod`, `pg`, `jose`, `yaml`, and `undici` only for the
+  reseller provider proxy dispatcher); no web framework or ORM.
 - `pnpm.onlyBuiltDependencies` limits install scripts.
 
 ### 8. Provider amount mismatch (T)
@@ -301,9 +304,11 @@ _New public surface `/cuenta` and passwordless sign-in. Details: [customer-accou
   the lead's own handle does not.
 - **Money path:** renewals use the same quote/terms/charge services; no amount, price or state is accepted from
   the browser or tools; acceptance is refused if a policy changed after the quote.
-- **Outbound:** sign-in codes are the only direct sends (user-initiated, security-only, no marketing; approved by
-  the owner on 6 Dec 2026 as the single documented exception, `AUTH_OTP_DIRECT_SEND`); reminders are outbox items
-  approved by the board by default and re-checked as stale at delivery.
+- **Outbound:** sign-in codes are sent directly (user-initiated, security-only, no marketing; approved by the
+  owner on 6 Dec 2026 as a documented exception, `AUTH_OTP_DIRECT_SEND`); the other direct sends are fixed,
+  code-rendered e-mails described in §20 (invoice requests to the provider and, with
+  `INVOICE_EMAIL_DIRECT_SEND=true`, invoice delivery) and §21 (reseller provider licence-active and activation-delay
+  notices); reminders are outbox items approved by the board by default and re-checked as stale at delivery.
 
 ### 20. SIAT invoicing by e-mail: double issuance, wrong customer, amounts, webhooks, SSRF, PDFs (S, T, R, I, E, D)
 
@@ -314,7 +319,9 @@ fiscal documents delivered by e-mail and in "Mi cuenta"._ Details: [siat-invoici
   board-initiated) are sent without board approval, at any hour, but **only** to the single configured
   `INVOICE_PROVIDER_EMAIL`, from `INVOICE_PROVIDER_FROM`, with a fixed code-rendered plain-text format (one field
   per line, control characters stripped), and only for a verified paid charge. No agent can send to it or change
-  it. Every customer-facing e-mail keeps the approval rule (`INVOICE_EMAIL_DIRECT_SEND=false` by default).
+  it. Customer-facing e-mails keep the approval rule, except the invoice delivery (the code default
+  `INVOICE_EMAIL_DIRECT_SEND=false` waits for approval; production sets `true`, owner decision: automatic delivery)
+  and the reseller provider notices of §21.
 - **Double issuance:** one job per charge and sequence, at most one live job per charge (unique indexes), one
   reference per job; the reference and our Message-ID are stored before the first send and reused, with the same
   Resend idempotency key, on every retry and after a crashed worker (`SKIP LOCKED` lease) — the provider receives
@@ -407,7 +414,9 @@ Only with `OT_RC_ENABLED=true` (details: [reseller-provider-balance.md](reseller
   customer delay notices once per order (atomic `sla_breached_at`); awaiting alerts once per entry into the
   state; recipients come from config (finance) or the customer's own e-mail on file.
 - **Customer-facing promise** (T, R): the notice text is fixed in code (es-BO) and its acceptance is stored with a
-  timestamp before any QR; agents are told to read it verbatim.
+  timestamp before any QR; agents are told to read it verbatim. The licence-active and activation-delay e-mails to
+  the customer are also fixed code-rendered texts, triggered only by code (activation, SLA breach) and sent directly
+  to the customer's e-mail on file, without board approval.
 - **Currency confusion** (T): the RC wallet is in BOB. Every RC amount carries or implies the account currency;
   a balance reported in another currency is never compared (fails closed as unreadable,
   `rc_currency_mismatch`); gates and ledger rows store their currency; caps (USD) are converted with exact
@@ -416,10 +425,10 @@ Only with `OT_RC_ENABLED=true` (details: [reseller-provider-balance.md](reseller
   with the gate on and `OT_RC_LIMITS_ADMIN_TOKEN` (≥ 32 chars) set — a **separate** token: the release token is
   refused there and this token is refused by the release endpoint (config rejects equal values). Constant-time
   check, per-IP rate limit before authentication, strict ≤ 2 KB bodies, the token never echoed or logged; the
-  CLIs need the board credential. **Blast-radius limiters**: hard ceilings in env (`OT_RC_LIMITS_CEILING_*`,
-  default USD 2,000 / 5,000 — changing them needs a redeploy by the owner) refuse larger caps and clamp stored
+  CLIs need the board credential. **Blast-radius limiters**: hard ceilings in env (`OT_RC_LIMITS_CEILING_*`;
+  changing them needs a redeploy by the owner) refuse larger caps and clamp stored
   ones; order ≤ day; temporary raises last ≤ 30 days and revert automatically; FX changes of more than ±10 %
-  need `force` plus a ≥ 20-char reason (recorded `forced = true`) and absolute bounds `OT_RC_FX_MIN/MAX` (3–20)
+  need `force` plus a ≥ 20-char reason (recorded `forced = true`) and absolute bounds `OT_RC_FX_MIN/MAX`
   apply even with force. A stolen admin token can therefore at most raise the automatic spend to the ceilings
   (real balance still required, paid orders only) — and every change e-mails finance and fires a signed webhook
   immediately. **Repudiation**: every real change is one row of the append-only `rc_admin_audit` (trigger
@@ -446,15 +455,16 @@ Only with `OT_RC_ENABLED=true` (details: [reseller-provider-balance.md](reseller
 | An agent fully compromised by prompt injection can still send drafts, open cases and create quotes within its role                                                                                    | Accepted; board reviews drafts and exceptions                                                                                                                                                                                                                                                                                                                              |
 | A compromised agent tries to unlock `auto` sends (forge inbound messages, grant consent, close money/legal cases)                                                                                     | Mitigated (review 2026-12-01, M2): only the non-LLM `channel_gateway` identity creates verified inbound messages (customer threads, reply windows); consent grants by LLM agents need a verified inbound message as evidence; money/legal cases are closed only via `pnpm board resolve-case`. Residual: the channel bridge itself must be trusted and its token protected |
 | Free-text fields (escalation reasons, board task reasons, case notes) may contain PII written by agents                                                                                               | Mitigated on erasure (cases deleted, escalation reasons redacted); minimise PII in free text                                                                                                                                                                                                                                                                               |
-| OTP e-mail is sent without board approval (single exception to the outbound rule)                                                                                                                     | Accepted: approved by the owner (6 Dec 2026) as the single documented exception (user-initiated, security-only, no marketing); `AUTH_OTP_DIRECT_SEND=false` turns it off and disables e-mail sign-in                                                                                                                                                                       |
+| OTP e-mail is sent without board approval (documented exception to the outbound rule)                                                                                                                 | Accepted: approved by the owner (6 Dec 2026) as a documented exception (user-initiated, security-only, no marketing); `AUTH_OTP_DIRECT_SEND=false` turns it off and disables e-mail sign-in                                                                                                                                                                                |
 | Invoice/receipt rows keep razón social and NIT after subject erasure                                                                                                                                  | Accepted: tax records, about 5 years from `issued_on` (`TAX_INVOICE_RETENTION_YEARS`), to be confirmed with a lawyer; no automatic deletion yet (follow-up after legal confirmation)                                                                                                                                                                                       |
 | Per-IP limits of the portal are in-process (several replicas multiply them); per-e-mail limits are in the database                                                                                    | Accepted; WAF/proxy rate limiting in front                                                                                                                                                                                                                                                                                                                                 |
 | Public, unauthenticated landing analytics relay (`POST /public/analytics/event`): non-browser clients can forge an allowed Origin and send fake allow-listed events                                   | Accepted (trend data only, no business effect); mitigated by origin allow-list, body cap, per-IP rate limit (in-process), allow-listed event names/properties, no PII/IP forwarded, fire-and-forget forward                                                                                                                                                                |
 | `/healthz` is a liveness check only (does not test the DB)                                                                                                                                            | Accepted                                                                                                                                                                                                                                                                                                                                                                   |
 | KB-gap question text may still contain a customer name or an unusual identifier format after automatic redaction                                                                                      | Accepted; not linked to a person, purged by retention, agents instructed not to include names                                                                                                                                                                                                                                                                              |
 | The redaction patterns may not recognise every provider-specific secret format                                                                                                                        | Keep secrets out of log fields; extend patterns as needed                                                                                                                                                                                                                                                                                                                  |
-| Invoicing provider contract not chosen: idempotency and lookup-by-reference semantics unverified; generic HTTP adapter is a skeleton                                                                  | Open — validate in the provider sandbox before `INVOICING_ENABLED=true` in production                                                                                                                                                                                                                                                                                      |
+| The invoicing provider is reached by e-mail (no API): no provider-side idempotency key; replies are matched by request reference and Message-ID                                                       | Mitigated: one job per charge, retries reuse the same Message-ID, never an automatic resend; unmatched or invalid replies go to a human (docs/siat-invoicing.md §5, §11); validate with the smoke test (§16) before `INVOICING_ENABLED=true`                                                                                                                               |
 | Billing tools in an unbound attention/web conversation accept any order id (like the other order tools): a manipulated agent that knows another order's id could set its invoice e-mail before the QR | Accepted (order ids are random UUIDs; only before the QR; approval mode shows the recipient to the board). Option: restrict to the conversation's lead                                                                                                                                                                                                                     |
-| Invoice e-mail sent directly (`INVOICE_EMAIL_DIRECT_SEND=true`) would be a second exception to outbound approval                                                                                      | Open question for the owner (default: approval)                                                                                                                                                                                                                                                                                                                            |
+| Invoice e-mail sent directly (`INVOICE_EMAIL_DIRECT_SEND=true`) is another exception to outbound approval                                                                                             | Accepted: the owner decided invoice delivery is automatic in production (`true`); the code default `false` keeps board approval. Fixed template, the customer's own fiscal document, no marketing                                                                                                                                                                          |
+| reseller provider customer notices (licence active, activation delay) are sent directly without board approval                                                                                             | Fixed code-rendered text, only to the customer's e-mail on file, triggered only by code (activation, SLA breach once per order), no marketing; only with `OT_RC_ENABLED=true`                                                                                                                                                                                              |
 | reseller provider response formats are unverified; the balance read carries the API key in its URL (as documented by RC)                                                                                   | Verify with a first call from the allow-listed IP before enabling; the forward proxy tunnels HTTPS (CONNECT) and must not log request lines (docs/reseller-provider-balance.md §9a, §10)                                                                                                                                                                                        |
 | Finance release token is a static bearer secret                                                                                                                                                       | Rotate via config; endpoint rate-limited and limited to what the real balance and caps allow                                                                                                                                                                                                                                                                               |

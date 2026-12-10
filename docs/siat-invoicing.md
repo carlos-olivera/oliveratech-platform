@@ -1,39 +1,42 @@
 # SIAT invoicing at payment through an e-mail provider (facturación en línea)
 
-## Resumen
+[English](siat-invoicing.md) · [Español](siat-invoicing.es.md)
 
-- **Qué pasa:** cuando el proveedor de pagos confirma un pago (webhook firmado y verificado), en la **misma
-  transacción** que registra el pago el sistema crea un trabajo de facturación (`invoice_jobs`, uno por cobro). Un
-  proceso interno envía por **correo** una solicitud de factura en texto plano al **proveedor de facturación
-  autorizado** (la plataforma nunca habla con el SIN). El proveedor emite la factura y **responde con el PDF**. La
-  respuesta llega por Resend Inbound (webhook firmado); el sistema la asocia a la solicitud, valida el PDF, lo guarda
-  y lo envía al cliente. La factura también queda en "Mi cuenta" para descargar (solo PDF; no hay XML).
-- **Qué debe dar el cliente antes del QR:** "¿A nombre de quién emitimos la factura? Necesito NIT o CI y razón
-  social" (y el correo para la factura, opcional). Ambos datos son opcionales: **si no nos das NIT y razón
-  social, no emitimos factura** ("sin factura": no se pide factura al proveedor, no hay tarea, el pedido figura
-  "Sin factura" en Mi cuenta). La elección debe quedar registrada antes del QR (datos completos o "sin factura");
-  sin ninguna de las dos el QR no se emite (`datos_facturacion_faltantes`); con solo uno de los dos, error
-  `datos_facturacion_incompletos`. Una empresa extranjera sin registro en Bolivia usa `99001` (tipo OD). Después
-  del QR los datos ya no se cambian por herramientas: se abre un caso para una persona.
-- **Horario:** la solicitud sale **a cualquier hora**; el plazo del proveedor (`INVOICE_PROVIDER_SLA_MINUTES`, 120
-  minutos hábiles por defecto) se cuenta solo en su horario (lun–vie 08:00–18:00, sáb 08:00–16:00, La Paz, sin
-  feriados configurados). Vencido el plazo sin PDF aceptado, una persona recibe **una** tarea
-  (`provider_sla_exceeded`). Nunca se reenvía automáticamente. No se promete al cliente una hora de entrega.
-- **Lo que siempre va a una persona:** producto sin código del proveedor o plazo distinto de 12 meses, montos que no
-  cuadran al centavo, respuesta sin PDF o con un PDF inválido, respuesta que no se puede asociar, segundo PDF para
-  una factura ya entregada, respuesta a una anulación, rebote del correo al proveedor.
-- **Anulación:** solo una persona, con `pnpm board invoice-void --job … --reason … --case …`, dentro del plazo del
-  SIN (5.º día hábil del mes siguiente). Se envía un correo `ANULACION` con el PDF original; la anulación se marca
-  solo cuando una persona confirma la respuesta del proveedor (`invoice-void-confirm`). Ningún agente puede anular,
-  reenviar, aceptar respuestas ni facturar usuarios adicionales.
-- **Correo al cliente:** por defecto **espera aprobación** del directorio (`INVOICE_EMAIL_DIRECT_SEND=false`). Con
-  `true` se envía directo (excepción documentada: documento fiscal de una compra del cliente, plantilla fija, sin
-  publicidad). **Decisión pendiente del dueño.**
-- **Configuración (nunca en el repositorio):** dirección del proveedor, nuestra dirección de envío, remitentes
-  permitidos, NIT y razón social del emisor, secreto del webhook, clave de Resend. Todo apagado por defecto.
-- **Prueba de humo en producción (§16):** `pnpm board invoice-smoke-test --customer-email <tu correo>` envía al
-  proveedor una solicitud marcada `PRUEBA` (Bs 1,00, sin cobro ni pedido) y comprueba todo el circuito de vuelta,
-  con la facturación todavía apagada y sin los datos del emisor.
+## Summary
+
+- **What happens:** when the payment provider confirms a payment (signed and verified webhook), in the **same
+  transaction** that records the payment the system creates an invoicing job (`invoice_jobs`, one per charge). An
+  internal process sends a plain-text invoice request by **e-mail** to the **invoicing provider** (the platform
+  never talks to the SIN). The provider issues the invoice and **replies with the PDF**. The reply arrives through
+  Resend Inbound (signed webhook); the system matches it to the request, validates the PDF, stores it and sends it
+  to the customer. The invoice is also available for download in "Mi cuenta" (PDF only; there is no XML).
+- **What the customer must give before the QR:** "¿A nombre de quién emitimos la factura? Necesito NIT o CI y razón
+  social" (and the invoice e-mail, optional). Both data are optional: **if the customer gives no NIT and razón
+  social, no invoice is issued** ("sin factura": no invoice is requested from the provider, there is no task, the
+  order shows "Sin factura" in Mi cuenta). The choice must be recorded before the QR (complete data or "sin
+  factura"); with neither of the two the QR is not issued (`datos_facturacion_faltantes`); with only one of the
+  two, error `datos_facturacion_incompletos`. A foreign company without registration in Bolivia uses `99001` (type
+  OD). After the QR the data can no longer be changed through tools: a case is opened for a person.
+- **Hours:** the request leaves **at any hour**; the provider's deadline (`INVOICE_PROVIDER_SLA_MINUTES`, 120
+  business minutes by default) is counted only within its hours (Mon–Fri 08:00–18:00, Sat 08:00–16:00, La Paz, no
+  holidays configured). When the deadline passes without an accepted PDF, a person receives **one** task
+  (`provider_sla_exceeded`). Nothing is ever resent automatically. No delivery time is promised to the customer.
+- **What always goes to a person:** a product without a provider code or a term other than 12 months, amounts
+  that do not reconcile to the centavo, a reply without a PDF or with an invalid PDF, a reply that cannot be
+  matched, a second PDF for an invoice already delivered, a reply to a void, a bounce of the e-mail to the
+  provider.
+- **Void:** only a person, with `pnpm board invoice-void --job … --reason … --case …`, within the SIN window (5th
+  business day of the following month). An `ANULACION` e-mail is sent with the original PDF; the void is marked
+  only when a person confirms the provider's reply (`invoice-void-confirm`). No agent can void, resend, accept
+  replies or invoice additional users.
+- **E-mail to the customer:** the code default is `INVOICE_EMAIL_DIRECT_SEND=false` (delivery waits for board
+  approval). Production uses `true`, so the delivery of the invoice to the customer is automatic (documented
+  exception: fiscal document of a customer purchase, fixed template, no advertising).
+- **Configuration (never in the repository):** provider address, our sending address, allowed senders, issuer
+  NIT and legal name, webhook secret, Resend key. Everything off by default.
+- **Production smoke test (§16):** `pnpm board invoice-smoke-test --customer-email <your address>` sends the
+  provider a request marked `PRUEBA` (Bs 1,00, no charge or order) and checks the whole return path, with
+  invoicing still off and without the issuer data.
 
 ## 1. Flow
 
@@ -102,12 +105,14 @@ Result `{ status, jobId, taskId }`:
 (which goes to a human with `billing_identity_missing`) or, with invoicing off, the human task. The invoice is
 never skipped because data is missing.
 
-Integration contract for the wholesaler-balance flow (separate PR): it may call
-`services.invoicing.enqueueInvoice(orderId)` at any time after the payment (e.g. before or after topping up the
-balance, before activation); it is idempotent and safe to call repeatedly or concurrently (unique `(charge, seq)`
-index; a lost race returns the winner's job). It must not wait for or depend on activation, and must not create
-invoice jobs any other way. Normally the job already exists from the payment transaction, so the call returns
-`already_enqueued`; it creates one only for charges paid while invoicing was off (then switched on).
+Integration with the wholesaler-balance flow ([reseller-provider-balance.md](reseller-provider-balance.md) §7): both gate
+paths (reserved and pending-balance) rely on the single `enqueueInvoiceInTx` call in the payment transaction;
+activation, `awaiting_balance`, the finance release or a failed RC order never create or skip an invoice.
+`services.invoicing.enqueueInvoice(orderId)` may be called at any time after the payment; it is idempotent and
+safe to call repeatedly or concurrently (unique `(charge, seq)` index; a lost race returns the winner's job). It
+does not wait for or depend on activation, and nothing else creates invoice jobs. Normally the job already exists
+from the payment transaction, so the call returns `already_enqueued`; it creates one only for charges paid while
+invoicing was off (then switched on).
 
 Held payments: a payment received after the quote expired (late payment, order `awaiting_human`) or in an
 unexpected order state is **still invoiced** — the platform has no automatic refund path; a refund is a human
@@ -149,7 +154,7 @@ Reference: `OT-FAC-` + 6 characters of Crockford base32 (`0-9A-Z` without `I L O
 unique per job (unique index; a collision draws again), stored before the first send and never changed.
 
 Subject `Solicitud de factura OT-FAC-7K3Q9X`; plain text, Spanish, one labeled field per line, amounts in
-Bolivian format (`1.234,50`, always `Bs`):
+Bolivian format (`1.234,50`, always `Bs`). Example (fictitious example figures and data):
 
 ```
 Solicitud de factura
@@ -325,7 +330,7 @@ amounts it can prove.
 | `INVOICE_PRODUCT_CODES_JSON`        | —                                      | product code overrides                                                    |
 | `INVOICE_ADD_USERS_PRODUCT_CODE`    | `GWS-ADD-USR`                          | add-users line code                                                       |
 | `INVOICE_REQUIRE_BILLING_IDENTITY`  | `true`                                 | `issue_charge` refuses until identity or "sin factura" is recorded        |
-| `INVOICE_EMAIL_DIRECT_SEND`         | `false`                                | `false`: the customer e-mail waits for board approval                     |
+| `INVOICE_EMAIL_DIRECT_SEND`         | `false`                                | `false`: waits for board approval; production sets `true` (automatic)     |
 | `INVOICE_PROVIDER_BUSINESS_HOURS`   | `mon-fri 08:00-18:00; sat 08:00-16:00` | strict format; days not listed are closed                                 |
 | `INVOICE_PROVIDER_TIMEZONE`         | `America/La_Paz`                       | IANA zone                                                                 |
 | `INVOICE_PROVIDER_HOLIDAYS`         | —                                      | `YYYY-MM-DD,…` closed all day                                             |
@@ -441,7 +446,7 @@ service honours for about 24 h; after ~23 h `invoice-retry` is refused and the o
 2. DNS for a dedicated subdomain (e.g. `facturas.<your-domain>`): add it as a **sending** domain in Resend (SPF,
    DKIM and the return-path records Resend shows) and as an **inbound** domain (the MX record Resend shows). Add a
    DMARC record for the subdomain. Values come from the Resend dashboard; none are in this repository.
-3. Create the Resend webhook to `https://<api-host>/webhooks/email/resend` with `email.received`,
+3. Create the Resend webhook to `https://<your-platform-host>/webhooks/email/resend` with `email.received`,
    `email.bounced`, `email.failed`, `email.delivery_delayed`; store its `whsec_…` secret as
    `RESEND_WEBHOOK_SECRET` in the secret manager.
 4. Set `INVOICE_PROVIDER_EMAIL`, `INVOICE_PROVIDER_FROM` (on the subdomain), `INVOICE_ISSUER_CONFIG_JSON`,
@@ -449,7 +454,8 @@ service honours for about 24 h; after ~23 h `invoice-retry` is refused and the o
 5. Turn on `INVOICING_PROVIDER=email` and `INVOICE_INBOUND_ENABLED=true` first with `INVOICING_ENABLED=false` (the
    issuer data is not needed yet) and run the smoke test (§16); check `pnpm board invoice-health`.
 6. Load prices for any SKU that should be sold (`ws-plus`, `ws-enterprise` are not quotable until then).
-7. Decide `INVOICE_EMAIL_DIRECT_SEND` and `INVOICE_PDF_REQUIRE_CONTENT_MATCH`; then `INVOICING_ENABLED=true`.
+7. Set `INVOICE_EMAIL_DIRECT_SEND=true` (the owner's decision: automatic delivery to the customer; the code default
+   `false` keeps board approval) and decide `INVOICE_PDF_REQUIRE_CONTENT_MATCH`; then `INVOICING_ENABLED=true`.
 
 ## 16. Production smoke test (board only, no charge)
 
