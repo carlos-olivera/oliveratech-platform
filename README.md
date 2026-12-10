@@ -72,15 +72,15 @@ Full details: [ARCHITECTURE.md](ARCHITECTURE.md).
 
 <table>
   <tr>
-    <td align="center"><img src="docs/assets/placeholder-web-chat.png" alt="Placeholder: web chat quoting (coming soon)" width="100%"><br><sub>Web chat quoting — coming soon</sub></td>
-    <td align="center"><img src="docs/assets/placeholder-whatsapp.png" alt="Placeholder: WhatsApp conversation (coming soon)" width="100%"><br><sub>WhatsApp conversation — coming soon</sub></td>
-    <td align="center"><img src="docs/assets/placeholder-decision-log.png" alt="Placeholder: board decision log (coming soon)" width="100%"><br><sub>Board decision log — coming soon</sub></td>
+    <td align="center"><img src="docs/assets/web-chat-quote.png" alt="Web chat: the assistant checks the customer's domain, quotes 5 Standard users for 12 months, records the accepted terms and billing details, and shows a sandbox payment QR" width="100%"><br><sub>Web chat quoting: eligibility, quote, terms, sandbox QR</sub></td>
+    <td align="center"><img src="docs/assets/whatsapp-conversation.png" alt="Generic chat mockup of a WhatsApp conversation using the platform's message templates: quote summary, payment QR link, payment confirmed and order details" width="100%"><br><sub>WhatsApp conversation (mockup built from the real templates)</sub></td>
+    <td align="center"><img src="docs/assets/board-decision-log.png" alt="Board decision log listing example tasks proposed by agents, each approved or rejected by a person on the board" width="100%"><br><sub>Board decision log: agents propose, a person decides</sub></td>
   </tr>
 </table>
 
 <p align="center">
-  <img src="docs/assets/placeholder-web-chat-gif.png" alt="Placeholder: 20–30 s GIF of the web chat quoting (coming soon)" width="80%"><br>
-  <sub>20–30 s GIF: the web chat quoting a customer — coming soon</sub>
+  <img src="docs/assets/web-chat-quote.gif" alt="Animated walkthrough of the web chat quoting a customer from first message to sandbox payment QR" width="80%"><br>
+  <sub><i>Made from a local run with fictional test data: example prices, fictional company “Demo SRL”, sandbox payment (no real charge).</i></sub>
 </p>
 
 ## Quickstart

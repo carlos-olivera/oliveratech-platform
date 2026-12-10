@@ -72,15 +72,15 @@ Detalle completo: [ARCHITECTURE.es.md](ARCHITECTURE.es.md).
 
 <table>
   <tr>
-    <td align="center"><img src="docs/assets/placeholder-web-chat.png" alt="Marcador: cotización en el chat web (próximamente)" width="100%"><br><sub>Cotización en el chat web — próximamente</sub></td>
-    <td align="center"><img src="docs/assets/placeholder-whatsapp.png" alt="Marcador: conversación de WhatsApp (próximamente)" width="100%"><br><sub>Conversación de WhatsApp — próximamente</sub></td>
-    <td align="center"><img src="docs/assets/placeholder-decision-log.png" alt="Marcador: registro de decisiones del directorio (próximamente)" width="100%"><br><sub>Registro de decisiones del directorio — próximamente</sub></td>
+    <td align="center"><img src="docs/assets/web-chat-quote.png" alt="Chat web: el asistente revisa el dominio del cliente, cotiza 5 usuarios Standard por 12 meses, registra las condiciones aceptadas y los datos de facturación, y muestra un QR de pago sandbox" width="100%"><br><sub>Cotización en el chat web: elegibilidad, cotización, condiciones, QR sandbox</sub></td>
+    <td align="center"><img src="docs/assets/whatsapp-conversation.png" alt="Maqueta de chat genérica de una conversación de WhatsApp con las plantillas de mensajes de la plataforma: resumen de cotización, enlace al QR de pago, pago confirmado y detalle del pedido" width="100%"><br><sub>Conversación de WhatsApp (maqueta hecha con las plantillas reales)</sub></td>
+    <td align="center"><img src="docs/assets/board-decision-log.png" alt="Registro de decisiones del directorio con tareas de ejemplo propuestas por agentes, cada una aprobada o rechazada por una persona del directorio" width="100%"><br><sub>Registro de decisiones del directorio: los agentes proponen, una persona decide</sub></td>
   </tr>
 </table>
 
 <p align="center">
-  <img src="docs/assets/placeholder-web-chat-gif.png" alt="Marcador: GIF de 20–30 s del chat web cotizando (próximamente)" width="80%"><br>
-  <sub>GIF de 20–30 s: el chat web cotizando a un cliente — próximamente</sub>
+  <img src="docs/assets/web-chat-quote.gif" alt="Recorrido animado del chat web cotizando a un cliente, desde el primer mensaje hasta el QR de pago sandbox" width="80%"><br>
+  <sub><i>Hecho con una ejecución local y datos de prueba ficticios: precios de ejemplo, empresa ficticia «Demo SRL», pago sandbox (sin cobro real).</i></sub>
 </p>
 
 ## Inicio rápido
