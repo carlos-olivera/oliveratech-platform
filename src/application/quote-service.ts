@@ -7,6 +7,7 @@ import { analyticsOf, type AppContext, createBoardTask } from './context.js';
 /** Workspace plugin reason for a domain that already has a suite tenant (transfer flow → human). */
 export const EXISTING_TENANT_REASON = 'existing_tenant_detected_transfer_required';
 import { loadOrder, transitionOrder } from './orders.js';
+import type { RcBalanceService, RcQuoteDecision } from './rc-balance-service.js';
 
 export type CreateQuoteResult = Awaited<ReturnType<QuoteService['createQuote']>>;
 
@@ -42,7 +43,11 @@ export function sameRefs(a: PolicyRef[], b: PolicyRef[]): boolean {
 }
 
 export class QuoteService {
-  constructor(private readonly ctx: AppContext) {}
+  constructor(
+    private readonly ctx: AppContext,
+    /** Wholesaler balance gate (OT_RC_ENABLED=true); null keeps the ungated behaviour. */
+    private readonly rc: RcBalanceService | null = null,
+  ) {}
 
   private parseFacts(productType: string, facts: Record<string, unknown>) {
     const plugin = this.ctx.products.get(productType);
@@ -118,6 +123,18 @@ export class QuoteService {
       throw new DomainError('invalid_input', `Operation ${input.operation} not supported for ${plugin.type}`);
     }
     const sku = this.ctx.products.sku(input.productType, input.sku);
+    if (
+      input.termMonths !== null &&
+      input.termMonths !== undefined &&
+      sku.termsMonths &&
+      !sku.termsMonths.includes(input.termMonths)
+    ) {
+      throw new DomainError(
+        'term_not_supported',
+        `Term of ${input.termMonths} months is not offered for ${sku.sku}; supported term: ${sku.termsMonths.join(', ')} months`,
+        { supported_terms_months: [...sku.termsMonths] },
+      );
+    }
 
     // 1. Eligibility is checked by code BEFORE any quote exists.
     let eligibility = await plugin.checkEligibility(facts);
@@ -181,7 +198,23 @@ export class QuoteService {
     if (price.amountMinor > rules.caps.maxAmountMinor) capReasons.push('amount_cap_exceeded');
     if (eligibility.requiresHuman) capReasons.push('eligibility_requires_review');
 
-    const order = await this.ctx.tx.run(async (tx) => {
+    // Wholesaler balance gate: only for the gated product and when nothing else already holds the quote.
+    // The RC balance is read here, outside the transaction; the reservation is decided inside it.
+    const gate = capReasons.length === 0 && this.rc?.appliesTo(plugin.type) ? this.rc : null;
+    const prep = gate
+      ? await gate.prepareQuote({
+          sku: price.sku,
+          quantity: price.quantity,
+          termMonths: price.termMonths,
+          operation: input.operation,
+          quote,
+        })
+      : null;
+    const rcOut: { decision: RcQuoteDecision | null } = { decision: null };
+    const runTx = <T>(fn: Parameters<typeof this.ctx.tx.run<T>>[0]) =>
+      gate ? gate.serialize(() => this.ctx.tx.run(fn)) : this.ctx.tx.run(fn);
+
+    const order = await runTx(async (tx) => {
       let order: Order = {
         id: orderId,
         leadId: lead.id,
@@ -206,6 +239,10 @@ export class QuoteService {
       await tx.quotes.insert(quote);
       await tx.orders.setCurrentQuote(order.id, quote.id, now);
       order = { ...order, currentQuoteId: quote.id };
+      if (gate && prep) {
+        rcOut.decision = await gate.decideAtQuote(tx, order, quote, prep);
+        if (rcOut.decision.kind === 'cap') capReasons.push(rcOut.decision.reason);
+      }
       if (capReasons.length > 0) {
         order = await transitionOrder(tx, order, 'awaiting_human', now, capReasons.join(','));
         await createBoardTask(tx, this.ctx, {
@@ -232,7 +269,9 @@ export class QuoteService {
       channel: lead.contactChannel,
       held: order.state === 'awaiting_human',
     });
-    return { order, quote, eligibility };
+    const decision = rcOut.decision;
+    if (gate && decision?.kind === 'gated') gate.checkLowBalance(decision.snapshot);
+    return { order, quote, eligibility, rcGate: decision?.kind === 'gated' ? decision.gate : null };
   }
 
   /** The subscription is the lead's customer's active one for this product, domain and SKU, not fewer seats. */

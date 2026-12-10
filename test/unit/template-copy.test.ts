@@ -65,6 +65,7 @@ describe('order state labels (Spanish, customer-facing)', () => {
     active: 'activo',
     failed: 'con problema',
     awaiting_human: 'en revisión por una persona',
+    awaiting_balance: 'pagado, en espera de activación',
     expired: 'vencido',
     cancelled: 'cancelado',
   };

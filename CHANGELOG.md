@@ -7,6 +7,105 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+### Changed (ResellerClub pending-balance notice × invoice choice)
+
+- The pending-balance activation notice announces the invoice only when one will be issued: «Tu factura está
+  siendo emitida, te llega por correo apenas la emita nuestro proveedor.» for orders with NIT/CI and razón
+  social, no invoice sentence for "sin factura" orders (same rule as invoicing at payment). The previous invoice
+  sentence is gone. The billing identity is recorded before the notice: with `INVOICE_REQUIRE_BILLING_IDENTITY`
+  on, `create_quote` returns `activation_notice: null` until `set_billing_details` (which returns the worded
+  notice) and `accept_activation_notice` refuses with `datos_facturacion_faltantes`; a later change of the
+  invoice choice that changes the wording clears the acceptance. "Mi cuenta" re-shows the notice when the
+  submitted billing form changes it. See [docs/resellerclub-balance.md §3](docs/resellerclub-balance.md).
+
+### Changed (ResellerClub gate × SIAT invoicing — merge of #12)
+
+- **Tax invoicing wired in both gate paths.** The placeholder `InvoiceEnqueuer` port (no-op adapter, post-commit
+  call) is removed: the SIAT integration's `enqueueInvoiceInTx`, called in the verified-payment transaction, is
+  the single trigger — reserved (→ automatic activation) and pending-balance (→ `awaiting_balance`), held and
+  unexpected-state payments included; exactly one invoice job per charge (a replayed or redelivered webhook adds
+  none), a human `invoice_due` task when invoicing is off, nothing for "sin factura" (the gate flow, alerts and
+  release are unchanged). Never at activation or release.
+- The razón social of RC finance alerts/webhooks comes from the order's billing identity (null for "sin
+  factura"), else the customer record.
+- Portal quote page: billing identity, then the activation notice (pending balance), then one acceptance
+  checkbox and the QR.
+- Workspace SKUs `ws-plus`/`ws-enterprise` (from main) follow the 12-month-only term rule; migrations apply in
+  order 007 (SIAT) → 008 → 009 (no dependency between them).
+
+### Changed (ResellerClub money model, caps and FX — before the gate is released)
+
+- **RC account currency.** A live read-only call showed the RC wallet is in **BOB**, not USD. Every RC-side
+  amount (balance, reservations, ledger, cost, required, caps once converted, low-balance threshold, webhook and
+  e-mail amounts, release/reconcile responses) is now in `OT_RC_ACCOUNT_CURRENCY` (default `BOB`) minor units;
+  `rc_order_gates` and `rc_ledger` carry an explicit `currency` and the `*_usd_minor` columns became `*_minor`
+  (migration 008 edited in place: unreleased). A balance reported in another currency fails closed
+  (`rc_currency_mismatch` → pending_balance). Balance read: `reseller-id` added (`OT_RC_RESELLER_ID`, default
+  `OT_RC_AUTH_USERID`), real fields `sellingcurrencysymbol` / `sellingcurrencybalance` /
+  `sellingcurrencylockedbalance`, available = balance − locked (≥ 0), rounded down exactly; logs never carry
+  URLs, query strings or credentials.
+- `OT_RC_COST_TABLE_JSON` entries are BOB centavos per seat-month (RC's `reseller-price.json`, priced at RC's
+  own internal rate ≈ 13.09 Bs/USD for the gbl catalogue), either one number or `{ "new": n, "renewal": n }`.
+  Fallback cost = the quote amount in the account currency.
+- Finance webhook payload: `currency` added; `required`, `rc_balance`, `reserved`, `available`, `shortfall`,
+  `low_threshold` (no `_usd` suffix). Release/reconcile responses likewise (`currency`, `required`, `balance`,
+  `available`, `shortfall`). `OT_RC_LOW_BALANCE_USD` → `OT_RC_LOW_BALANCE` (account currency; default 2 × 12
+  months of ws-standard, else USD 100 at the stored rate).
+- **Default caps** `OT_RC_MAX_ORDER_USD` **300** and `OT_RC_MAX_DAY_USD` **1000** (USD; Bs 3,615 / Bs 12,050 at
+  12.05), converted with the stored FX rate at every check (exact integer math).
+- **Workspace is sold with a 12-month term only** (`termsMonths: [12]`): a 1-month term was priced at the
+  annual per-month price, below RC's monthly cost. `create_quote` with any other term fails with
+  `term_not_supported` (supported term in the message). Prices and Terms text unchanged.
+
+### Added (RC caps and FX administration; safety)
+
+- DB-backed, audited caps: migration `009_rc_limits.sql` (`rc_limits`, `rc_fx_rate` seeded with the BCB rate
+  Bs 12.05 of 2026-12-10, append-only `rc_admin_audit` with UPDATE/DELETE/TRUNCATE trigger). `GET/POST
+/admin/rc/limits` and `GET/POST /admin/rc/fx-rate` (own Bearer `OT_RC_LIMITS_ADMIN_TOKEN`, never the release
+  token; per-IP rate limit before auth `OT_RC_LIMITS_RATE_PER_MINUTE`; strict ≤ 2 KB bodies; 404 when disabled),
+  `pnpm rc:limits` and `pnpm rc:fx`. Idempotent by `request_id`, dry runs, temporary raises with auto-revert,
+  ceilings `OT_RC_LIMITS_CEILING_ORDER_USD` (2000) / `_DAY_USD` (5000), ±10 % FX guard (force + reason ≥ 20
+  chars), bounds `OT_RC_FX_MIN`/`MAX` (3–20), fallback `OT_RC_FX_USD_BOB_FALLBACK` (12.05). Changes apply without
+  restart (≤ 5 s cache). Finance e-mail + webhook `rc.limits.changed`, `rc.limits.reverted`,
+  `rc.fx_rate.changed`, `rc.fx_rate.stale` (rate older than 72 h: still applied, alert ≤ 1 per 12 h).
+- **RC auto-renew is always off**: every RC order call sends `auto-renew=false`. If RC reports auto-renew on,
+  an `escalation` board task (`rc_autorenew_on`) is recorded per order and finance is alerted
+  (`rc.order.autorenew_on`, ≤ 1 per 12 h). No unverified RC endpoint is called to change it.
+- Spanish runbook for the CEO agent: [docs/runbooks/cambiar-limites-rc.md](docs/runbooks/cambiar-limites-rc.md).
+
+### Added (ResellerClub balance gate — inert unless `OT_RC_ENABLED=true`)
+
+- Quote-time balance gate for `workspace`: wholesale cost from `OT_RC_COST_TABLE_JSON` (account-currency minor
+  per seat-month; fallback to the quote amount, `cost_source=fallback_quote`) plus
+  `OT_RC_BALANCE_MARGIN_PCT` is compared with the live ResellerClub balance minus active reservations. Covered →
+  race-safe reservation (locked `rc_balance_state` row) and automatic activation through RC after payment (real
+  balance re-checked, `rc_order_attempt` row unique per order before the RC call: never buys twice). Not covered
+  or balance unreadable → `fulfillment_mode=pending_balance` with a fixed es-BO activation notice; the QR is
+  refused (`balance_notice_not_accepted`) until `accept_activation_notice` records the customer's acceptance
+  (also via the "Mi cuenta" quote page). USD caps `OT_RC_MAX_ORDER_USD` and `OT_RC_MAX_DAY_USD` (La Paz day;
+  see "Changed" above) send orders to `cap_review`.
+- Order state `awaiting_balance` (`paid | data_confirmed → awaiting_balance → provisioning | awaiting_human |
+cancelled`), counted as paid. Entering it sends a finance e-mail (`OT_FINANCE_ALERT_EMAIL`, Resend notices
+  sender) and a signed webhook (`OT_GROKBOT_FINANCE_WEBHOOK_URL`, `X-OT-Signature: t=…,v1=HMAC-SHA256`). SLA
+  paid_at + 2 business hours (new business calendar, `OT_BUSINESS_HOURS_WEEKDAY`/`_SATURDAY`): once per order a
+  finance alert, a customer delay e-mail offering a refund and a `refund_option` board task (no money moves).
+- Finance release: `POST /admin/rc/release-pending` (Bearer `OT_FINANCE_RELEASE_TOKEN`, 404 when unset,
+  rate-limited) and `pnpm rc:release [--dry-run]` — real balance, FIFO by payment, caps, customer "licencia activa"
+  e-mail, `rc.release.completed` webhook; concurrent runs cannot double-activate. `pnpm rc:sla-check`,
+  `pnpm rc:reconcile` and the read-only MCP tool `get_wholesaler_reconciliation` (finance_supervisor, ceo).
+- Low-balance alert (`OT_RC_LOW_BALANCE`, see "Changed" above) at most once
+  per 12 h. Append-only `rc_ledger` (reservations, attempts, debits, failures, balance snapshots).
+- Ports/adapters: `ResellerClubClient` (HTTP adapter with configurable base URL for the allow-listed egress IP;
+  fake for tests/dev), `WorkspaceWholesaler` on top of it, `FinanceWebhookSender`, no-op WhatsApp licence hook.
+- ResellerClub calls egress through a forward proxy with a fixed IP: `OT_RC_PROXY_URL` (secret,
+  `http://user:pass@host:3128`) is used only by the RC HTTP adapter through its own undici `ProxyAgent` dispatcher
+  (new dependency `undici ~7.30.5`); no global dispatcher or `HTTP(S)_PROXY`. In production without it the app
+  boots but RC calls fail closed (`rc_proxy_not_configured`, no direct call; orders stay pending/awaiting) and an
+  `rc.proxy.missing` alert (e-mail, webhook, `escalation` board task) is raised at most once per 12 h.
+- Migration `008_rc_balance.sql` (additive, after 007 SIAT invoicing; the runner tolerates
+  gaps, the unit test now requires unique increasing numbers instead of contiguous ones). Docs:
+  [docs/resellerclub-balance.md](docs/resellerclub-balance.md).
+
 ### Added
 
 - Price-table entries accept an optional `operation` (`new` | `renewal`), so a product can price a renewal or

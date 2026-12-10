@@ -62,6 +62,11 @@ describe('repository hygiene (public repo)', () => {
     expect(prices?.text).toMatch(/EXAMPLE \/ FICTITIOUS/);
   });
 
+  it('the retired pending-balance invoice sentence appears nowhere (code, docs, KB, tests)', () => {
+    const retired = new RegExp(['Tu factura', 'te llega', 'hoy'].join(' '));
+    expect(all.filter((f) => retired.test(f.text)).map((f) => f.path)).toEqual([]);
+  });
+
   it('every example KB document is marked as an example', () => {
     const kb = all.filter(
       (f) =>

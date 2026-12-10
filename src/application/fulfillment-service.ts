@@ -1,9 +1,12 @@
 import { DomainError } from '../domain/errors.js';
 import type { Order } from '../domain/model.js';
+import type { ProvisioningOutcome } from '../domain/products/plugin.js';
 import { analyticsOf, type AppContext, createBoardTask } from './context.js';
 import { loadOrder, transitionOrder } from './orders.js';
+import type { RcBalanceService } from './rc-balance-service.js';
 
-const CONFIRMABLE_STATES: readonly Order['state'][] = ['quoted', 'charge_issued', 'paid'];
+/** `awaiting_balance`: paid, waiting for the wholesaler balance — data can still be confirmed meanwhile. */
+const CONFIRMABLE_STATES: readonly Order['state'][] = ['quoted', 'charge_issued', 'paid', 'awaiting_balance'];
 
 /**
  * Double confirmation of provisioning data and code-driven provisioning. Provisioning runs only
@@ -14,7 +17,13 @@ export class FulfillmentService {
     private readonly ctx: AppContext,
     /** Post-commit hook when an order became active (customer account: subscription → active). */
     private readonly onActive: ((orderId: string) => Promise<void>) | null = null,
+    /** Wholesaler balance gate (OT_RC_ENABLED=true); null keeps the ungated behaviour. */
+    private readonly rc: RcBalanceService | null = null,
   ) {}
+
+  private gateFor(order: Order): RcBalanceService | null {
+    return this.rc?.appliesTo(order.productType) ? this.rc : null;
+  }
 
   /**
    * Records the customer's double confirmation: the values as first stated and the values the
@@ -83,15 +92,37 @@ export class FulfillmentService {
   async advance(orderId: string): Promise<Order> {
     const { repos, clock } = this.ctx;
     let order = await loadOrder(repos, orderId);
+    const gate = this.gateFor(order);
+    // Sold with the pending-balance notice: paid → awaiting_balance (released later by finance).
+    if (gate && order.state === 'paid') order = await gate.onPaidState(order);
     if (order.state === 'paid' && order.confirmation) {
       order = await this.ctx.tx.run((tx) => transitionOrder(tx, order, 'data_confirmed', clock.now()));
     }
     if (order.state !== 'data_confirmed') return order;
 
-    // Claim provisioning with a guarded transition so it can only start once.
-    order = await this.ctx.tx.run((tx) => transitionOrder(tx, order, 'provisioning', clock.now()));
+    let balanceBefore: number | null = null;
+    if (gate) {
+      // Live balance re-check, reservation and the per-order double-buy guard, under the balance lock.
+      const claim = await gate.claimActivation(order);
+      if (claim.kind !== 'claimed') return claim.order;
+      order = claim.order;
+      balanceBefore = claim.balanceBeforeMinor;
+    } else {
+      // Claim provisioning with a guarded transition so it can only start once.
+      order = await this.ctx.tx.run((tx) => transitionOrder(tx, order, 'provisioning', clock.now()));
+    }
+    return this.provisionClaimed(order, balanceBefore);
+  }
+
+  /**
+   * Runs the provisioner for an order already claimed (state `provisioning`) and records the outcome.
+   * Also used by the wholesaler release run (awaiting_balance → provisioning).
+   */
+  async provisionClaimed(order: Order, balanceBeforeMinor: number | null = null): Promise<Order> {
+    const { clock } = this.ctx;
+    const gate = this.gateFor(order);
     const plugin = this.ctx.products.get(order.productType);
-    let outcome;
+    let outcome: ProvisioningOutcome;
     try {
       outcome = await plugin.provisioner.provision({
         order,
@@ -104,6 +135,7 @@ export class FulfillmentService {
     }
     const now = clock.now();
     const final = await this.ctx.tx.run(async (tx) => {
+      if (gate) await gate.onProvisionedIn(tx, order, outcome, balanceBeforeMinor);
       if (outcome.status === 'succeeded') {
         await tx.orders.setProvisioningResult(
           order.id,
@@ -128,6 +160,7 @@ export class FulfillmentService {
       });
       return failed;
     });
+    if (gate) await gate.afterProvisioned(final, balanceBeforeMinor, outcome);
     analyticsOf(this.ctx).emit(final.state === 'active' ? 'order_active' : 'order_failed', final.leadId, {
       product_type: final.productType,
     });

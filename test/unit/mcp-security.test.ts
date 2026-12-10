@@ -145,12 +145,12 @@ describe('executor: authorization, validation, rate limiting, audit', () => {
     const client = await connect(h, 'qa');
     const res = await client.callTool({
       name: 'get_prices',
-      arguments: { product_type: 'workspace', sku: 'ws-starter', quantity: 2, term_months: 1 },
+      arguments: { product_type: 'workspace', sku: 'ws-starter', quantity: 2, term_months: 12 },
     });
     expect(res.isError).toBe(false);
     const sc = res.structuredContent as { ok: boolean; data: { items: Array<{ amount_minor: number }> } };
     expect(sc.ok).toBe(true);
-    expect(sc.data.items[0]?.amount_minor).toBe(1593);
+    expect(sc.data.items[0]?.amount_minor).toBe(19115);
     await client.close();
   });
 

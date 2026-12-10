@@ -118,7 +118,7 @@ describe('customer at the first paid order', () => {
     const h = await createHarness();
     const r = await quoteAndCharge(h, {
       lead: { channel: 'email', handle: 'cliente@example.com' },
-      termMonths: 1,
+      termMonths: 12,
     });
     // Simulate a crash between the payment commit and the hook: apply the payment with no account service.
     const accounts = h.services.accounts;
@@ -153,7 +153,7 @@ describe('customer at the first paid order', () => {
     const h = await createHarness();
     const r = await quoteAndCharge(h, {
       lead: { channel: 'email', handle: 'cliente@example.com' },
-      termMonths: 1,
+      termMonths: 12,
     });
     h.clock.advanceHours(30); // after the quote validity: payment recorded but held
     await payQuote(h, r.quoteId, { late: true, status: 'paid_late' });
@@ -244,7 +244,7 @@ describe('renewals through the existing quote path', () => {
       product_type: 'workspace',
       sku: 'ws-starter',
       quantity: 1,
-      term_months: 1,
+      term_months: 12,
       operation: 'renewal',
       facts: { domain: 'existing-tenant.test' },
     });
@@ -262,7 +262,7 @@ describe('renewals through the existing quote path', () => {
       product_type: 'workspace',
       sku: 'ws-starter',
       quantity: 1,
-      term_months: 1,
+      term_months: 12,
       operation: 'renewal',
       facts: { domain: 'existing-tenant.test' },
     });
@@ -517,14 +517,14 @@ describe('privacy: erasure and retention cover the account tables', () => {
 
   it('purge: an inactive customer whose subscription is not cancelled is deferred (case opened), not erased', async () => {
     const h = await createHarness({ rules: { retentionDays: 30 } });
-    const r = await paidCustomer(h, { termMonths: 1 });
+    const r = await paidCustomer(h, { termMonths: 12 });
     // Provisioned (order active, subscription active) and then left to expire without renewal.
     await h.call('sales', 'confirm_provisioning_data', {
       order_id: r.orderId,
       values: { domain: 'example-customer.test', adminEmail: 'admin@example-customer.test' },
       read_back_values: { domain: 'example-customer.test', adminEmail: 'admin@example-customer.test' },
     });
-    h.clock.advanceHours(24 * 120);
+    h.clock.advanceHours(24 * (365 + 120)); // 12-month term, then 120 days
     const dry = await h.services.privacy.purge({ dryRun: true });
     expect(dry.deferredLeadIds).toContain(r.leadId);
     expect(dry.leadIds).not.toContain(r.leadId);

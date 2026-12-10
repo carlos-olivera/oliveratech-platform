@@ -69,6 +69,24 @@ async function main() {
         : null,
       // Public landing analytics relay: only with PostHog key + host and ANALYTICS_RELAY_ENABLED.
       analyticsRelay,
+      // Finance release endpoint: only with OT_RC_ENABLED=true and OT_FINANCE_RELEASE_TOKEN set (else 404).
+      rcRelease:
+        services.rcRelease && config.OT_FINANCE_RELEASE_TOKEN
+          ? {
+              token: config.OT_FINANCE_RELEASE_TOKEN,
+              ratePerMinute: config.OT_FINANCE_RELEASE_RATE_PER_MINUTE,
+              trustProxy: config.TRUST_PROXY,
+            }
+          : null,
+      // Caps / FX admin: only with OT_RC_ENABLED=true and OT_RC_LIMITS_ADMIN_TOKEN set (else 404).
+      rcLimits:
+        services.rc && config.OT_RC_LIMITS_ADMIN_TOKEN
+          ? {
+              token: config.OT_RC_LIMITS_ADMIN_TOKEN,
+              ratePerMinute: config.OT_RC_LIMITS_RATE_PER_MINUTE,
+              trustProxy: config.TRUST_PROXY,
+            }
+          : null,
       // Resend Inbound (invoice provider replies): only with INVOICE_INBOUND_ENABLED and the secret.
       emailInbound: services.invoiceInbound.enabled
         ? { maxBodyBytes: config.RESEND_WEBHOOK_MAX_BODY_BYTES }
@@ -95,6 +113,21 @@ async function main() {
   accountTimer.unref();
   services.accounts.sync().catch((err: unknown) => logger.warn('account sync failed', { err }));
 
+  // Wholesaler gate housekeeping: expire reservations of lapsed quotes/QRs, run the activation SLA check
+  // (idempotent: once per order), revert expired temporary caps and check the FX rate's age (stale alert
+  // ≤ 1 per 12 h). Also exposed as `pnpm rc:sla-check`.
+  const rcTimer = services.rcRelease
+    ? setInterval(() => {
+        const rcRelease = services.rcRelease;
+        if (!rcRelease) return;
+        services.rc
+          ?.sweep()
+          .then(() => services.rc?.limits.effective({ fresh: true }))
+          .then(() => rcRelease.slaCheck())
+          .catch((err: unknown) => logger.warn('rc housekeeping failed', { err }));
+      }, 300_000)
+    : null;
+  rcTimer?.unref();
   // SIAT invoicing worker: due requests, provider SLA escalations, received replies, delivery e-mail retries.
   // Kicked right after each payment commit too; the job table is the durable queue.
   const invoiceTimer = setInterval(() => {
@@ -126,6 +159,9 @@ async function main() {
       invoiceInbound: services.invoiceInbound.enabled,
       analytics: app.analytics.enabled ? 'posthog' : 'disabled',
       analyticsRelay: analyticsRelay !== null,
+      rcGate: config.OT_RC_ENABLED,
+      rcReleaseEndpoint: !!(services.rcRelease && config.OT_FINANCE_RELEASE_TOKEN),
+      rcLimitsEndpoints: !!(services.rc && config.OT_RC_LIMITS_ADMIN_TOKEN),
     });
   });
 
@@ -133,6 +169,7 @@ async function main() {
     logger.info('shutting down');
     clearInterval(drainTimer);
     clearInterval(accountTimer);
+    if (rcTimer) clearInterval(rcTimer);
     clearInterval(invoiceTimer);
     if (sweepTimer) clearInterval(sweepTimer);
     server.close(() => {

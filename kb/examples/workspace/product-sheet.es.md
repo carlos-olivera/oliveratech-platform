@@ -21,7 +21,7 @@ cada usuario (licencia o "seat").
 - **Business Plus** (`ws-plus`).
 - **Enterprise Plus** (`ws-enterprise`).
 
-Los planes se contratan por usuario, con plazo mensual o anual; un plan solo se puede cotizar si tiene un
+Los planes se contratan por usuario, con plazo anual (12 meses); un plan solo se puede cotizar si tiene un
 precio cargado en el sistema. El total depende de la cantidad de
 usuarios y del plazo; el agente lo consulta en el sistema.
 

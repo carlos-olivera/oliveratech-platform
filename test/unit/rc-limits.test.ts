@@ -1,0 +1,858 @@
+import type { AddressInfo } from 'node:net';
+import { describe, expect, it } from 'vitest';
+import { CliUsageError, fxSetInput, limitsSetInput, parseFlags } from '../../src/cli/rc-admin-args.js';
+import {
+  bpsToPct,
+  changeBasisPoints,
+  convertCaps,
+  exceedsChange,
+  parsePositiveUsdMinor,
+  parseRateMicros6,
+  RcAdminError,
+  rateToString,
+} from '../../src/domain/rc-limits.js';
+import {
+  createHttpServer,
+  RC_FX_ROUTE,
+  RC_LIMITS_ROUTE,
+  RC_RELEASE_ROUTE,
+  type HttpOptions,
+} from '../../src/http/server.js';
+import { AgentTokenAuthenticator } from '../../src/mcp/auth.js';
+import { createHarness, type Harness, payQuote, TEST_FINANCE_EMAIL } from '../helpers/harness.js';
+
+/**
+ * DB-backed RC caps (USD) and the USD→BOB FX rate (docs/resellerclub-balance.md §13). The harness clock
+ * starts 2026-03-10T12:00Z (08:00 La Paz); the seeded rate is 12.05 (BCB, stored at harness creation).
+ */
+const LIMITS_TOKEN = 'limits-admin-token-fixture-not-a-real-secret-00';
+const RELEASE_TOKEN = 'release-token-fixture-not-a-real-secret-0000';
+const TODAY = '2026-03-10';
+const BCB = 'https://www.bcb.gob.bo/?q=cotizaciones';
+const who = { reason: 'Carlos lo pidió en el chat', requestedBy: 'Carlos via OliveraTech CEO' };
+
+/** Harness with the production default caps (USD 300 / 1000). */
+const prodCaps = (o: { balanceMinor?: number; accountCurrency?: string } = {}) =>
+  createHarness({
+    rc: {
+      balanceMinor: o.balanceMinor ?? 0,
+      maxOrderUsdMinor: 300_00,
+      maxDayUsdMinor: 1000_00,
+      ...(o.accountCurrency ? { accountCurrency: o.accountCurrency } : {}),
+    },
+  });
+const rcOf = (h: Harness) => {
+  const rc = h.services.rc;
+  if (!rc) throw new Error('rc disabled');
+  return rc;
+};
+const tags = (h: Harness, tag: string) => h.email.sent.filter((m) => m.tag === tag);
+const events = (h: Harness, event: string) => (h.financeWebhook?.sent ?? []).filter((d) => d.event === event);
+const rejects = async (p: Promise<unknown>, code: string, status?: number) => {
+  const e = await p.then(
+    () => null,
+    (x: unknown) => x,
+  );
+  expect(e).toBeInstanceOf(RcAdminError);
+  expect((e as RcAdminError).code).toBe(code);
+  if (status) expect((e as RcAdminError).status).toBe(status);
+};
+
+let seq = 0;
+async function quote(h: Harness, o: { sku?: string; quantity?: number; termMonths?: number } = {}) {
+  const lead = await h.call('sales', 'upsert_lead', { channel: 'email', handle: `c+${++seq}@example.com` });
+  return h.call('sales', 'create_quote', {
+    lead_id: lead.data.lead_id,
+    product_type: 'workspace',
+    sku: o.sku ?? 'ws-starter',
+    quantity: o.quantity ?? 2,
+    ...(o.termMonths !== undefined ? { term_months: o.termMonths } : {}),
+    facts: { domain: 'example-customer.test' },
+  });
+}
+
+describe('caps/FX: exact decimal rules', () => {
+  it('USD amounts: positive, ≤ 2 decimals, no exponent/sign/NaN', () => {
+    expect(parsePositiveUsdMinor('300')).toBe(30_000);
+    expect(parsePositiveUsdMinor('300.00')).toBe(30_000);
+    expect(parsePositiveUsdMinor(1000)).toBe(100_000);
+    expect(parsePositiveUsdMinor(299.99)).toBe(29_999);
+    for (const bad of [
+      '0',
+      '0.00',
+      '-1',
+      '1e3',
+      '1.234',
+      'NaN',
+      '',
+      ' ',
+      null,
+      Number.NaN,
+      Infinity,
+      '+5',
+      '5,00',
+    ])
+      expect(parsePositiveUsdMinor(bad)).toBeNull();
+  });
+
+  it('rates: ≤ 6 decimals as exact micros; caps = floor(USD × rate) with integer math', () => {
+    expect(parseRateMicros6('12.05')).toBe(12_050_000n);
+    expect(parseRateMicros6(12.05)).toBe(12_050_000n);
+    expect(parseRateMicros6('12.0500001')).toBeNull();
+    expect(parseRateMicros6('0')).toBeNull();
+    expect(rateToString(12_050_000n)).toBe('12.05');
+    expect(rateToString(12_345_678n)).toBe('12.345678');
+    expect(convertCaps({ maxOrderUsdMinor: 300_00, maxDayUsdMinor: 1000_00 }, 12_050_000n)).toEqual({
+      maxOrderMinor: 361_500,
+      maxDayMinor: 1_205_000,
+    });
+    // 300 × 12.345678 = 3703.7034 → 3703.70 (floored, no float drift).
+    expect(convertCaps({ maxOrderUsdMinor: 300_00, maxDayUsdMinor: 300_00 }, 12_345_678n).maxOrderMinor).toBe(
+      370_370,
+    );
+    expect(convertCaps({ maxOrderUsdMinor: 1, maxDayUsdMinor: 1 }, 6_960_000n).maxOrderMinor).toBe(6);
+  });
+
+  it('±10 % guard is exact at the boundary', () => {
+    expect(exceedsChange(12_050_000n, 13_255_000n, 10)).toBe(false); // +10.00 %
+    expect(exceedsChange(12_050_000n, 13_255_001n, 10)).toBe(true);
+    expect(exceedsChange(12_050_000n, 10_845_000n, 10)).toBe(false); // −10.00 %
+    expect(exceedsChange(12_050_000n, 10_844_999n, 10)).toBe(true);
+    expect(bpsToPct(changeBasisPoints(12_050_000n, 12_650_000n))).toBe('4.97');
+    expect(bpsToPct(changeBasisPoints(12_050_000n, 10_845_000n))).toBe('-10.00');
+  });
+});
+
+describe('RcLimitsService: caps (USD) converted with the stored FX rate', () => {
+  it('env defaults USD 300 / 1000 → Bs 3615 / Bs 12050 at the seeded BCB rate; GET view', async () => {
+    const h = await prodCaps();
+    const v = await rcOf(h).limits.limitsView();
+    expect(v).toMatchObject({
+      currency: 'BOB',
+      limits: {
+        currency: 'USD',
+        max_order_usd: '300.00',
+        max_day_usd: '1000.00',
+        source: 'env_default',
+        effective_until: null,
+        reverts_to: null,
+      },
+      fx: {
+        pair: 'USD/BOB',
+        rate: '12.05',
+        source: 'db',
+        source_url: 'https://www.bcb.gob.bo/',
+        rate_date: '2026-12-10',
+        stale: false,
+      },
+      caps: { currency: 'BOB', order_cap_account_currency: '3615.00', day_cap_account_currency: '12050.00' },
+      ceilings: { currency: 'USD', max_order_usd: '2000.00', max_day_usd: '5000.00' },
+      audit: [],
+    });
+  });
+
+  it('a change applies at once (no restart), is audited and notified once; dry run writes nothing', async () => {
+    const h = await createHarness({ rc: { balanceMinor: 1_000_000_00 } }); // USD 15 / 25 → Bs 180.75 / 301.25
+    const held = await quote(h, { sku: 'ws-standard', quantity: 9 }); // Bs 226.80
+    expect(held.data.hold_reason).toBe('rc_order_usd_cap_exceeded');
+    const rc = rcOf(h);
+
+    const dry = await rc.limits.setLimits({ orderUsd: '20', ...who, dryRun: true, actor: 'admin_endpoint' });
+    expect(dry).toMatchObject({
+      status: 'dry_run',
+      audit_id: null,
+      old: { max_order_usd: '15.00', max_day_usd: '25.00', source: 'env_default' },
+      new: { max_order_usd: '20.00', max_day_usd: '25.00', effective_until: null },
+      effective_caps: { currency: 'BOB', fx_rate: '12.05', order_cap: '241.00', day_cap: '301.25' },
+    });
+    await rc.flush();
+    expect(await h.repos.rc.getLimits()).toBeNull();
+    expect(await h.repos.rc.listAdminAudit(['limits'], 10)).toEqual([]);
+    expect(tags(h, 'rc_limits_changed')).toEqual([]);
+
+    const r = await rc.limits.setLimits({
+      orderUsd: 20,
+      ...who,
+      requestId: 'lim-1',
+      actor: 'admin_endpoint',
+    });
+    expect(r).toMatchObject({ status: 'ok', replayed: false, request_id: 'lim-1', currency: 'USD' });
+    // Same process, no restart, no cache wait: the next quote sees the new cap.
+    const ok = await quote(h, { sku: 'ws-standard', quantity: 9 });
+    expect(ok.data.order_state).toBe('quoted');
+    expect(ok.data.fulfillment_mode).toBe('reserved');
+
+    const audit = await h.repos.rc.listAdminAudit(['limits'], 10);
+    expect(audit).toHaveLength(1);
+    expect(audit[0]).toMatchObject({
+      requestId: 'lim-1',
+      kind: 'limits',
+      oldValue: { currency: 'USD', max_order_usd: '15.00', max_day_usd: '25.00', source: 'env_default' },
+      newValue: { currency: 'USD', max_order_usd: '20.00', max_day_usd: '25.00' },
+      forced: false,
+      requestedBy: who.requestedBy,
+      reason: who.reason,
+      actor: 'admin_endpoint',
+    });
+    await rc.flush();
+    const [mail] = tags(h, 'rc_limits_changed');
+    expect(mail?.to).toBe(TEST_FINANCE_EMAIL);
+    for (const line of [
+      'Tope por pedido: USD 15.00 → USD 20.00',
+      'Tope por día: USD 25.00 → USD 25.00',
+      'BOB 241.00 por pedido, BOB 301.25 por día',
+      `Pedido por: ${who.requestedBy}`,
+      `Motivo: ${who.reason}`,
+      'Request id: lim-1',
+    ])
+      expect(mail?.text).toContain(line);
+    const [d] = events(h, 'rc.limits.changed');
+    expect(d?.payload).toMatchObject({
+      event: 'rc.limits.changed',
+      currency: 'BOB',
+      order: null,
+      balance: { rc_balance: null, available: null, shortfall: null },
+      limits: {
+        kind: 'limits',
+        old: { max_order_usd: '15.00', max_day_usd: '25.00', effective_until: null },
+        new: { max_order_usd: '20.00', max_day_usd: '25.00', effective_until: null },
+        order_cap: '241.00',
+        day_cap: '301.25',
+        fx_rate: '12.05',
+        request_id: 'lim-1',
+        actor: 'admin_endpoint',
+      },
+    });
+
+    // Idempotent replay: same id + same payload → the original result, nothing new.
+    const again = await rc.limits.setLimits({ orderUsd: '20.00', ...who, requestId: 'lim-1', actor: 'cli' });
+    expect(again).toMatchObject({ status: 'ok', replayed: true, audit_id: r.audit_id, new: r.new });
+    // Same id, different payload → 409.
+    await rejects(
+      rc.limits.setLimits({ orderUsd: '21', ...who, requestId: 'lim-1', actor: 'cli' }),
+      'request_id_conflict',
+      409,
+    );
+    await rc.flush();
+    expect(await h.repos.rc.listAdminAudit(['limits'], 10)).toHaveLength(1);
+    expect(tags(h, 'rc_limits_changed')).toHaveLength(1);
+    expect(events(h, 'rc.limits.changed')).toHaveLength(1);
+    // Rollback = POST the previous values.
+    await rc.limits.setLimits({ orderUsd: '15', ...who, actor: 'admin_endpoint' });
+    expect((await rc.limits.effective()).caps.maxOrderMinor).toBe(18_075);
+  });
+
+  it('validation matrix', async () => {
+    const h = await prodCaps();
+    const l = rcOf(h).limits;
+    const base = { ...who, actor: 'admin_endpoint' as const };
+    for (const v of ['1e3', '-1', '0', '1.234', 'abc', Number.NaN])
+      await rejects(l.setLimits({ ...base, orderUsd: v }), 'invalid_amount', 400);
+    await rejects(l.setLimits({ ...base }), 'amount_required');
+    await rejects(l.setLimits({ ...base, orderUsd: '1500' }), 'order_exceeds_day'); // merged with day 1000
+    await rejects(l.setLimits({ ...base, orderUsd: '2000.01', dayUsd: '4000' }), 'above_ceiling');
+    await rejects(l.setLimits({ ...base, dayUsd: '5000.01' }), 'above_ceiling');
+    await rejects(l.setLimits({ ...base, orderUsd: '300', dayUsd: '1000' }), 'no_change');
+    await rejects(
+      l.setLimits({ ...base, orderUsd: '400', effectiveUntil: '2026-03-10T11:00:00Z' }),
+      'invalid_effective_until',
+    );
+    await rejects(
+      l.setLimits({ ...base, orderUsd: '400', effectiveUntil: '2026-04-10T12:00:01Z' }),
+      'invalid_effective_until',
+    );
+    await rejects(
+      l.setLimits({ ...base, orderUsd: '400', effectiveUntil: 'mañana' }),
+      'invalid_effective_until',
+    );
+    await rejects(
+      l.setLimits({ ...base, orderUsd: '400', effectiveUntil: '2026-03-11' }),
+      'invalid_effective_until',
+    );
+    await rejects(l.setLimits({ ...base, orderUsd: '400', reason: ' ' }), 'invalid_reason');
+    await rejects(l.setLimits({ ...base, orderUsd: '400', reason: 'x'.repeat(501) }), 'invalid_reason');
+    await rejects(l.setLimits({ ...base, orderUsd: '400', reason: 'a\u0000b' }), 'invalid_reason');
+    await rejects(l.setLimits({ ...base, orderUsd: '400', requestedBy: '' }), 'invalid_requested_by');
+    await rejects(
+      l.setLimits({ ...base, orderUsd: '400', requestedBy: 'x'.repeat(121) }),
+      'invalid_requested_by',
+    );
+    await rejects(l.setLimits({ ...base, orderUsd: '400', requestId: 'has spaces' }), 'invalid_request_id');
+    expect(await h.repos.rc.listAdminAudit(['limits'], 10)).toEqual([]);
+    // Exactly at the ceilings is fine.
+    const ok = await l.setLimits({ ...base, orderUsd: '2000', dayUsd: '5000' });
+    expect(ok.effective_caps).toMatchObject({ order_cap: '24100.00', day_cap: '60250.00' });
+  });
+
+  it('temporary raise: auto-reverts on read once (one audit row, one notification), even with concurrent reads', async () => {
+    const h = await prodCaps();
+    const rc = rcOf(h);
+    await rc.limits.setLimits({ orderUsd: '350', ...who, actor: 'cli' });
+    const t = await rc.limits.setLimits({
+      orderUsd: '600',
+      dayUsd: '1500',
+      effectiveUntil: '2026-03-10T14:00:00.000Z',
+      ...who,
+      actor: 'cli',
+    });
+    expect(t.new).toEqual({
+      max_order_usd: '600.00',
+      max_day_usd: '1500.00',
+      effective_until: '2026-03-10T14:00:00.000Z',
+    });
+    expect((await rc.limits.limitsView()).limits.reverts_to).toEqual({
+      max_order_usd: '350.00',
+      max_day_usd: '1000.00',
+    });
+    // A second temporary change keeps the permanent values to return to.
+    await rc.limits.setLimits({
+      orderUsd: '700',
+      effectiveUntil: '2026-03-10T15:00:00.000Z',
+      ...who,
+      actor: 'cli',
+    });
+    expect((await rc.limits.limitsView()).limits.reverts_to).toEqual({
+      max_order_usd: '350.00',
+      max_day_usd: '1000.00',
+    });
+    h.clock.advanceHours(4);
+    const [a, b] = await Promise.all([
+      rc.limits.effective({ fresh: true }),
+      rc.limits.effective({ fresh: true }),
+    ]);
+    expect(a.maxOrderUsdMinor).toBe(350_00);
+    expect(b.maxOrderUsdMinor).toBe(350_00);
+    expect(a.caps.maxOrderMinor).toBe(421_750);
+    await rc.limits.effective({ fresh: true });
+    await rc.flush();
+    const reverts = await h.repos.rc.listAdminAudit(['limits_revert_expired'], 10);
+    expect(reverts).toHaveLength(1);
+    expect(reverts[0]).toMatchObject({ actor: 'system', requestedBy: 'system' });
+    expect(events(h, 'rc.limits.reverted')).toHaveLength(1);
+    expect(tags(h, 'rc_limits_reverted')).toHaveLength(1);
+    expect(await h.repos.rc.getLimits()).toMatchObject({ maxOrderUsdMinor: 350_00, effectiveUntil: null });
+  });
+
+  it('ceilings clamp stored values (logged)', async () => {
+    const h = await prodCaps();
+    await h.repos.rc.insertAdminAudit({
+      id: 'rcadm_fixture',
+      requestId: 'fixture',
+      kind: 'limits',
+      oldValue: null,
+      newValue: {},
+      forced: false,
+      effectiveUntil: null,
+      requestedBy: 'test',
+      reason: 'fixture',
+      actor: 'cli',
+      requestHash: null,
+      createdAt: h.clock.now(),
+    });
+    await h.repos.rc.upsertLimits({
+      maxOrderUsdMinor: 9000_00,
+      maxDayUsdMinor: 9000_00,
+      effectiveUntil: null,
+      previousOrderUsdMinor: null,
+      previousDayUsdMinor: null,
+      updatedAt: h.clock.now(),
+      auditId: 'rcadm_fixture',
+    });
+    const e = await rcOf(h).limits.effective({ fresh: true });
+    expect(e).toMatchObject({ maxOrderUsdMinor: 2000_00, maxDayUsdMinor: 5000_00, clamped: true });
+    expect(h.logLines.some((l) => l.includes('rc_limits_clamped_to_ceiling'))).toBe(true);
+  });
+});
+
+describe('RcLimitsService: FX rate (USD/BOB)', () => {
+  const fx = (o: Partial<Parameters<ReturnType<typeof rcOf>['limits']['setFx']>[0]> = {}) => ({
+    currencyPair: 'USD/BOB',
+    rate: '12.65',
+    sourceUrl: BCB,
+    rateDate: TODAY,
+    ...who,
+    actor: 'admin_endpoint' as const,
+    ...o,
+  });
+
+  it('a new rate changes the converted caps at once; audited; notified once with old → new', async () => {
+    const h = await prodCaps();
+    const rc = rcOf(h);
+    expect((await rc.limits.effective()).caps.maxOrderMinor).toBe(361_500);
+    const r = await rc.limits.setFx(fx({ requestId: 'fx-2026-03-10' }));
+    expect(r).toMatchObject({
+      status: 'ok',
+      pair: 'USD/BOB',
+      old: { rate: '12.05', source: 'db', source_url: 'https://www.bcb.gob.bo/', rate_date: '2026-12-10' },
+      new: { rate: '12.65', source_url: BCB, rate_date: TODAY },
+      change_pct: '4.97',
+      forced: false,
+      effective_caps: { order_cap: '3795.00', day_cap: '12650.00' },
+    });
+    expect((await rc.limits.effective()).caps).toEqual({ maxOrderMinor: 379_500, maxDayMinor: 1_265_000 });
+    // Retry of the same daily request id is idempotent.
+    expect(await rc.limits.setFx(fx({ requestId: 'fx-2026-03-10' }))).toMatchObject({ replayed: true });
+    await rc.flush();
+    const [mail] = tags(h, 'rc_fx_rate_changed');
+    expect(mail?.subject).toBe('[RC] Tipo de cambio USD/BOB actualizado: 12.05 → 12.65');
+    expect(mail?.text).toContain('Tipo de cambio: 12.05 → 12.65 (4.97 %)');
+    expect(mail?.text).toContain(`Fuente: ${BCB}`);
+    expect(events(h, 'rc.fx_rate.changed')).toHaveLength(1);
+    expect(events(h, 'rc.fx_rate.changed')[0]?.payload.fx).toMatchObject({
+      pair: 'USD/BOB',
+      old_rate: '12.05',
+      rate: '12.65',
+      forced: false,
+      request_id: 'fx-2026-03-10',
+    });
+    const audit = await h.repos.rc.listAdminAudit(['fx_rate'], 10);
+    expect(audit.map((a) => a.requestId)).toEqual(['fx-2026-03-10', 'seed:fx_rate:USD/BOB:2026-12-10']);
+    // Same rate again (daily confirmation): audited, age refreshed, no notification.
+    h.clock.advanceHours(24);
+    await rc.limits.setFx(fx({ rateDate: '2026-03-11', requestId: 'fx-2026-03-11' }));
+    await rc.flush();
+    expect(events(h, 'rc.fx_rate.changed')).toHaveLength(1);
+    expect((await rc.limits.fxRateView()).age_hours).toBe(0);
+  });
+
+  it('±10 % guard vs the stored rate, force + reason ≥ 20 chars; absolute bounds even with force', async () => {
+    const h = await prodCaps();
+    const l = rcOf(h).limits;
+    await rejects(l.setFx(fx({ rate: '13.26' })), 'fx_change_too_large', 409);
+    await rejects(l.setFx(fx({ rate: '10.84' })), 'fx_change_too_large', 409);
+    await rejects(
+      l.setFx(fx({ rate: '13.26', force: true, reason: 'corto' })),
+      'force_reason_too_short',
+      400,
+    );
+    await rejects(l.setFx(fx({ rate: '21', force: true })), 'rate_out_of_bounds', 400);
+    await rejects(l.setFx(fx({ rate: '2.99', force: true })), 'rate_out_of_bounds', 400);
+    expect(await l.setFx(fx({ rate: '13.255', dryRun: true }))).toMatchObject({
+      status: 'dry_run',
+      forced: false,
+    });
+    const forced = await l.setFx(
+      fx({ rate: '13.26', force: true, reason: 'Devaluación oficial anunciada por el BCB' }),
+    );
+    expect(forced).toMatchObject({ status: 'ok', forced: true, change_pct: '10.04' });
+    expect((await h.repos.rc.listAdminAudit(['fx_rate'], 1))[0]?.forced).toBe(true);
+    await rcOf(h).flush();
+    expect(tags(h, 'rc_fx_rate_changed')[0]?.text).toContain('FORZADO');
+  });
+
+  it('validation: pair, rate, https source_url, rate_date window, dry run writes nothing', async () => {
+    const h = await prodCaps();
+    const l = rcOf(h).limits;
+    await rejects(l.setFx(fx({ currencyPair: 'USD/EUR' })), 'invalid_pair');
+    for (const rate of ['0', '-12', '12.0500001', '1e1', 'doce'])
+      await rejects(l.setFx(fx({ rate })), 'invalid_rate');
+    for (const sourceUrl of [
+      'http://www.bcb.gob.bo/',
+      'www.bcb.gob.bo',
+      `https://x.bo/${'a'.repeat(300)}`,
+      'https://u:p@bcb.gob.bo/',
+    ])
+      await rejects(l.setFx(fx({ sourceUrl })), 'invalid_source_url');
+    for (const rateDate of ['2026-03-11', '2026-03-02', '2026-02-30', '10/03/2026'])
+      await rejects(l.setFx(fx({ rateDate })), 'invalid_rate_date');
+    await rejects(l.setFx(fx({ reason: '' })), 'invalid_reason');
+    await rejects(l.setFx(fx({ requestedBy: '' })), 'invalid_requested_by');
+    expect(await l.setFx(fx({ rateDate: '2026-03-03', dryRun: true }))).toMatchObject({ status: 'dry_run' });
+    expect(await h.repos.rc.listAdminAudit(['fx_rate'], 10)).toHaveLength(1); // the seed only
+    expect((await h.repos.rc.getFxRate('USD/BOB'))?.rateMicros).toBe(12_050_000n);
+  });
+
+  it('stale rate (> 72 h): still applied, sales continue, alert at most once per 12 h', async () => {
+    const h = await createHarness({ rc: { balanceMinor: 100_00 } });
+    h.clock.advanceHours(73);
+    const q = await quote(h);
+    expect(q.data.fulfillment_mode).toBe('reserved');
+    await rcOf(h).flush();
+    expect(tags(h, 'rc_fx_rate_stale')).toHaveLength(1);
+    expect(events(h, 'rc.fx_rate.stale')[0]?.payload.fx).toMatchObject({ rate: '12.05', age_hours: 73 });
+    h.clock.advanceHours(1);
+    await rcOf(h).limits.fxRateView(); // GET checks too
+    await quote(h);
+    await rcOf(h).flush();
+    expect(tags(h, 'rc_fx_rate_stale')).toHaveLength(1);
+    h.clock.advanceHours(12);
+    await rcOf(h).limits.effective({ fresh: true }); // the periodic timer
+    await rcOf(h).flush();
+    expect(tags(h, 'rc_fx_rate_stale')).toHaveLength(2);
+    expect((await rcOf(h).limits.fxRateView()).stale).toBe(true);
+  });
+
+  it('fallback rate before any stored rate; first ±10 % check against it', async () => {
+    const h = await prodCaps();
+    // Simulate a fresh database without the seed for another account currency.
+    const rc = rcOf(h);
+    expect((await rc.limits.effective()).fx.source).toBe('db');
+    const inr = await createHarness({
+      rc: { maxOrderUsdMinor: 300_00, maxDayUsdMinor: 1000_00, accountCurrency: 'INR' },
+    });
+    const e = await rcOf(inr).limits.effective();
+    expect(e.fx).toMatchObject({ pair: 'USD/INR', source: 'env_fallback', rateMicros: 12_050_000n });
+    await rejects(
+      rcOf(inr).limits.setFx({ ...fx(), currencyPair: 'USD/INR', rate: '84' }),
+      'rate_out_of_bounds',
+    );
+  });
+
+  it('USD account: identity rate, caps in USD, FX endpoints not applicable (404)', async () => {
+    const h = await prodCaps({ accountCurrency: 'USD' });
+    const l = rcOf(h).limits;
+    expect(l.fxApplies).toBe(false);
+    const e = await l.effective();
+    expect(e.fx).toMatchObject({ source: 'identity', rateMicros: 1_000_000n });
+    expect(e.caps).toEqual({ maxOrderMinor: 30_000, maxDayMinor: 100_000 });
+    await rejects(l.fxRateView(), 'fx_not_applicable', 404);
+    await rejects(l.setFx({ ...fx(), currencyPair: 'USD/USD' }), 'fx_not_applicable', 404);
+  });
+});
+
+describe('RC balance currency and auto-renew safety', () => {
+  it('a balance in another currency than the account currency fails closed (rc_currency_mismatch)', async () => {
+    const h = await createHarness({ rc: { balanceMinor: 1_000_00 } });
+    if (h.rcClient) h.rcClient.currency = 'USD';
+    const q = await quote(h);
+    expect(q.data.fulfillment_mode).toBe('pending_balance');
+    expect(h.logLines.some((l) => l.includes('rc_currency_mismatch'))).toBe(true);
+  });
+
+  it('RC reporting auto-renew ON: board task per order, finance alert ≤ 1 per 12 h; the order stays active', async () => {
+    const h = await createHarness({ rc: { balanceMinor: 1_000_00 } });
+    if (h.rcClient) h.rcClient.reportAutoRenew = true;
+    const paid = async () => {
+      const q = await quote(h);
+      const ids = { order_id: q.data.order_id, quote_id: q.data.quote.quote_id };
+      await h.call('sales', 'accept_quote_terms', {
+        ...ids,
+        accepted_policies: q.data.quote.policies_to_disclose,
+      });
+      expect((await h.call('sales', 'issue_charge', { quote_id: ids.quote_id })).ok).toBe(true);
+      const values = { domain: 'example-customer.test', adminEmail: 'admin@example-customer.test' };
+      await h.call('sales', 'confirm_provisioning_data', {
+        order_id: ids.order_id,
+        values,
+        read_back_values: values,
+      });
+      await payQuote(h, ids.quote_id);
+      await rcOf(h).flush();
+      return ids.order_id as string;
+    };
+    const a = await paid();
+    const b = await paid();
+    expect((await h.repos.orders.get(a))?.state).toBe('active');
+    const tasks = (await h.repos.boardTasks.listOpen()).filter((t) => t.reason === 'rc_autorenew_on');
+    expect(tasks.map((t) => t.orderId).sort()).toEqual([a, b].sort());
+    expect(tasks[0]?.kind).toBe('escalation');
+    expect(tags(h, 'rc_autorenew_on')).toHaveLength(1);
+    expect(events(h, 'rc.order.autorenew_on')).toHaveLength(1);
+    expect(events(h, 'rc.order.autorenew_on')[0]?.payload.order?.ref).toBe(a);
+  });
+});
+
+describe('workspace is sold with a 12-month term only', () => {
+  it('create_quote (MCP tool): term 1 → term_not_supported; 12 or omitted → 12 months', async () => {
+    for (const rc of [false, true]) {
+      const h = await createHarness(rc ? { rc: { balanceMinor: 100_00 } } : {});
+      const monthly = await quote(h, { termMonths: 1 });
+      expect(monthly.ok).toBe(false);
+      expect(monthly.error.code).toBe('term_not_supported');
+      expect(monthly.error.message).toMatch(/supported term: 12 months/);
+      expect((await quote(h, { termMonths: 6 })).error.code).toBe('term_not_supported');
+      const annual = await quote(h, { termMonths: 12 });
+      expect(annual.ok).toBe(true);
+      expect((await h.repos.quotes.get(annual.data.quote.quote_id))?.termMonths).toBe(12);
+      const omitted = await quote(h);
+      const read = await h.call('sales', 'get_quote', { quote_id: omitted.data.quote.quote_id });
+      expect(read.data.term_months).toBe(12);
+    }
+  });
+
+  it('the service path refuses it too (portal renewals use the same QuoteService)', async () => {
+    const h = await createHarness();
+    const lead = await h.call('sales', 'upsert_lead', { channel: 'email', handle: 'svc@example.com' });
+    await expect(
+      h.services.quotes.createQuote({
+        leadId: lead.data.lead_id,
+        productType: 'workspace',
+        sku: 'ws-standard',
+        operation: 'new',
+        quantity: 1,
+        termMonths: 1,
+        facts: { domain: 'example-customer.test' },
+        agentId: 'agent-sales',
+        locale: null,
+      } as unknown as Parameters<typeof h.services.quotes.createQuote>[0]),
+    ).rejects.toMatchObject({ code: 'term_not_supported' });
+    expect(h.services.ctx.products.sku('workspace', 'ws-starter').termsMonths).toEqual([12]);
+  });
+});
+
+describe('admin endpoints /admin/rc/limits and /admin/rc/fx-rate', () => {
+  async function start(
+    o: {
+      rc?: boolean;
+      limits?: HttpOptions['rcLimits'];
+      release?: HttpOptions['rcRelease'];
+      accountCurrency?: string;
+    } = {},
+  ) {
+    const h = await createHarness(
+      o.rc === false
+        ? {}
+        : { rc: { balanceMinor: 0, ...(o.accountCurrency ? { accountCurrency: o.accountCurrency } : {}) } },
+    );
+    const server = createHttpServer({
+      services: h.services,
+      executor: h.executor,
+      authenticator: new AgentTokenAuthenticator(h.repos.agents),
+      logger: h.logger,
+      options: {
+        mcpMaxBodyBytes: 64 * 1024,
+        webhookMaxBodyBytes: 8 * 1024,
+        webhookPath: '/webhooks/payments/kaia-pay',
+        rcRelease:
+          o.release === undefined
+            ? { token: RELEASE_TOKEN, ratePerMinute: 100, trustProxy: false }
+            : o.release,
+        rcLimits:
+          o.limits === undefined ? { token: LIMITS_TOKEN, ratePerMinute: 100, trustProxy: false } : o.limits,
+      },
+    });
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    return { h, base, close: () => new Promise<void>((r) => server.close(() => r())) };
+  }
+  const call = (
+    url: string,
+    method: 'GET' | 'POST' | 'PUT',
+    body?: unknown,
+    token: string | null = LIMITS_TOKEN,
+  ) =>
+    fetch(url, {
+      method,
+      headers: {
+        'content-type': 'application/json',
+        ...(token !== null ? { authorization: `Bearer ${token}` } : {}),
+      },
+      ...(body !== undefined ? { body: typeof body === 'string' ? body : JSON.stringify(body) } : {}),
+    });
+  const limitsBody = {
+    max_order_usd: '350.00',
+    max_day_usd: 1000,
+    reason: 'Carlos lo pidió en el chat',
+    requested_by: 'Carlos via OliveraTech CEO',
+    request_id: 'lim-http-1',
+  };
+
+  it('GET/POST with the limits token; exact contract; errors are machine-readable; token never echoed', async () => {
+    const s = await start();
+    try {
+      const get = await call(`${s.base}${RC_LIMITS_ROUTE}`, 'GET');
+      expect(get.status).toBe(200);
+      expect(await get.json()).toMatchObject({
+        currency: 'BOB',
+        limits: { currency: 'USD', max_order_usd: '15.00', max_day_usd: '25.00', source: 'env_default' },
+        caps: { order_cap_account_currency: '180.75', day_cap_account_currency: '301.25' },
+      });
+      const dry = await call(`${s.base}${RC_LIMITS_ROUTE}`, 'POST', {
+        max_order_usd: '20',
+        reason: 'prueba',
+        requested_by: 'Carlos via OliveraTech CEO',
+        dry_run: true,
+      });
+      expect(dry.status).toBe(200);
+      expect(await dry.json()).toMatchObject({ status: 'dry_run', audit_id: null });
+      const bad = await call(`${s.base}${RC_LIMITS_ROUTE}`, 'POST', { ...limitsBody, max_order_usd: '1e3' });
+      expect(bad.status).toBe(400);
+      expect(await bad.json()).toMatchObject({ error: 'invalid_amount' });
+      const tooHigh = await call(`${s.base}${RC_LIMITS_ROUTE}`, 'POST', {
+        ...limitsBody,
+        max_order_usd: '30',
+        max_day_usd: '25',
+      });
+      expect(((await tooHigh.json()) as { error: string }).error).toBe('order_exceeds_day');
+      const ok = await call(`${s.base}${RC_LIMITS_ROUTE}`, 'POST', {
+        ...limitsBody,
+        max_order_usd: '20',
+        max_day_usd: '30',
+      });
+      expect(ok.status).toBe(200);
+      expect(await ok.json()).toMatchObject({
+        status: 'ok',
+        request_id: 'lim-http-1',
+        new: { max_order_usd: '20.00' },
+      });
+      const conflict = await call(`${s.base}${RC_LIMITS_ROUTE}`, 'POST', {
+        ...limitsBody,
+        max_order_usd: '21',
+        max_day_usd: '30',
+      });
+      expect(conflict.status).toBe(409);
+      expect(await conflict.json()).toMatchObject({ error: 'request_id_conflict' });
+      // Strict body, size limit, JSON.
+      const extra = await call(`${s.base}${RC_LIMITS_ROUTE}`, 'POST', { ...limitsBody, amount: 1 });
+      expect(extra.status).toBe(400);
+      expect(((await extra.json()) as { fields: string[] }).fields.join()).toContain('unrecognized_keys');
+      expect((await call(`${s.base}${RC_LIMITS_ROUTE}`, 'POST', '{nope')).status).toBe(400);
+      expect(
+        (await call(`${s.base}${RC_LIMITS_ROUTE}`, 'POST', { ...limitsBody, reason: 'x'.repeat(2100) }))
+          .status,
+      ).toBe(413);
+      expect(
+        (await call(`${s.base}${RC_LIMITS_ROUTE}`, 'POST', { reason: 'x', requested_by: 'y' })).status,
+      ).toBe(400);
+      expect((await call(`${s.base}${RC_LIMITS_ROUTE}`, 'PUT')).status).toBe(405);
+
+      const fxGet = await call(`${s.base}${RC_FX_ROUTE}`, 'GET');
+      expect(fxGet.status).toBe(200);
+      expect(await fxGet.json()).toMatchObject({
+        pair: 'USD/BOB',
+        rate: '12.05',
+        stale: false,
+        stale_after_hours: 72,
+        max_change_pct: 10,
+        bounds: { min: '3.00', max: '20.00' },
+        audit: [{ request_id: 'seed:fx_rate:USD/BOB:2026-12-10', requested_by: 'seed', actor: 'migration' }],
+      });
+      const fxBody = {
+        currency_pair: 'USD/BOB',
+        rate: '12.10',
+        source_url: BCB,
+        rate_date: TODAY,
+        reason: 'Actualización diaria BCB',
+        requested_by: 'OliveraTech CEO (pre-autorizado)',
+        request_id: `fx-${TODAY}`,
+      };
+      const fxPost = await call(`${s.base}${RC_FX_ROUTE}`, 'POST', fxBody);
+      expect(fxPost.status).toBe(200);
+      expect(await fxPost.json()).toMatchObject({ status: 'ok', new: { rate: '12.10' }, change_pct: '0.41' });
+      const big = await call(`${s.base}${RC_FX_ROUTE}`, 'POST', {
+        ...fxBody,
+        rate: 14,
+        request_id: 'fx-big',
+      });
+      expect(big.status).toBe(409);
+      expect(await big.json()).toMatchObject({ error: 'fx_change_too_large' });
+      await s.h.services.rc?.flush();
+      expect(s.h.logLines.join('\n')).not.toContain(LIMITS_TOKEN);
+      expect(JSON.stringify(s.h.email.sent)).not.toContain(LIMITS_TOKEN);
+      expect(JSON.stringify(s.h.financeWebhook?.sent)).not.toContain(LIMITS_TOKEN);
+    } finally {
+      await s.close();
+    }
+  });
+
+  it('token separation: the release token never opens caps/FX and the limits token never runs a release', async () => {
+    const s = await start();
+    try {
+      for (const route of [RC_LIMITS_ROUTE, RC_FX_ROUTE]) {
+        expect((await call(`${s.base}${route}`, 'GET', undefined, RELEASE_TOKEN)).status).toBe(401);
+        expect((await call(`${s.base}${route}`, 'POST', limitsBody, RELEASE_TOKEN)).status).toBe(401);
+        expect((await call(`${s.base}${route}`, 'GET', undefined, null)).status).toBe(401);
+      }
+      expect((await call(`${s.base}${RC_RELEASE_ROUTE}`, 'POST', {}, LIMITS_TOKEN)).status).toBe(401);
+      expect((await call(`${s.base}${RC_RELEASE_ROUTE}`, 'POST', {}, RELEASE_TOKEN)).status).toBe(200);
+    } finally {
+      await s.close();
+    }
+  });
+
+  it('404 when the token is unset or OT_RC_ENABLED=false; FX 404 for a USD account', async () => {
+    for (const o of [{ limits: null }, { rc: false }]) {
+      const s = await start(o);
+      try {
+        for (const route of [RC_LIMITS_ROUTE, RC_FX_ROUTE])
+          expect((await call(`${s.base}${route}`, 'GET')).status).toBe(404);
+      } finally {
+        await s.close();
+      }
+    }
+    const usd = await start({ accountCurrency: 'USD' });
+    try {
+      expect((await call(`${usd.base}${RC_FX_ROUTE}`, 'GET')).status).toBe(404);
+      expect((await call(`${usd.base}${RC_LIMITS_ROUTE}`, 'GET')).status).toBe(200);
+    } finally {
+      await usd.close();
+    }
+  });
+
+  it('rate-limited per client IP before authentication', async () => {
+    const s = await start({ limits: { token: LIMITS_TOKEN, ratePerMinute: 2, trustProxy: false } });
+    try {
+      expect(
+        (
+          await call(
+            `${s.base}${RC_LIMITS_ROUTE}`,
+            'GET',
+            undefined,
+            'wrong-token-fixture-0000000000000000000',
+          )
+        ).status,
+      ).toBe(401);
+      expect((await call(`${s.base}${RC_FX_ROUTE}`, 'GET')).status).toBe(200);
+      expect((await call(`${s.base}${RC_LIMITS_ROUTE}`, 'GET')).status).toBe(429);
+    } finally {
+      await s.close();
+    }
+  });
+});
+
+describe('CLI arguments (rc:limits / rc:fx)', () => {
+  it('maps flags to the service input; unknown/missing values refused', () => {
+    expect(
+      limitsSetInput([
+        '--order',
+        '300',
+        '--day',
+        '1000',
+        '--reason',
+        'r',
+        '--requested-by',
+        'c',
+        '--dry-run',
+        '--request-id',
+        'x',
+      ]),
+    ).toEqual({
+      orderUsd: '300',
+      dayUsd: '1000',
+      reason: 'r',
+      requestedBy: 'c',
+      requestId: 'x',
+      dryRun: true,
+      actor: 'cli',
+    });
+    expect(
+      fxSetInput(
+        [
+          '--rate',
+          '12.05',
+          '--source-url',
+          BCB,
+          '--rate-date',
+          TODAY,
+          '--reason',
+          'r',
+          '--requested-by',
+          'c',
+          '--force',
+        ],
+        'USD/BOB',
+      ),
+    ).toMatchObject({
+      currencyPair: 'USD/BOB',
+      rate: '12.05',
+      sourceUrl: BCB,
+      rateDate: TODAY,
+      force: true,
+      dryRun: false,
+      actor: 'cli',
+    });
+    expect(() => parseFlags(['--order'], ['--order'])).toThrow(CliUsageError);
+    expect(() => parseFlags(['--token', 'x'], ['--order'])).toThrow(/Unknown option/);
+    expect(() => parseFlags(['--order', '1', '--order', '2'], ['--order'])).toThrow(/Repeated/);
+  });
+});

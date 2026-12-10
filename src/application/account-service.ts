@@ -28,6 +28,7 @@ import { requireUsableCustomer } from './account-views.js';
 import { presentCharge, type ChargeService } from './charge-service.js';
 import { accountsOf, type AppContext, createBoardTask, invoicingOf } from './context.js';
 import type { HandoffService } from './handoff-service.js';
+import type { RcBalanceService } from './rc-balance-service.js';
 import { isOrderPaid } from './orders.js';
 import type { QuoteService } from './quote-service.js';
 
@@ -66,6 +67,8 @@ export class AccountService {
     private readonly charges: ChargeService,
     private readonly handoffs: HandoffService,
     private readonly billing: BillingIdentityService | null = null,
+    /** Wholesaler balance gate (OT_RC_ENABLED=true): pending-balance notice on renewal quotes. */
+    private readonly rc: RcBalanceService | null = null,
   ) {}
 
   // ---------------------------------------------------------------- paid order → customer / subscription
@@ -450,6 +453,7 @@ export class AccountService {
     const now = this.ctx.clock.now();
     const customer = await this.ctx.repos.customers.get(customerId);
     const current = await this.ctx.repos.billingIdentities.get(order.id);
+    const gate = this.rc?.appliesTo(order.productType) ? await this.rc.getGate(order.id) : null;
     return {
       quote,
       order,
@@ -477,6 +481,14 @@ export class AccountService {
             : null,
       },
       policies,
+      /**
+       * pending_balance: the exact activation notice, shown next to the acceptance checkbox (with the billing
+       * form). Worded from the recorded invoice choice; nothing recorded yet → with the invoice sentence, and
+       * acceptAndCharge re-shows it if the submitted form turns out "sin factura".
+       */
+      activationNotice:
+        gate?.mode === 'pending_balance' && this.rc ? this.rc.noticeText(gate, current) : null,
+      activationNoticeAccepted: !!gate?.noticeAcceptedAt,
       display: formatMoney(quote),
       expired: now >= quote.validUntil,
       termsAccepted: order.acceptedPolicies !== null,
@@ -529,6 +541,23 @@ export class AccountService {
       });
       await auditAccount(this.ctx, {
         event: 'renewal_terms_accepted',
+        outcome: 'ok',
+        actor: customerActor(input.customerId),
+        role: 'customer',
+      });
+    }
+    // The same checkbox covers the activation notice displayed above it (pending_balance only).
+    if (this.rc && view.activationNotice && !view.activationNoticeAccepted && view.order.state === 'quoted') {
+      // The checkbox covers the notice as displayed; the billing choice just submitted may change its invoice
+      // sentence: then nothing is accepted and the page shows the right text again.
+      if ((await this.rc.noticeFor(await this.rc.getGate(view.order.id))) !== view.activationNotice)
+        throw new DomainError(
+          'balance_notice_not_accepted',
+          'The activation notice depends on the billing choice just recorded; show it again',
+        );
+      await this.rc.acceptNotice({ orderId: view.order.id, quoteId: view.quote.id });
+      await auditAccount(this.ctx, {
+        event: 'activation_notice_accepted',
         outcome: 'ok',
         actor: customerActor(input.customerId),
         role: 'customer',

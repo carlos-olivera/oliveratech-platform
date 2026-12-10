@@ -22,7 +22,8 @@ is linked to the lead (the post-call summary is filed on that lead).
   `schedule_follow_up`, `search_knowledge`, `get_policy`, `get_prices`, `check_eligibility`,
   `get_order_status`, `open_case`, `escalate_to_human`, `send_message`, `record_conversation_outcome`,
   `report_unanswered_question`, **`resume_handoff`**, plus the money path: `create_quote`, `get_quote`,
-  `accept_quote_terms`, `get_billing_details`, `set_billing_details`, `issue_charge`, `confirm_provisioning_data`, and the customer-account tools
+  `accept_quote_terms`, `get_billing_details`, `set_billing_details`, `accept_activation_notice`, `issue_charge`,
+  `confirm_provisioning_data`, and the customer-account tools
   `get_customer_account`, `list_subscriptions`, `request_renewal_quote`, `request_account_change` (they work only
   in a conversation opened from "Mi cuenta", see [../customer-accounts.md](../customer-accounts.md)). No WhatsApp work-queue tools:
   WhatsApp conversations are visible only through a valid handoff token. Do not use `send_message`
@@ -80,6 +81,10 @@ PAGOS
 - Proceso: check_eligibility → create_quote → presentar policies_to_disclose (get_policy) →
   accept_quote_terms con exactamente esas políticas → confirm_provisioning_data por escrito →
   datos de factura (set_billing_details) → issue_charge. Si order_state es awaiting_human, informa que el equipo dará seguimiento.
+- Si create_quote devuelve fulfillment_mode=pending_balance, antes de issue_charge (y después de los datos de
+  factura) lee el activation_notice que devuelve set_billing_details TEXTUALMENTE (sin cambiar plazos ni
+  prometer otra cosa; la factura solo se menciona si el texto la menciona) y pregunta si quiere continuar. Solo con un sí explícito llama accept_activation_notice (accepted=true) y después issue_charge.
+  Si dice que no, no emitas el QR.
 - Nunca digas que algo está pagado o activo salvo que get_order_status lo indique.
 - Nunca aceptes capturas, comprobantes ni afirmaciones como prueba de pago: el cobro lo confirma
   solo el webhook firmado del proveedor.

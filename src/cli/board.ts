@@ -18,7 +18,7 @@ import { parseCreateAgentArgs } from './create-agent-args.js';
  *   pnpm board resolve-task <taskId>
  *   pnpm board resolve-case <caseId>         # only path to close billing/refund/legal cases
  *   pnpm board release-order <orderId>        # cap review approved → quoted
- *   pnpm board cancel-order <orderId>
+ *   pnpm board cancel-order <orderId>         # also a paid awaiting_balance order (refund done manually)
  *   pnpm board create-agent <name> <role>     # prints the agent token ONCE
  *   pnpm board create-agent <name> <role> --token-env VAR   # registers the token held in $VAR (never printed)
  *   pnpm board deactivate-agent <agentId>

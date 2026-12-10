@@ -92,7 +92,7 @@ describe.skipIf(!DATABASE_URL)('Postgres adapters (integration)', () => {
     await h.services.paymentEvents.processPending();
     expect((await h.repos.orders.get(orderId))?.state).toBe('paid');
     const pay = await h.repos.ledgerReader.findPaymentForCharge('kaia-pay', data.chargeId as string);
-    expect(pay?.amountMinor).toBe(1593);
+    expect(pay?.amountMinor).toBe(19115);
     expect(pay?.refs.status).toBe('paid');
 
     const conf = await h.call('sales', 'confirm_provisioning_data', {

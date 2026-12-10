@@ -19,6 +19,11 @@ const SENSITIVE_KEY_PARTS = [
   'cookie',
   'apikey',
   'api_key',
+  'api-key',
+  // ResellerClub reseller id (auth-userid), finance webhook HMAC values, the RC forward proxy URL.
+  'userid',
+  'hmac',
+  'proxy',
   'signature',
   'credential',
   'private',
@@ -67,6 +72,8 @@ const SAFE_KEYS = new Set([
 ]);
 
 const PATTERNS: Array<[RegExp, string]> = [
+  // ResellerClub-style credentials in query strings / form bodies: api-key=…, auth-userid=…
+  [/\b(api-key|auth-userid)=[^&\s"']+/gi, '$1=[REDACTED]'],
   // Credentials embedded in connection strings: scheme://user:password@host
   [/\b([a-z][a-z0-9+.-]*:\/\/)[^:/@\s]+:[^@\s]+@/gi, '$1[REDACTED_CREDENTIALS]@'],
   [/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, `Bearer ${REDACTED}`],
