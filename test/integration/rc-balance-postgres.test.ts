@@ -75,7 +75,7 @@ describe.skipIf(!DATABASE_URL)('ResellerClub balance gate on Postgres (integrati
       product_type: 'workspace',
       sku: 'ws-starter',
       quantity: 2,
-      term_months: 1,
+      term_months: 12,
       facts: { domain: 'example-customer.test' },
     });
     if (!q.ok) throw new Error(JSON.stringify(q.error));

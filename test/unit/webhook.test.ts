@@ -302,14 +302,14 @@ describe('payment event processing', () => {
     const [entry] = await h.repos.ledgerReader.list({});
     expect(entry?.kind).toBe('payment_received');
     expect(entry?.orderId).toBe(orderId);
-    expect(entry?.amountMinor).toBe(1593);
+    expect(entry?.amountMinor).toBe(19115);
     expect(entry?.refs).toMatchObject({
       paymentProvider: 'kaia-pay',
       chargeId: data.chargeId,
       reference: data.reference,
       externalReference: quoteId,
-      amount: '15.93',
-      amountCents: 1593,
+      amount: '191.15',
+      amountCents: 19115,
       currency: 'BOB',
       status: 'paid',
       paidAt: data.paidAt,
@@ -400,9 +400,9 @@ describe('settlements', () => {
   }
   const settlementData = (o: Record<string, unknown> = {}) => ({
     dispersionId: 'disp_fixture_1',
-    grossCents: 3186,
+    grossCents: 38230,
     commissionCents: 40,
-    netCents: 3146,
+    netCents: 38190,
     count: 2,
     status: 'confirmed',
     lastSyncedAt: '2026-03-11T12:00:00.000Z',
@@ -424,12 +424,12 @@ describe('settlements', () => {
     await h.services.paymentEvents.processPending();
     const s = (await h.repos.ledgerReader.list({})).filter((e) => e.kind === 'settlement_reported');
     expect(s).toHaveLength(1);
-    expect(s[0]?.amountMinor).toBe(3146);
+    expect(s[0]?.amountMinor).toBe(38190);
     expect(s[0]?.refs).toMatchObject({
       dispersionId: 'disp_fixture_1',
-      grossMinor: 3186,
+      grossMinor: 38230,
       commissionMinor: 40,
-      netMinor: 3146,
+      netMinor: 38190,
       count: 2,
     });
     expect((await h.repos.boardTasks.listOpen()).some((t) => t.kind === 'settlement_alert')).toBe(false);
@@ -477,11 +477,11 @@ describe('settlements', () => {
     const alerts = (await h.repos.boardTasks.listOpen()).filter((t) => t.kind === 'settlement_alert');
     expect(alerts).toHaveLength(1);
     expect(alerts[0]?.reason).toContain('gross_ne_unsettled_payments');
-    expect(alerts[0]?.refs).toMatchObject({ reportedGrossMinor: '3186', expectedGrossMinor: '1593' });
+    expect(alerts[0]?.refs).toMatchObject({ reportedGrossMinor: '38230', expectedGrossMinor: '19115' });
     // Payment entry untouched; settlement entry holds provider figures as reported.
     const entries = await h.repos.ledgerReader.list({});
-    expect(entries.find((e) => e.kind === 'payment_received')?.amountMinor).toBe(1593);
-    expect(entries.find((e) => e.kind === 'settlement_reported')?.refs.grossMinor).toBe(3186);
+    expect(entries.find((e) => e.kind === 'payment_received')?.amountMinor).toBe(19115);
+    expect(entries.find((e) => e.kind === 'settlement_reported')?.refs.grossMinor).toBe(38230);
   });
 
   it('inconsistent provider figures (gross − commission ≠ net) → alert', async () => {

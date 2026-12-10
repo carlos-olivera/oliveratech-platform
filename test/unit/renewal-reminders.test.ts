@@ -17,7 +17,7 @@ async function customerWithVerifiedEmail(
   h: Harness,
   o: { channel?: 'email' | 'whatsapp'; handle?: string } = {},
 ) {
-  const c = await paidCustomer(h, { termMonths: 1, ...o });
+  const c = await paidCustomer(h, { termMonths: 12, ...o });
   if (o.channel === 'whatsapp')
     await h.services.accounts.addContact(
       c.customer.id,
@@ -118,7 +118,7 @@ describe('renewal reminders (30/15/7/1 days, approval by default)', () => {
 
   it('the admin e-mail confirmed at purchase gets the reminders without ever signing in', async () => {
     const h = await createHarness();
-    const c = await paidCustomer(h, { termMonths: 1, handle: 'cliente@example.com' });
+    const c = await paidCustomer(h, { termMonths: 12, handle: 'cliente@example.com' });
     await h.call('sales', 'confirm_provisioning_data', {
       order_id: c.orderId,
       values: { domain: 'example-customer.test', adminEmail: 'admin@example-customer.test' },
@@ -141,7 +141,7 @@ describe('renewal reminders (30/15/7/1 days, approval by default)', () => {
 
   it('without a verified e-mail contact the reminder is recorded as skipped; dry-run writes nothing', async () => {
     const h = await createHarness();
-    const c = await paidCustomer(h, { termMonths: 1 });
+    const c = await paidCustomer(h, { termMonths: 12 });
     daysBefore(h, c.subscription!.expiresAt, 30);
     const dry = await h.services.renewalReminders.run({ dryRun: true });
     expect(dry.items).toEqual([

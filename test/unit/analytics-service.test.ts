@@ -36,7 +36,7 @@ async function quoteOnly(h: Harness) {
     product_type: 'workspace',
     sku: 'ws-starter',
     quantity: 1,
-    term_months: 1,
+    term_months: 12,
     facts: { domain: 'example-customer.test' },
   });
   if (!q.ok) throw new Error(JSON.stringify(q.error));
@@ -80,7 +80,7 @@ describe('server-side events in the money path', () => {
       sku: 'ws-starter',
       operation: 'new',
       quantity: 2,
-      amount_minor: 1593,
+      amount_minor: 19115,
       currency: 'BOB',
       channel: 'whatsapp',
       held: false,
@@ -88,7 +88,7 @@ describe('server-side events in the money path', () => {
     expect(sink.events.find((e) => e.event === 'payment_confirmed')?.properties).toMatchObject({
       late: false,
       held: false,
-      amount_minor: 1593,
+      amount_minor: 19115,
     });
     // A reused QR is not a new "QR generated" event.
     await h.call('sales', 'issue_charge', { quote_id: quoteId });
@@ -176,7 +176,7 @@ describe('abandonment (DB is the source of truth)', () => {
       stage: 'qr_issued',
       has_marketing_consent: false,
       hours_since_expiry: 1,
-      amount_minor: 1593,
+      amount_minor: 19115,
       currency: 'BOB',
     });
     const text = JSON.stringify(r.data);
@@ -232,7 +232,7 @@ describe('funnel stats math (memory adapter)', () => {
       qr_expired_unpaid: 1,
     });
     expect(r.data.quote_to_payment_minutes).toEqual({ median: 10, p90: 10, samples: 1 });
-    expect(r.data.revenue).toEqual([{ currency: 'BOB', paid_minor: 1593, payments: 1 }]);
+    expect(r.data.revenue).toEqual([{ currency: 'BOB', paid_minor: 19115, payments: 1 }]);
     expect(r.data.note).toMatch(/PostHog/);
 
     const fin = await h.call('finance_supervisor', 'get_funnel_stats', {});
