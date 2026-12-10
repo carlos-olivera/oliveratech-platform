@@ -39,6 +39,7 @@ import {
   invoicingOf,
 } from './context.js';
 import { auditInvoice, safeReason } from './invoice-audit.js';
+import { type EnqueueInvoiceResult, enqueueInvoiceInTx } from './invoice-enqueue.js';
 import type { MessagingService } from './messaging-service.js';
 
 const ACTOR = 'system:invoicing';
@@ -1150,6 +1151,45 @@ export class InvoiceIssuanceService {
       chargeId: charge.id,
     });
     return { jobId: job.id, status: job.status, line: lines.lines[0] };
+  }
+
+  /**
+   * Application entry point (docs/siat-invoicing.md §1a): start the tax invoice of an order whose payment
+   * was confirmed by the verified payment webhook. Independent of activation/fulfillment (pending, held,
+   * failed, wholesaler not configured — the invoice is owed because the money was received). Idempotent:
+   * returns the existing job (or open human task) instead of creating another; `no_paid_charge` when the
+   * order has no verified paid charge (status `paid` AND a `payment_received` ledger entry not reversed).
+   * The same function runs inside the payment transaction, so there is one code path.
+   */
+  async enqueueInvoice(orderId: string, createdBy = 'system:invoicing'): Promise<EnqueueInvoiceResult> {
+    const { repos } = this.ctx;
+    const none = { status: 'no_paid_charge', jobId: null, taskId: null } as const;
+    const order = await repos.orders.get(orderId);
+    if (!order?.currentQuoteId) return none;
+    const charge = await repos.charges.getByQuote(order.currentQuoteId);
+    if (!charge || charge.status !== 'paid' || charge.orderId !== order.id || !charge.providerChargeId)
+      return none;
+    const payment = await repos.ledgerReader.findPaymentForCharge(charge.provider, charge.providerChargeId);
+    if (!payment || (await repos.ledgerReader.findReversalOf(payment.id))) return none;
+    const r = await this.ctx.tx.run((tx) =>
+      enqueueInvoiceInTx(tx, this.ctx, {
+        orderId: order.id,
+        chargeId: charge.id,
+        paidAt: payment.at,
+        createdBy,
+      }),
+    );
+    if (r.status === 'enqueued') {
+      await auditInvoice(this.ctx, {
+        event: 'enqueued',
+        actor: createdBy,
+        role: createdBy.startsWith('board:') ? 'board' : 'system',
+        jobId: r.jobId,
+        chargeId: charge.id,
+      });
+      this.kick();
+    }
+    return r;
   }
 
   async health() {

@@ -64,6 +64,41 @@ When invoicing is disabled (`INVOICING_ENABLED=false`, the default), or the prov
 the payment transaction keeps today's behaviour: an `invoice_due` task (`payment_received_issue_tax_invoice`) and
 the manual path `pnpm board record-invoice`.
 
+### 1a. Trigger and entry point: `enqueueInvoice` (confirmed payment, not activation)
+
+The invoice request is triggered by the **confirmed payment** (verified QR payment webhook), never by license
+activation, fulfillment or provisioning. A paid order may wait — e.g. until the wholesaler balance is topped up —,
+be held for review, or fail to activate: the invoice is owed anyway, because the money was received.
+
+There is one code path (`src/application/invoice-enqueue.ts`):
+
+- `enqueueInvoiceInTx(tx, ctx, { orderId, chargeId, paidAt, createdBy, refs? })` — transaction-scoped. The
+  payment-event service calls it inside the payment transaction (ledger + order paid + this, atomically).
+- `services.invoicing.enqueueInvoice(orderId, createdBy?)` — application entry point. It finds the order's
+  **verified** paid charge (charge `paid` for the order's current quote, with a `payment_received` ledger entry
+  that is not reversed), runs `enqueueInvoiceInTx` in its own transaction and kicks the worker.
+
+Result `{ status, jobId, taskId }`:
+
+| `status`           | Meaning                                                                                                |
+| ------------------ | ------------------------------------------------------------------------------------------------------ |
+| `enqueued`         | a new job (seq 0, key = charge id) was written; the worker sends the request e-mail                    |
+| `already_enqueued` | the charge already has a job (the one written at payment, or a re-issue): returned, never a second one |
+| `human_task`       | invoicing inactive: the `invoice_due` task `payment_received_issue_tax_invoice` (opened once, reused)  |
+| `already_invoiced` | a human already recorded the invoice of this charge (manual path): nothing to do                       |
+| `no_paid_charge`   | the order has no verified paid charge (unknown order, unpaid, or payment reversed)                     |
+
+Integration contract for the wholesaler-balance flow (separate PR): it may call
+`services.invoicing.enqueueInvoice(orderId)` at any time after the payment (e.g. before or after topping up the
+balance, before activation); it is idempotent and safe to call repeatedly or concurrently (unique `(charge, seq)`
+index; a lost race returns the winner's job). It must not wait for or depend on activation, and must not create
+invoice jobs any other way. Normally the job already exists from the payment transaction, so the call returns
+`already_enqueued`; it creates one only for charges paid while invoicing was off (then switched on).
+
+Held payments: a payment received after the quote expired (late payment, order `awaiting_human`) or in an
+unexpected order state is **still invoiced** — the platform has no automatic refund path; a refund is a human
+case, and the board handles the invoice of a refunded sale (`invoice-void` inside the SIN window).
+
 ## 2. Job state machine
 
 ```mermaid
@@ -164,9 +199,11 @@ INVOICE_PROVIDER_FROM>>`, tag `category=invoice_request`. The Message-ID and the
   price entry in the example table: they stay non-quotable (`price_not_configured`) until the owner loads prices.
 - Amounts come only from the paid charge and the quote snapshot (never the current price table): `Cantidad` =
   licences (quote quantity) for one year, unit price = charged amount / quantity, subtotal = unit × quantity, total
-  = charge amount. Without FX the quote list price × billable units must also equal the charge. Anything that does
-  not reconcile exactly to the centavo → `needs_review`, task `amount_mismatch`. **Note:** a total converted from
-  USD with FX that does not divide by the number of users is such a case (a human invoices it).
+  = charge amount. Without FX (the production price table is in BOB: `chargeCurrency: BOB`, BOB unit prices, no
+  FX) the quote list price × billable units must also equal the charge. Anything that does not reconcile exactly to
+  the centavo → `needs_review`, task `amount_mismatch`. Only the fictitious example table
+  (`config/prices.example.json`) converts USD with FX; such a total may not divide by the number of users and then
+  goes to a human.
 - **Add users mid-term:** there is no add-users purchase flow (`seats_now` is a human case without proration,
   docs/customer-accounts.md). The line is supported explicitly: `pnpm board invoice-add-users --charge <id>
 --quantity <n> --amount-bs <amount>` works only for a verified paid charge before any request for it was sent;

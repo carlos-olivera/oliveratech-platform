@@ -3,8 +3,8 @@ import { decimalToMinor } from '../domain/money.js';
 import type { NormalizedEventData, PaymentEventVerifier, WebhookRequest } from '../ports/payments.js';
 import type { Repos } from '../ports/repositories.js';
 import type { PendingAnalyticsEvent } from './analytics.js';
-import { newInvoiceJob } from '../domain/invoicing.js';
-import { analyticsOf, type AppContext, createBoardTask, invoicingActive } from './context.js';
+import { analyticsOf, type AppContext, createBoardTask } from './context.js';
+import { enqueueInvoiceInTx } from './invoice-enqueue.js';
 import type { FulfillmentService } from './fulfillment-service.js';
 import type { MessagingService } from './messaging-service.js';
 import { loadOrder, transitionOrder } from './orders.js';
@@ -313,27 +313,17 @@ export class PaymentEventService {
     await tx.charges.update(charge.id, { status: 'paid', updatedAt: now });
 
     const order = await loadOrder(tx, charge.orderId);
-    // Tax invoice: with automatic invoicing, an invoice job in THIS transaction (outbox, exactly one per
-    // charge); otherwise (disabled / not configured) a task for a human, as before.
-    const invoiceJob = invoicingActive(this.ctx);
-    if (invoiceJob) {
-      await tx.invoiceJobs.insertIfNew(
-        newInvoiceJob({
-          id: this.ctx.ids.next('ivj'),
-          chargeId: charge.id,
-          orderId: order.id,
-          seq: 0,
-          paidAt: now,
-          createdBy: 'system:payment-events',
-          now,
-        }),
-      );
-    } else {
-      await this.task(tx, 'invoice_due', 'payment_received_issue_tax_invoice', order.id, {
-        chargeId: charge.id,
-        eventId: ev.eventId,
-      });
-    }
+    // Tax invoice at CONFIRMED PAYMENT (not at activation): the shared entry point, in THIS transaction —
+    // an invoice job (outbox, exactly one per charge) or, with invoicing off, one task for a human. Every
+    // outcome below (paid, held for review, unexpected state) is invoiced: the money was received.
+    const invoice = await enqueueInvoiceInTx(tx, this.ctx, {
+      orderId: order.id,
+      chargeId: charge.id,
+      paidAt: now,
+      createdBy: 'system:payment-events',
+      refs: { eventId: ev.eventId },
+    });
+    const invoiceJob = invoice.status === 'enqueued';
 
     // Same expiry rule as everywhere else (`now >= validUntil`). The quote is the window in which the
     // price/FX and conditions hold, so ANY payment after it (late flag or not, order expired or still

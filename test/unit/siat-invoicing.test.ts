@@ -48,6 +48,7 @@ import {
 } from '../helpers/harness.js';
 import { invoicePdf, jobOf, providerReply, requested, TEST_BOB_PRICES } from '../helpers/invoicing.js';
 import { FilePriceTable } from '../../src/adapters/file-price-table.js';
+import { FakeWholesaler } from '../../src/products/workspace/index.js';
 import { EXAMPLE_PRICE_TABLE } from '../../src/app.js';
 import type { InvoicingSettings } from '../../src/application/context.js';
 
@@ -1269,5 +1270,121 @@ describe('configuration: inert by default', () => {
     expect(all).not.toMatch(
       /1000000010|Empresa Cliente Ficticia|cliente@example\.com|provider\.example|intruso|whsec_|Solicitud de factura/,
     );
+  });
+});
+
+describe('enqueueInvoice: the invoice starts at confirmed payment, never at activation', () => {
+  const CONFIRM = {
+    values: { domain: 'example-customer.test', adminEmail: 'admin@example-customer.test' },
+    read_back_values: { domain: 'example-customer.test', adminEmail: 'admin@example-customer.test' },
+  };
+  const order12 = {
+    lead: { channel: 'email' as const, handle: 'cliente@example.com' },
+    termMonths: 12,
+    quantity: 3,
+  };
+  const requestsFor = (h: Harness, ref: string | null) =>
+    h.invoicer.submissions.filter((s) => s.reference === ref && s.kind === 'request');
+
+  it('idempotent: after the webhook and called twice → one job, one request e-mail', async () => {
+    const h = await H();
+    const r = await quoteAndCharge(h, order12);
+    // Before payment: no verified paid charge.
+    expect(await h.services.invoicing.enqueueInvoice(r.orderId)).toEqual({
+      status: 'no_paid_charge',
+      jobId: null,
+      taskId: null,
+    });
+    expect(await h.services.invoicing.enqueueInvoice('ord_missing')).toMatchObject({
+      status: 'no_paid_charge',
+    });
+    await payQuote(h, r.quoteId);
+    const a = await h.services.invoicing.enqueueInvoice(r.orderId);
+    const b = await h.services.invoicing.enqueueInvoice(r.orderId);
+    await h.services.invoicing.runOnce();
+    const c = await h.services.invoicing.enqueueInvoice(r.orderId);
+    expect([a.status, b.status, c.status]).toEqual([
+      'already_enqueued',
+      'already_enqueued',
+      'already_enqueued',
+    ]);
+    const charge = (await h.repos.charges.getByQuote(r.quoteId))!;
+    const jobs = await h.repos.invoiceJobs.listForCharge(charge.id);
+    expect(jobs).toHaveLength(1);
+    expect(new Set([a.jobId, b.jobId, c.jobId])).toEqual(new Set([jobs[0]!.id]));
+    expect(requestsFor(h, jobs[0]!.providerReference)).toHaveLength(1);
+    expect(h.invoicer.calls).toHaveLength(1);
+  });
+
+  it('enqueues a paid charge that has no job yet (e.g. paid before invoicing was switched on)', async () => {
+    const h = await H();
+    const live = h.services.ctx.invoicing!;
+    live.enabled = false;
+    const r = await quoteAndCharge(h, order12);
+    await payQuote(h, r.quoteId);
+    expect((await openTasks(h)).map((t) => t.reason)).toEqual(['payment_received_issue_tax_invoice']);
+    // Invoicing still off: the human task is returned, never a second one.
+    const t1 = await h.services.invoicing.enqueueInvoice(r.orderId);
+    const t2 = await h.services.invoicing.enqueueInvoice(r.orderId);
+    expect(t1).toMatchObject({ status: 'human_task' });
+    expect(t2.taskId).toBe(t1.taskId);
+    expect(await openTasks(h)).toHaveLength(1);
+    live.enabled = true;
+    const e = await h.services.invoicing.enqueueInvoice(r.orderId);
+    expect(e.status).toBe('enqueued');
+    await h.services.invoicing.runOnce();
+    expect((await h.repos.invoiceJobs.get(e.jobId!))?.status).toBe('sent_to_provider');
+    expect(await h.services.invoicing.enqueueInvoice(r.orderId)).toMatchObject({
+      status: 'already_enqueued',
+      jobId: e.jobId,
+    });
+  });
+
+  it('fulfillment pending (no activation data yet): request sent, order not active', async () => {
+    const h = await H();
+    const r = await requested(h, order12);
+    expect((await h.repos.orders.get(r.orderId))?.state).toBe('paid');
+    expect(r.job.status).toBe('sent_to_provider');
+    expect(requestsFor(h, r.job.providerReference)).toHaveLength(1);
+  });
+
+  it('fulfillment failed (wholesaler refuses / not configured): the invoice is still requested', async () => {
+    const h = await H({}, { wholesaler: new FakeWholesaler('fail') });
+    const r = await quoteAndCharge(h, order12);
+    await h.call('sales', 'confirm_provisioning_data', { order_id: r.orderId, ...CONFIRM });
+    await payQuote(h, r.quoteId);
+    await h.services.invoicing.runOnce();
+    expect((await h.repos.orders.get(r.orderId))?.state).toBe('failed');
+    const charge = (await h.repos.charges.getByQuote(r.quoteId))!;
+    const [job] = await h.repos.invoiceJobs.listForCharge(charge.id);
+    expect(job?.status).toBe('sent_to_provider');
+    expect(await h.services.invoicing.enqueueInvoice(r.orderId)).toMatchObject({
+      status: 'already_enqueued',
+    });
+  });
+
+  it('late payment on an expired quote (held for review): invoiced, the money was received', async () => {
+    const h = await H();
+    const r = await quoteAndCharge(h, order12);
+    h.clock.advanceHours(25);
+    await payQuote(h, r.quoteId);
+    await h.services.invoicing.runOnce();
+    expect((await h.repos.orders.get(r.orderId))?.state).toBe('awaiting_human');
+    const charge = (await h.repos.charges.getByQuote(r.quoteId))!;
+    const [job] = await h.repos.invoiceJobs.listForCharge(charge.id);
+    expect(job?.status).toBe('sent_to_provider');
+    expect(requestsFor(h, job!.providerReference)).toHaveLength(1);
+  });
+
+  it('a reversed payment entry is not a verified paid charge', async () => {
+    const h = await H();
+    const live = h.services.ctx.invoicing!;
+    live.enabled = false;
+    const r = await quoteAndCharge(h, order12);
+    await payQuote(h, r.quoteId);
+    const [entry] = await h.repos.ledgerReader.listRecentByKind('payment_received', 1);
+    await h.services.finance.reverseEntry(entry!.id, 'correction', 'board:t');
+    live.enabled = true;
+    expect(await h.services.invoicing.enqueueInvoice(r.orderId)).toMatchObject({ status: 'no_paid_charge' });
   });
 });
