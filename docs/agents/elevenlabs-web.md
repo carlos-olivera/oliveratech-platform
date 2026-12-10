@@ -1,5 +1,7 @@
 # Agent template: ElevenLabs web voice / chat agent
 
+[English](elevenlabs-web.md) · [Español](elevenlabs-web.es.md)
+
 This agent runs on ElevenLabs (one web panel with chat and voice) and connects to this service as an MCP
 client. Connection, webhook and limits: [../channels/elevenlabs.md](../channels/elevenlabs.md).
 

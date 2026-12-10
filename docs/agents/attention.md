@@ -1,5 +1,7 @@
 # Agent template: attention (atención / primer contacto)
 
+[English](attention.md) · [Español](attention.es.md)
+
 Role: `attention`. Create the identity with `pnpm board create-agent <name> attention`.
 The prompt is Spanish-first; English notes for operators are in _italics_. Replace `<…>` placeholders.
 
