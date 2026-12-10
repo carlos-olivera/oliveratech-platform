@@ -137,6 +137,18 @@ const schema = z
     /** Secret HMAC key for pseudonymous distinct ids; PostHog stays disabled without it. */
     ANALYTICS_PSEUDONYM_KEY: unsetIfEmpty(z.string().min(32, 'must be at least 32 characters').optional()),
     ANALYTICS_SWEEP_SECONDS: int(300, 30, 86_400),
+    /** Public landing relay (POST /public/analytics/event); active only when PostHog key + host are set. */
+    ANALYTICS_RELAY_ENABLED: bool.default(true),
+    /** Exact origins only (deliberately no pages.dev pattern, independent of WEB_ALLOWED_ORIGINS). */
+    ANALYTICS_RELAY_ORIGINS: csv
+      .pipe(
+        z.array(
+          httpsUrl.refine((u) => URL.canParse(u) && new URL(u).origin === u, 'must be a bare https origin'),
+        ),
+      )
+      .default(['https://oliveratech.com', 'https://www.oliveratech.com']),
+    ANALYTICS_RELAY_RATE_PER_MINUTE: int(120, 1, 10_000),
+    ANALYTICS_RELAY_MAX_BODY_BYTES: int(4096, 256, 65_536),
 
     // Web agent (ElevenLabs chat + voice), WhatsApp → web handoff and voice limits.
     PUBLIC_WEB_BASE_URL: httpsUrl

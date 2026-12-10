@@ -122,9 +122,11 @@ Depending on configuration:
   `ANALYTICS_PSEUDONYM_KEY` are configured. Server-side events carry a pseudonymous id (HMAC-SHA256 of the
   lead id with a secret key; the lead id itself is never sent) and allow-listed, non-personal properties
   only (product type, SKU, quantity, amount and currency, channel, intent/outcome codes, flags); no person
-  profiles (`$process_person_profile: false`), no GeoIP. The website (separate repo) uses posthog-js
-  cookieless (`persistence: 'memory'`), without session recording, autocapture or `identify()`, and
-  respects Do-Not-Track. Erasure in PostHog: delete the subject's `distinct_id` (procedure in
+  profiles (`$process_person_profile: false`), no GeoIP. The website (separate repo) sends anonymous,
+  allow-listed events (random per-page-load id, no cookies) to a platform relay (active with
+  `POSTHOG_API_KEY` + `POSTHOG_HOST`, off with `ANALYTICS_RELAY_ENABLED=false`) that forwards them to
+  PostHog without the visitor's IP or any request header; the IP is used only for in-memory rate
+  limiting and is never logged or stored. Erasure in PostHog: delete the subject's `distinct_id` (procedure in
   [docs/analytics.md](docs/analytics.md)); rotating the pseudonym key unlinks past events.
 - **Resend (transactional e-mail)** when `RESEND_API_KEY` is set: receives the recipient address and the
   message (sign-in codes; approved renewal reminders).

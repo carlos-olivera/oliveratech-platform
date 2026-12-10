@@ -8,6 +8,7 @@ import type { Authenticator } from '../mcp/auth.js';
 import type { ToolExecutor } from '../mcp/executor.js';
 import { createMcpServerForAgent } from '../mcp/server.js';
 import type { Logger } from '../observability/logger.js';
+import type { AnalyticsRelay } from './analytics-relay.js';
 import { createPortalHandler } from './portal.js';
 
 export interface HttpOptions {
@@ -26,10 +27,13 @@ export interface HttpOptions {
     /** Take the client IP from the last X-Forwarded-For entry (set by our trusted proxy). */
     trustProxy: boolean;
   } | null;
+  /** Public landing analytics relay (POST ANALYTICS_RELAY_ROUTE); null/absent = route does not exist. */
+  analyticsRelay?: AnalyticsRelay | null;
 }
 
 export const ELEVENLABS_WEBHOOK_ROUTE = '/webhooks/elevenlabs/post-call';
 export const PUBLIC_STATUS_ROUTE = '/public/web-agent/status';
+export const ANALYTICS_RELAY_ROUTE = '/public/analytics/event';
 
 /** Hostname of the Host header (port stripped). Null if missing or unparseable. */
 export function requestHostname(req: IncomingMessage): string | null {
@@ -42,9 +46,9 @@ export function requestHostname(req: IncomingMessage): string | null {
   }
 }
 
-class BodyTooLarge extends Error {}
+export class BodyTooLarge extends Error {}
 
-function readRawBody(req: IncomingMessage, limit: number): Promise<Buffer> {
+export function readRawBody(req: IncomingMessage, limit: number): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const declared = Number(req.headers['content-length'] ?? '0');
     if (declared > limit) {
@@ -67,7 +71,7 @@ function readRawBody(req: IncomingMessage, limit: number): Promise<Buffer> {
   });
 }
 
-function json(res: ServerResponse, status: number, body: unknown, extra: Record<string, string> = {}) {
+export function json(res: ServerResponse, status: number, body: unknown, extra: Record<string, string> = {}) {
   if (res.headersSent) return;
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
@@ -76,6 +80,19 @@ function json(res: ServerResponse, status: number, body: unknown, extra: Record<
     ...extra,
   });
   res.end(JSON.stringify(body));
+}
+
+/**
+ * Client IP, used only as an in-memory rate-limit key. With `trustProxy`, the rightmost
+ * X-Forwarded-For entry is the one our trusted proxy appended; earlier ones are client-supplied.
+ */
+export function clientIpOf(req: IncomingMessage, trustProxy: boolean): string {
+  if (trustProxy) {
+    const xff = req.headers['x-forwarded-for'];
+    const last = (Array.isArray(xff) ? xff.at(-1) : xff)?.split(',').at(-1)?.trim();
+    if (last && last.length <= 64) return last;
+  }
+  return req.socket.remoteAddress ?? 'unknown';
 }
 
 const CORRELATION_RE = /^[A-Za-z0-9_-]{8,64}$/;
@@ -226,13 +243,7 @@ export function createHttpServer(deps: {
   }
 
   function clientIp(req: IncomingMessage): string {
-    if (options.publicStatus?.trustProxy) {
-      const xff = req.headers['x-forwarded-for'];
-      // The rightmost entry is the one our trusted proxy appended; earlier ones are client-supplied.
-      const last = (Array.isArray(xff) ? xff.at(-1) : xff)?.split(',').at(-1)?.trim();
-      if (last && last.length <= 64) return last;
-    }
-    return req.socket.remoteAddress ?? 'unknown';
+    return clientIpOf(req, options.publicStatus?.trustProxy ?? false);
   }
 
   async function handlePublicStatus(req: IncomingMessage, res: ServerResponse, url: URL) {
@@ -273,6 +284,8 @@ export function createHttpServer(deps: {
       if (options.whatsapp && route === options.whatsapp.path) return handleWhatsApp(req, res, url);
       if (options.elevenlabs && route === ELEVENLABS_WEBHOOK_ROUTE) return handleElevenLabs(req, res);
       if (options.publicStatus && route === PUBLIC_STATUS_ROUTE) return handlePublicStatus(req, res, url);
+      if (options.analyticsRelay && route === ANALYTICS_RELAY_ROUTE)
+        return options.analyticsRelay.handle(req, res);
       if (portal && (route === '/cuenta' || route.startsWith('/cuenta/'))) return portal(req, res, url);
       // Only the portal origin: api.oliveratech.com/ must stay 404. GET/HEAD only.
       if (portal && route === '/' && (req.method === 'GET' || req.method === 'HEAD') && isPortalHost(req)) {

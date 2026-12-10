@@ -13,6 +13,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   transfer differently from a new sale. Without it an entry applies to both (no change for existing tables).
   `get_prices` takes an optional `operation` (default `new`), and `create_quote` prices the order's
   `operation`. Before this, a renewal was always quoted at the new-sale price.
+- Public analytics relay for the landing: `POST /public/analytics/event` (+ `OPTIONS` preflight) validates
+  anonymous browser events (exact origin allow-list, allow-listed event names and property keys, `anon-…`
+  ids, PII-looking values dropped, body cap, per-IP rate limit) and forwards them to PostHog EU
+  server-side, fire-and-forget, so the PostHog key never reaches the browser. No IP or request headers are
+  forwarded or logged; no cookies. New `ANALYTICS_RELAY_ENABLED` (default `true`; active only with
+  `POSTHOG_API_KEY` + `POSTHOG_HOST`), `ANALYTICS_RELAY_ORIGINS`, `ANALYTICS_RELAY_RATE_PER_MINUTE`,
+  `ANALYTICS_RELAY_MAX_BODY_BYTES`. The boot `listening` log reports `analyticsRelay`.
 
 ### Fixed
 
