@@ -7,6 +7,14 @@ import type { Logger } from '../observability/logger.js';
 import type { DocumentStorage, EmailSender, GoogleOidcClient } from '../ports/accounts.js';
 import type { ChannelGateway } from '../ports/misc.js';
 import type { PaymentProvider } from '../ports/payments.js';
+import type {
+  FinanceWebhookSender,
+  InvoiceEnqueuer,
+  LicenseActiveWhatsAppHook,
+  ResellerClubClient,
+} from '../ports/resellerclub.js';
+import type { BusinessCalendar } from '../domain/business-calendar.js';
+import type { RcCostTable } from '../domain/rc-balance.js';
 import type { Repos, TransactionRunner } from '../ports/repositories.js';
 import type { ElevenLabsAccount, PostCallWebhookVerifier } from '../ports/web-agent.js';
 import { type AnalyticsEmitter, disabledAnalytics } from './analytics.js';
@@ -113,6 +121,32 @@ export const DEFAULT_ACCOUNT_SETTINGS: AccountSettings = {
   otpMinResponseMs: 400,
 };
 
+/**
+ * Wholesaler (ResellerClub) balance gate (docs/resellerclub-balance.md). Present only when
+ * OT_RC_ENABLED=true; absent/null keeps the previous behaviour exactly.
+ */
+export interface RcSettings {
+  client: ResellerClubClient;
+  /** Product type whose orders are gated (the RC-fulfilled product). */
+  productType: string;
+  /** SKU → USD minor per seat per month (OT_RC_COST_TABLE_JSON). */
+  costTable: RcCostTable;
+  marginPct: number;
+  maxOrderUsdMinor: number;
+  maxDayUsdMinor: number;
+  lowBalanceUsdMinor: number;
+  /** Minimum time between two low-balance alerts (12 h). */
+  lowBalanceAlertIntervalMs: number;
+  calendar: BusinessCalendar;
+  /** Activation SLA after payment, in business hours (2). */
+  slaBusinessHours: number;
+  /** OT_FINANCE_ALERT_EMAIL; null → alert e-mails skipped (warn log). */
+  financeAlertEmail: string | null;
+  /** Signed finance webhook; null → skipped. */
+  webhook: FinanceWebhookSender | null;
+  whatsappHook: LicenseActiveWhatsAppHook;
+}
+
 /** Everything application services need. Built once by the composition root (src/app.ts). */
 export interface AppContext {
   repos: Repos;
@@ -134,6 +168,10 @@ export interface AppContext {
   web?: WebAgentSettings;
   /** Customer accounts; absent = defaults (portal disabled, e-mail and storage not configured). */
   accounts?: AccountSettings;
+  /** Wholesaler balance gate; absent/null = disabled (OT_RC_ENABLED=false). */
+  rc?: RcSettings | null;
+  /** Tax-invoice hook called once per verified payment; absent = no-op. */
+  invoices?: InvoiceEnqueuer;
 }
 
 export function accountsOf(ctx: AppContext): AccountSettings {

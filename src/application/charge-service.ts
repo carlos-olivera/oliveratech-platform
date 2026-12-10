@@ -7,6 +7,7 @@ import type { Repos } from '../ports/repositories.js';
 import { analyticsOf, type AppContext, createBoardTask } from './context.js';
 import { isOrderPaid, loadOrder, transitionOrder } from './orders.js';
 import { sameRefs } from './quote-service.js';
+import type { RcBalanceService } from './rc-balance-service.js';
 
 /**
  * Idempotency key for the provider's `Idempotency-Key` header (8–64 chars). Derived only from the
@@ -45,6 +46,8 @@ export class ChargeService {
   constructor(
     private readonly ctx: AppContext,
     private readonly opts: ChargeServiceOptions = { inProgressRetries: 3, backoffMs: 500 },
+    /** Wholesaler balance gate (OT_RC_ENABLED=true); null keeps the ungated behaviour. */
+    private readonly rc: RcBalanceService | null = null,
   ) {}
 
   private async escalate(tx: Repos, order: Order, reason: string, refs: Record<string, string>) {
@@ -117,6 +120,8 @@ export class ChargeService {
         'Customer must accept the disclosed policies (accept_quote_terms) before charging',
       );
     }
+    // Pending-balance orders: no QR before the customer accepted the activation notice.
+    if (this.rc?.appliesTo(order.productType)) await this.rc.assertChargeable(order);
 
     // Provider limits are checked BEFORE issuing a QR. Unreadable limits → fail closed.
     let limits: ProviderLimits;
@@ -334,6 +339,7 @@ export class ChargeService {
       return (await tx.charges.get(charge.id)) as Charge;
     });
     this.decrementCachedWindow(charge.amountMinor);
+    if (this.rc?.appliesTo(order.productType)) await this.rc.onChargeIssued(order.id, updated.expiresAt);
     analyticsOf(this.ctx).emit('charge_issued', order.leadId, {
       product_type: order.productType,
       provider: charge.provider,
@@ -341,6 +347,13 @@ export class ChargeService {
       currency: charge.currency,
     });
     return { status: 'charge_issued', charge: updated, reused: false };
+  }
+
+  /** Wholesaler gate view (mode, notice, acceptance, SLA); empty when the order is not gated. */
+  private async fulfillmentView(order: Order) {
+    if (!this.rc?.appliesTo(order.productType)) return {};
+    const view = this.rc.present(await this.rc.getGate(order.id));
+    return view ? { fulfillment: view } : {};
   }
 
   /** Keep the cached rolling-window allowance honest between limit refreshes. */
@@ -397,6 +410,7 @@ export class ChargeService {
       charge: charge ? presentCharge(charge) : null,
       terms_accepted: order.acceptedPolicies !== null,
       provisioning_data_confirmed: order.confirmation !== null,
+      ...(await this.fulfillmentView(order)),
       ...(providerStatus ? { provider_poll: providerStatus } : {}),
     };
   }

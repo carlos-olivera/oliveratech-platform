@@ -382,6 +382,8 @@ describe('role web_attention (deny by default)', () => {
       'create_quote',
       'get_quote',
       'accept_quote_terms',
+      // Wholesaler balance gate: records the customer's acceptance of the pending-balance notice before the QR.
+      'accept_activation_notice',
       'issue_charge',
       'confirm_provisioning_data',
       // Customer-scoped account tools (only work in a conversation opened from "Mi cuenta").

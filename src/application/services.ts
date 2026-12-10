@@ -15,6 +15,8 @@ import { MessagingService } from './messaging-service.js';
 import { PaymentEventService } from './payment-event-service.js';
 import { PrivacyService } from './privacy-service.js';
 import { QuoteService } from './quote-service.js';
+import { RcBalanceService } from './rc-balance-service.js';
+import { RcReleaseService } from './rc-release-service.js';
 import { RenewalReminderService } from './renewal-reminder-service.js';
 import type { PaymentEventVerifier } from '../ports/payments.js';
 import { WebConversationService } from './web-conversation-service.js';
@@ -42,6 +44,9 @@ export interface Services {
   accounts: AccountService;
   customerAuth: CustomerAuthService;
   renewalReminders: RenewalReminderService;
+  /** Wholesaler (ResellerClub) balance gate and its release/SLA/reconcile service; null when OT_RC_ENABLED=false. */
+  rc: RcBalanceService | null;
+  rcRelease: RcReleaseService | null;
 }
 
 export function createServices(
@@ -50,17 +55,22 @@ export function createServices(
   chargeOpts?: ChargeServiceOptions,
 ): Services {
   const crm = new CrmService(ctx);
+  const rc = ctx.rc ? new RcBalanceService(ctx, ctx.rc) : null;
   // The account service is built below; activation reaches it through this late-bound hook.
   let accounts: AccountService | null = null;
-  const fulfillment = new FulfillmentService(ctx, async (orderId) => {
-    await accounts?.onOrderActive(orderId);
-  });
+  const fulfillment = new FulfillmentService(
+    ctx,
+    async (orderId) => {
+      await accounts?.onOrderActive(orderId);
+    },
+    rc,
+  );
   const waOutbound = ctx.whatsapp ? new WhatsAppOutbound(ctx, ctx.whatsapp) : null;
   const messaging = new MessagingService(ctx, crm, waOutbound);
-  const quotes = new QuoteService(ctx);
-  const charges = new ChargeService(ctx, chargeOpts);
+  const quotes = new QuoteService(ctx, rc);
+  const charges = new ChargeService(ctx, chargeOpts, rc);
   const handoffs = new HandoffService(ctx);
-  accounts = new AccountService(ctx, quotes, charges, handoffs);
+  accounts = new AccountService(ctx, quotes, charges, handoffs, rc);
   return {
     ctx,
     crm,
@@ -68,7 +78,7 @@ export function createServices(
     charges,
     fulfillment,
     messaging,
-    paymentEvents: new PaymentEventService(ctx, verifier, fulfillment, messaging, accounts),
+    paymentEvents: new PaymentEventService(ctx, verifier, fulfillment, messaging, accounts, rc),
     finance: new FinanceService(ctx),
     board: new BoardService(ctx),
     privacy: new PrivacyService(ctx, crm, accounts),
@@ -85,5 +95,7 @@ export function createServices(
     accounts,
     customerAuth: new CustomerAuthService(ctx),
     renewalReminders: new RenewalReminderService(ctx, crm, messaging),
+    rc,
+    rcRelease: rc ? new RcReleaseService(ctx, rc, fulfillment) : null,
   };
 }

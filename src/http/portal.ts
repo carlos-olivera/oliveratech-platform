@@ -285,6 +285,7 @@ export function createPortalHandler(deps: { services: Services; logger: Logger }
         orderState: v.order.state,
         held: v.order.state === 'awaiting_human',
         termsAccepted: v.termsAccepted,
+        activationNotice: v.activationNotice,
         policies: v.policies.map((x) => ({
           title: x.title,
           version: x.ref.version,

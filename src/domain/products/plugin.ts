@@ -41,7 +41,13 @@ export interface ProvisioningRequest {
 }
 
 export type ProvisioningOutcome =
-  { status: 'succeeded'; externalRef: string } | { status: 'failed'; reason: string };
+  | {
+      status: 'succeeded';
+      externalRef: string;
+      /** Amount the wholesaler reported debiting (USD minor), when it reports one. */
+      vendorDebitUsdMinor?: number;
+    }
+  | { status: 'failed'; reason: string };
 
 export interface Provisioner {
   provision(req: ProvisioningRequest): Promise<ProvisioningOutcome>;

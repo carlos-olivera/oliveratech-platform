@@ -1,4 +1,5 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
+import { z } from 'zod';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { WEB_SID_RE } from '../application/web-conversation-service.js';
@@ -29,6 +30,25 @@ export interface HttpOptions {
   } | null;
   /** Public landing analytics relay (POST ANALYTICS_RELAY_ROUTE); null/absent = route does not exist. */
   analyticsRelay?: AnalyticsRelay | null;
+  /**
+   * Finance release of awaiting_balance orders (POST RC_RELEASE_ROUTE, Bearer OT_FINANCE_RELEASE_TOKEN).
+   * null/absent (token unset) or OT_RC_ENABLED=false = route does not exist (404).
+   */
+  rcRelease?: { token: string; ratePerMinute: number; trustProxy: boolean } | null;
+}
+
+export const RC_RELEASE_ROUTE = '/admin/rc/release-pending';
+const RC_RELEASE_MAX_BODY_BYTES = 1024;
+const rcReleaseBody = z.strictObject({
+  dry_run: z.boolean().optional(),
+  max_orders: z.number().int().min(1).max(200).optional(),
+});
+
+/** Constant-time Bearer check (sha256 of both sides, so lengths never leak through timing). */
+export function bearerMatches(header: string | undefined, token: string): boolean {
+  const m = /^Bearer ([\x21-\x7e]{1,512})$/.exec(header ?? '');
+  const digest = (v: string) => createHash('sha256').update(v, 'utf8').digest();
+  return timingSafeEqual(digest(m?.[1] ?? ''), digest(token)) && !!m;
 }
 
 export const ELEVENLABS_WEBHOOK_ROUTE = '/webhooks/elevenlabs/post-call';
@@ -107,6 +127,10 @@ export function createHttpServer(deps: {
   const { services, executor, authenticator, logger, options } = deps;
   const statusLimiter = options.publicStatus
     ? new RateLimiter(options.publicStatus.ratePerMinute, services.ctx.clock)
+    : null;
+  const rcReleaseCfg = options.rcRelease && services.rcRelease ? options.rcRelease : null;
+  const rcReleaseLimiter = rcReleaseCfg
+    ? new RateLimiter(rcReleaseCfg.ratePerMinute, services.ctx.clock)
     : null;
   // "Mi cuenta" exists only when the portal is enabled (otherwise /cuenta is a plain 404).
   const portal = services.ctx.accounts?.portalEnabled ? createPortalHandler({ services, logger }) : null;
@@ -274,6 +298,30 @@ export function createHttpServer(deps: {
     json(res, 200, await services.webConversations.status(sid), cors);
   }
 
+  async function handleRcRelease(req: IncomingMessage, res: ServerResponse) {
+    const release = services.rcRelease;
+    if (!rcReleaseCfg || !rcReleaseLimiter || !release) return json(res, 404, { error: 'not_found' });
+    if (req.method !== 'POST') return json(res, 405, { error: 'method_not_allowed' }, { allow: 'POST' });
+    // Rate limit before authentication: also brakes token guessing.
+    if (!rcReleaseLimiter.take(clientIpOf(req, rcReleaseCfg.trustProxy)))
+      return json(res, 429, { error: 'rate_limited' });
+    if (!bearerMatches(req.headers.authorization, rcReleaseCfg.token)) {
+      logger.warn('rc release refused', { outcome: 'unauthenticated' });
+      return json(res, 401, { error: 'unauthenticated' }, { 'www-authenticate': 'Bearer' });
+    }
+    let input: z.infer<typeof rcReleaseBody>;
+    try {
+      const raw = (await readRawBody(req, RC_RELEASE_MAX_BODY_BYTES)).toString('utf8').trim();
+      input = rcReleaseBody.parse(raw === '' ? {} : JSON.parse(raw));
+    } catch (e) {
+      return json(res, e instanceof BodyTooLarge ? 413 : 400, {
+        error: e instanceof BodyTooLarge ? 'payload_too_large' : 'invalid_body',
+      });
+    }
+    const r = await release.releasePending({ dryRun: input.dry_run, maxOrders: input.max_orders });
+    json(res, r.status === 'ok' ? 200 : 503, r);
+  }
+
   return createServer((req, res) => {
     const url = new URL(req.url ?? '/', 'http://localhost');
     const route = url.pathname;
@@ -286,6 +334,7 @@ export function createHttpServer(deps: {
       if (options.publicStatus && route === PUBLIC_STATUS_ROUTE) return handlePublicStatus(req, res, url);
       if (options.analyticsRelay && route === ANALYTICS_RELAY_ROUTE)
         return options.analyticsRelay.handle(req, res);
+      if (route === RC_RELEASE_ROUTE) return handleRcRelease(req, res);
       if (portal && (route === '/cuenta' || route.startsWith('/cuenta/'))) return portal(req, res, url);
       // Only the portal origin: api.oliveratech.com/ must stay 404. GET/HEAD only.
       if (portal && route === '/' && (req.method === 'GET' || req.method === 'HEAD') && isPortalHost(req)) {

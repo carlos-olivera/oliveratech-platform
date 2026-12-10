@@ -17,6 +17,7 @@ export const ORDER_STATE_LABELS_ES: Readonly<Record<OrderState, string>> = {
   active: 'activo',
   failed: 'con problema',
   awaiting_human: 'en revisión por una persona',
+  awaiting_balance: 'pagado, en espera de activación',
   expired: 'vencido',
   cancelled: 'cancelado',
 };
@@ -85,5 +86,58 @@ export function renewalReminderCopy(r: {
       'Ahí verás la cotización, las condiciones y el QR para pagar.\n\n' +
       'Si ya la renovaste, ignora este mensaje.',
     whatsappParams: [what, r.expiresOn, r.portalUrl],
+  };
+}
+
+// ---------------------------------------------------------------- wholesaler balance gate (ResellerClub)
+
+/** ETA phrases of the pending-balance notice (business calendar of docs/resellerclub-balance.md). */
+export const ACTIVATION_ETA_ES = {
+  within_business_hours: 'dentro de las 2 horas hábiles siguientes al pago',
+  next_business_day: 'el próximo día hábil antes de las 10:00',
+} as const;
+
+/**
+ * Notice the agent reads to the customer BEFORE the QR when the wholesaler balance does not cover the
+ * order right now (fulfillment_mode = pending_balance). Exact board-approved text; only the ETA phrase
+ * changes when the quote is made outside business hours.
+ */
+export function pendingBalanceNoticeEs(eta: keyof typeof ACTIVATION_ETA_ES): string {
+  return (
+    `Tu licencia se activa ${ACTIVATION_ETA_ES[eta]} (lunes a viernes y sábados hasta las 16:00). ` +
+    'Tu factura te llega hoy. ¿Querés continuar?'
+  );
+}
+
+/** Short order reference shown to customers (same as the QR description "Pedido …"). */
+export const customerOrderRef = (orderId: string): string => orderId.slice(-12);
+
+/** E-mail to the customer when a held activation was released (licence active). */
+export function licenseActiveEmailEs(r: {
+  orderId: string;
+  plan: string;
+  seats: number;
+  domain: string | null;
+}): { subject: string; text: string } {
+  const what = r.domain ? ` para ${r.domain}` : '';
+  return {
+    subject: 'Tu licencia ya está activa',
+    text:
+      `Hola:\n\nTu licencia ${r.plan} (${r.seats} ${r.seats === 1 ? 'usuario' : 'usuarios'})${what} ya está activa.\n` +
+      `Pedido: ${customerOrderRef(r.orderId)}.\n\n` +
+      'Si necesitás ayuda con la configuración, escribinos por nuestros canales de atención.',
+  };
+}
+
+/** E-mail to the customer when the promised activation time passed (delay notice + refund option). */
+export function activationDelayEmailEs(r: { orderId: string }): { subject: string; text: string } {
+  return {
+    subject: 'Tu licencia está demorando más de lo previsto',
+    text:
+      `Hola:\n\nTu pago del pedido ${customerOrderRef(r.orderId)} está confirmado, pero la activación de tu ` +
+      'licencia está tardando más de lo que te indicamos. Estamos trabajando para activarla lo antes posible.\n\n' +
+      'Si preferís no esperar, podés pedir la devolución de tu pago escribiéndonos por nuestros canales de ' +
+      'atención: una persona del equipo lo gestiona.\n\n' +
+      'Disculpá las molestias.',
   };
 }

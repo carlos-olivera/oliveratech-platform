@@ -32,6 +32,7 @@ import type {
   RenewalReminder,
   Subscription,
 } from '../../domain/accounts.js';
+import type { RcLedgerEntry, RcOrderGate, RcReservation } from '../../domain/rc-balance.js';
 import type { Repos, TransactionRunner } from '../../ports/repositories.js';
 import type { Queryable } from './db.js';
 
@@ -206,6 +207,78 @@ const toWebConversation = (r: Row): WebConversationRecord => ({
 });
 
 /** La Paz calendar day of a timestamptz (fixed UTC−4, same rule as domain/time.ts). */
+const toGate = (r: Row): RcOrderGate => ({
+  orderId: r.order_id,
+  mode: r.mode,
+  costUsdMinor: num(r.cost_usd_minor),
+  requiredUsdMinor: num(r.required_usd_minor),
+  costSource: r.cost_source,
+  eta: r.eta,
+  noticeAcceptedAt: dn(r.notice_accepted_at),
+  paidAt: dn(r.paid_at),
+  slaDueAt: dn(r.sla_due_at),
+  awaitingSince: dn(r.awaiting_since),
+  slaBreachedAt: dn(r.sla_breached_at),
+  activatedAt: dn(r.activated_at),
+  releasedAt: dn(r.released_at),
+  createdAt: d(r.created_at),
+  updatedAt: d(r.updated_at),
+});
+
+const toReservation = (r: Row): RcReservation => ({
+  id: r.id,
+  orderId: r.order_id,
+  amountUsdMinor: num(r.amount_usd_minor),
+  status: r.status,
+  expiresAt: dn(r.expires_at),
+  createdAt: d(r.created_at),
+  updatedAt: d(r.updated_at),
+});
+
+const nn = (v: unknown): number | null => (v === null || v === undefined ? null : num(v));
+const toRcLedger = (r: Row): RcLedgerEntry => ({
+  id: r.id,
+  orderId: r.order_id,
+  kind: r.kind,
+  amountUsdMinor: num(r.amount_usd_minor),
+  rcOrderId: r.rc_order_id,
+  balanceBeforeUsdMinor: nn(r.balance_before_usd_minor),
+  balanceAfterUsdMinor: nn(r.balance_after_usd_minor),
+  detail: r.detail,
+  createdBy: r.created_by,
+  createdAt: d(r.created_at),
+});
+
+/** Gate columns that `updateGate` may set (allow-list; keys are never taken from input). */
+const GATE_PATCH_COLUMNS: Record<string, string> = {
+  noticeAcceptedAt: 'notice_accepted_at',
+  paidAt: 'paid_at',
+  slaDueAt: 'sla_due_at',
+  awaitingSince: 'awaiting_since',
+  activatedAt: 'activated_at',
+  releasedAt: 'released_at',
+  updatedAt: 'updated_at',
+};
+const RESERVATION_PATCH_COLUMNS: Record<string, string> = {
+  status: 'status',
+  expiresAt: 'expires_at',
+  amountUsdMinor: 'amount_usd_minor',
+  updatedAt: 'updated_at',
+};
+
+/** `SET a = $2, b = $3` for an allow-listed patch; params start after `offset`. */
+function setClause(patch: Record<string, unknown>, columns: Record<string, string>, offset: number) {
+  const sets: string[] = [];
+  const params: unknown[] = [];
+  for (const [k, v] of Object.entries(patch)) {
+    const col = columns[k];
+    if (!col || v === undefined) continue;
+    params.push(v);
+    sets.push(`${col} = $${offset + params.length}`);
+  }
+  return { sql: sets.join(', '), params };
+}
+
 const LA_PAZ_DAY_SQL = (col: string) => `to_char(timezone('America/La_Paz', ${col}), 'YYYY-MM-DD')`;
 
 function reviveConfirmation(v: any): Order['confirmation'] {
@@ -2213,6 +2286,182 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
         ),
       async deleteForSubscription(id) {
         await q('DELETE FROM renewal_reminders WHERE subscription_id = $1', [id]);
+      },
+    },
+    rc: {
+      async lockState() {
+        await q('SELECT id FROM rc_balance_state WHERE id = 1 FOR UPDATE');
+      },
+      async insertGate(g) {
+        await q(
+          `INSERT INTO rc_order_gates (order_id, mode, cost_usd_minor, required_usd_minor, cost_source, eta, notice_accepted_at,
+             paid_at, sla_due_at, awaiting_since, sla_breached_at, activated_at, released_at, created_at, updated_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
+          [
+            g.orderId,
+            g.mode,
+            g.costUsdMinor,
+            g.requiredUsdMinor,
+            g.costSource,
+            g.eta,
+            g.noticeAcceptedAt,
+            g.paidAt,
+            g.slaDueAt,
+            g.awaitingSince,
+            g.slaBreachedAt,
+            g.activatedAt,
+            g.releasedAt,
+            g.createdAt,
+            g.updatedAt,
+          ],
+        );
+      },
+      getGate: (id) => one('SELECT * FROM rc_order_gates WHERE order_id = $1', [id], toGate),
+      async updateGate(id, patch) {
+        const set = setClause(patch, GATE_PATCH_COLUMNS, 1);
+        if (set.params.length === 0) return;
+        await q(`UPDATE rc_order_gates SET ${set.sql} WHERE order_id = $1`, [id, ...set.params]);
+      },
+      async markSlaBreached(id, at) {
+        const r = await q(
+          'UPDATE rc_order_gates SET sla_breached_at = $2, updated_at = $2 WHERE order_id = $1 AND sla_breached_at IS NULL',
+          [id, at],
+        );
+        return r.rowCount === 1;
+      },
+      async sumRequiredCreatedBetween(from, to) {
+        const r = await q(
+          `SELECT COALESCE(SUM(required_usd_minor), 0) AS s FROM rc_order_gates
+           WHERE released_at IS NULL AND created_at >= $1 AND created_at < $2`,
+          [from, to],
+        );
+        return num(r.rows[0]?.s ?? 0);
+      },
+      listAwaitingBalance: (limit, opts = {}) =>
+        many(
+          `SELECT g.* FROM rc_order_gates g JOIN orders o ON o.id = g.order_id
+           WHERE o.state = 'awaiting_balance'
+           ORDER BY g.paid_at ASC NULLS LAST, g.created_at, g.order_id
+           LIMIT $1${opts.lock ? ' FOR UPDATE OF o SKIP LOCKED' : ''}`,
+          [limit],
+          toGate,
+        ),
+      listSlaBreached: (now, limit) =>
+        many(
+          `SELECT g.* FROM rc_order_gates g JOIN orders o ON o.id = g.order_id
+           WHERE o.state = 'awaiting_balance' AND g.sla_due_at IS NOT NULL AND g.sla_due_at <= $1
+             AND g.sla_breached_at IS NULL
+           ORDER BY g.sla_due_at, g.order_id LIMIT $2`,
+          [now, limit],
+          toGate,
+        ),
+      listLapsedPending: (limit) =>
+        many(
+          `SELECT g.* FROM rc_order_gates g JOIN orders o ON o.id = g.order_id
+           WHERE g.mode = 'pending_balance' AND g.released_at IS NULL AND g.paid_at IS NULL
+             AND o.state IN ('expired','cancelled')
+           ORDER BY g.created_at LIMIT $1`,
+          [limit],
+          toGate,
+        ),
+      async insertReservation(r) {
+        await q(
+          `INSERT INTO rc_reservations (id, order_id, amount_usd_minor, status, expires_at, created_at, updated_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+          [r.id, r.orderId, r.amountUsdMinor, r.status, r.expiresAt, r.createdAt, r.updatedAt],
+        );
+      },
+      getReservation: (id) => one('SELECT * FROM rc_reservations WHERE order_id = $1', [id], toReservation),
+      async updateReservation(id, patch, onlyIf = ['active']) {
+        const set = setClause(patch, RESERVATION_PATCH_COLUMNS, 2);
+        if (set.params.length === 0) return false;
+        const r = await q(
+          `UPDATE rc_reservations SET ${set.sql} WHERE order_id = $1 AND status = ANY($2::text[])`,
+          [id, [...onlyIf], ...set.params],
+        );
+        return r.rowCount === 1;
+      },
+      async sumActiveReservations(at, exclude = null) {
+        const r = await q(
+          `SELECT COALESCE(SUM(amount_usd_minor), 0) AS s FROM rc_reservations
+           WHERE status = 'active' AND (expires_at IS NULL OR expires_at > $1)
+             AND ($2::text IS NULL OR order_id <> $2)`,
+          [at, exclude],
+        );
+        return num(r.rows[0]?.s ?? 0);
+      },
+      expireDue: (at) =>
+        many(
+          `UPDATE rc_reservations SET status = 'expired', updated_at = $1
+           WHERE status = 'active' AND expires_at IS NOT NULL AND expires_at <= $1 RETURNING *`,
+          [at],
+          toReservation,
+        ),
+      reservationTotals: async () =>
+        (
+          await q(
+            `SELECT status, COUNT(*) AS n, COALESCE(SUM(amount_usd_minor), 0) AS s
+             FROM rc_reservations GROUP BY status ORDER BY status`,
+          )
+        ).rows.map((r) => ({ status: r.status, count: num(r.n), sumUsdMinor: num(r.s) })),
+      async awaitingBalanceTotals() {
+        const r = await q(
+          `SELECT COUNT(*) AS n, COALESCE(SUM(g.required_usd_minor), 0) AS s
+           FROM rc_order_gates g JOIN orders o ON o.id = g.order_id WHERE o.state = 'awaiting_balance'`,
+        );
+        return { count: num(r.rows[0]?.n ?? 0), sumRequiredUsdMinor: num(r.rows[0]?.s ?? 0) };
+      },
+      async claimAlert(kind, at, minIntervalMs) {
+        const r = await q(
+          `INSERT INTO rc_alert_state (kind, last_sent_at) VALUES ($1, $2)
+           ON CONFLICT (kind) DO UPDATE SET last_sent_at = EXCLUDED.last_sent_at
+             WHERE rc_alert_state.last_sent_at <= $3
+           RETURNING kind`,
+          [kind, at, new Date(at.getTime() - minIntervalMs)],
+        );
+        return r.rowCount === 1;
+      },
+      appendLedger: async (e, at) => {
+        if (!Number.isSafeInteger(e.amountUsdMinor))
+          throw new DomainError('invalid_input', 'RC ledger amount must be integer');
+        const r = await q(
+          `INSERT INTO rc_ledger (id, order_id, kind, amount_usd_minor, rc_order_id, balance_before_usd_minor,
+             balance_after_usd_minor, detail, created_by, created_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
+          [
+            e.id,
+            e.orderId,
+            e.kind,
+            e.amountUsdMinor,
+            e.rcOrderId,
+            e.balanceBeforeUsdMinor,
+            e.balanceAfterUsdMinor,
+            e.detail,
+            e.createdBy,
+            at,
+          ],
+        );
+        return toRcLedger(r.rows[0] as Row);
+      },
+      async hasLedgerEntry(id, kind) {
+        const r = await q('SELECT 1 FROM rc_ledger WHERE order_id = $1 AND kind = $2 LIMIT 1', [id, kind]);
+        return (r.rowCount ?? 0) > 0;
+      },
+      listLedgerForOrder: (id) =>
+        many('SELECT * FROM rc_ledger WHERE order_id = $1 ORDER BY seq', [id], toRcLedger),
+      ledgerTotals: async () =>
+        (
+          await q(
+            `SELECT kind, COUNT(*) AS n, COALESCE(SUM(amount_usd_minor), 0) AS s FROM rc_ledger GROUP BY kind ORDER BY kind`,
+          )
+        ).rows.map((r) => ({ kind: r.kind, count: num(r.n), sumUsdMinor: num(r.s) })),
+      async sumLedgerBetween(kind, from, to) {
+        const r = await q(
+          `SELECT COALESCE(SUM(amount_usd_minor), 0) AS s FROM rc_ledger
+           WHERE kind = $1 AND created_at >= $2 AND created_at < $3`,
+          [kind, from, to],
+        );
+        return num(r.rows[0]?.s ?? 0);
       },
     },
   };
