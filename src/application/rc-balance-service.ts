@@ -738,10 +738,16 @@ export class RcBalanceService {
 
   // ---------------------------------------------------------------- customer data for notices
 
-  /** Razón social of the order's customer (billing legal name), if recorded. */
+  /**
+   * Razón social for finance notices: the order's billing identity (recorded before the QR; null when the
+   * customer chose "sin factura"), else the customer's billing legal name; null when unknown or erased.
+   */
   async billingNameOf(order: Order): Promise<string | null> {
     const customer = await this.ctx.repos.customers.getByLead(order.leadId);
-    return customer && !customer.erasedAt ? customer.legalName : null;
+    if (customer?.erasedAt) return null;
+    const identity = await this.ctx.repos.billingIdentities.get(order.id);
+    if (identity) return identity.legalName;
+    return customer?.legalName ?? null;
   }
 
   /** The customer's e-mail on file: account contacts (verified first), the confirmed admin e-mail, the lead. */

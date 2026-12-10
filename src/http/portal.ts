@@ -94,6 +94,26 @@ function friendly(code: string): { status: number; text: string } {
     case 'price_not_configured':
     case 'policy_not_available':
       return { status: 409, text: 'No podemos cotizar esta renovación en línea. Solicita ayuda al equipo.' };
+    case 'datos_facturacion_faltantes':
+      return {
+        status: 400,
+        text: 'Completa los datos de facturación: NIT o CI y razón social (o déjalos ambos en blanco: entonces no emitimos factura).',
+      };
+    case 'datos_facturacion_incompletos':
+      return {
+        status: 400,
+        text: 'Indica NIT o CI y también la razón social, o deja ambos en blanco. Si no nos das NIT y razón social, no emitimos factura.',
+      };
+    case 'datos_facturacion_invalidos':
+      return {
+        status: 400,
+        text: 'Revisa los datos de facturación (tipo y número de documento, razón social y correo).',
+      };
+    case 'datos_facturacion_nit_invalido':
+      return {
+        status: 400,
+        text: 'El NIT no figura como válido en el padrón del SIN. Revísalo o pide ayuda al equipo.',
+      };
     case 'invalid_input':
       return {
         status: 400,
@@ -246,6 +266,7 @@ export function createPortalHandler(deps: { services: Services; logger: Logger }
             terms: accounts.allowedTerms(s.productType, s.productSku),
           })),
         invoices: ov.invoices,
+        sinFacturaOrderIds: ov.sinFacturaOrderIds,
         contacts: ov.contacts,
         cases: ov.cases.map((c) => ({
           id: c.id,
@@ -285,6 +306,7 @@ export function createPortalHandler(deps: { services: Services; logger: Logger }
         orderState: v.order.state,
         held: v.order.state === 'awaiting_human',
         termsAccepted: v.termsAccepted,
+        billing: v.billing,
         activationNotice: v.activationNotice,
         policies: v.policies.map((x) => ({
           title: x.title,
@@ -541,7 +563,28 @@ export function createPortalHandler(deps: { services: Services; logger: Logger }
       if (!form) return;
       if (form.get('accept') !== 'yes')
         return renderQuote(res, p, quoteId, 'Para continuar debes aceptar las condiciones.', 400);
-      const r = await accounts.acceptAndCharge({ customerId: p.customer.id, quoteId });
+      const field = (k: string, max: number) => (form.get(k) ?? '').slice(0, max).trim() || null;
+      const docType = field('doc_type', 3);
+      // The billing fieldset was shown (with the "sin factura" notice): blank NIT/CI and razón social is
+      // then the customer's explicit choice of no invoice. Without the fieldset nothing is recorded here.
+      const billingForm = form.get('billing_form') === '1';
+      const r = await accounts.acceptAndCharge({
+        customerId: p.customer.id,
+        quoteId,
+        billing: billingForm
+          ? {
+              documentType:
+                docType && ['NIT', 'CI', 'CEX', 'PAS', 'OD'].includes(docType)
+                  ? (docType as 'NIT' | 'CI' | 'CEX' | 'PAS' | 'OD')
+                  : null,
+              documentNumber: field('doc_number', 30),
+              complement: field('complement', 5),
+              legalName: field('legal_name', 200),
+              invoiceEmail: field('invoice_email', 254),
+              invoiceRequested: !!(field('doc_number', 30) || field('legal_name', 200)),
+            }
+          : null,
+      });
       if (
         r.status === 'awaiting_human' ||
         r.status === 'awaiting_payment_confirmation' ||
@@ -556,6 +599,7 @@ export function createPortalHandler(deps: { services: Services; logger: Logger }
       const docId = docMatch[1] ?? '';
       if (method !== 'GET' || !DOC_ID_RE.test(docId))
         return html(res, 404, messagePage('No encontrado', 'No encontramos ese documento.'));
+      // Ownership first: another customer's id is a 404 (IDOR).
       const inv = await accounts.ownedDocument(p.customer.id, docId);
       if (inv.kind === 'receipt')
         return html(res, 200, receiptPage(await accounts.receiptView(p.customer.id, docId)));
@@ -569,7 +613,7 @@ export function createPortalHandler(deps: { services: Services; logger: Logger }
       res.writeHead(200, {
         ...headers({
           'content-type': 'application/pdf',
-          'content-disposition': `attachment; filename="factura-${(inv.siatNumber ?? 'documento').replace(/[^0-9]/g, '')}.pdf"`,
+          'content-disposition': `attachment; filename="factura-${(inv.siatNumber ?? 'documento').replace(/[^0-9]/g, '') || 'documento'}.pdf"`,
           'content-length': String(file.body.length),
         }),
       });

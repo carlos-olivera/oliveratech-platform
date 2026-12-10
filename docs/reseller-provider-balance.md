@@ -44,7 +44,7 @@ create_quote (workspace)
                                        (agent reads it; accept_activation_notice before issue_charge)
 issue_charge ── pending_balance without accepted notice ─► balance_notice_not_accepted (no QR)
 verified charge.paid (PaymentEventService)
-  │ invoice hook InvoiceEnqueuer.enqueueInvoice(orderId) — both paths, once, after commit
+  │ tax invoice enqueued IN the payment transaction (enqueueInvoiceInTx) — both paths, once per charge
   ├─ reserved: reservation pinned; after data confirmation:
   │     live balance − other reservations ≥ required ? ─► provisioning: rc_order_attempt row, RC add order
   │                                                         ├─ ok ─► active, reservation consumed, rc_debit
@@ -256,16 +256,27 @@ export function verify(secret, header, rawBody, nowSeconds = Math.floor(Date.now
 - Customer: "Tu licencia ya está activa" e-mail after a release. WhatsApp: `LicenseActiveWhatsAppHook` is a
   no-op (`TODO(whatsapp-license-active-template)`): outside the 24 h window it needs an approved Meta template.
 
-## 7. Invoicing hook
+## 7. Invoicing (SIAT, wired)
 
-`InvoiceEnqueuer.enqueueInvoice(orderId)` (src/ports/reseller-provider.ts) is called by `PaymentEventService`
-after the payment transaction committed, once per order that became `paid` (held for review included), in
-both the reserved and the pending-balance path — at payment confirmation, not at activation. Errors are
-logged and never affect the payment. The default adapter is `NoopInvoiceEnqueuer`; the invoicing branch
-provides the real one and wires it in `src/app.ts` (`ctx.invoices`). The existing `invoice_due` board task
-(written inside the payment transaction) is unchanged and coexists: until the real enqueuer exists it is the
-operative path; afterwards the invoicing integration resolves it (e.g. `pnpm board record-invoice`). The
-enqueuer must only enqueue (fast, idempotent by order id).
+Tax invoicing is not part of the gate: it is triggered at **payment confirmation**, never at activation, by
+the SIAT invoicing integration ([siat-invoicing.md](siat-invoicing.md)). `PaymentEventService` calls
+`enqueueInvoiceInTx` (src/application/invoice-enqueue.ts) inside the same transaction that records the
+verified payment, for every paid outcome — reserved (→ automatic activation), pending-balance (→
+`awaiting_balance`), held for review, paid in an unexpected state — before the gate pins the reservation.
+So both gate paths share one mechanism and the order's later fate (activation, `awaiting_balance`, finance
+release, a failed RC order) never creates or skips an invoice. After the commit the invoicing worker is
+kicked (`services.invoicing`).
+
+- Exactly once per charge: one `invoice_jobs` row (seq 0, unique per charge); a replayed or redelivered
+  `charge.paid` is already recorded in the ledger and enqueues nothing (tested, reserved and pending-balance).
+- Invoicing off (`INVOICING_ENABLED=false` or no provider/issuer): one human `invoice_due` task
+  (`payment_received_issue_tax_invoice`), as before.
+- "Sin factura" (the customer left NIT/CI and razón social blank): no job, no task, no e-mail to the
+  provider; reservation, activation, `awaiting_balance`, alerts and release continue unchanged. The finance
+  alert e-mail and webhook then carry `billing_name` null ("(pendiente)" in the e-mail): the razón social
+  comes from the order's billing identity, else the customer record.
+- The former placeholder port (`InvoiceEnqueuer`, no-op adapter, post-commit call) was removed when the
+  invoicing branch merged: a second, post-commit trigger would have been redundant.
 
 ## 8. Data (migration `008_rc_balance.sql`, additive)
 
@@ -401,7 +412,6 @@ fixed IP: `OT_RC_PROXY_URL=http://user:pass@host:3128` (secret).
   totals (the RC statement remains the source of truth).
 - The notice text says "sábados hasta las 16:00" verbatim even if `OT_BUSINESS_HOURS_SATURDAY` changes.
 - WhatsApp licence-active notice needs an approved Meta template (hook is a no-op).
-- The real `InvoiceEnqueuer` comes from the invoicing branch.
 - `manual_adjustment` ledger rows have no board command yet.
 
 ## 13. Caps and FX administration (DB-backed, audited)

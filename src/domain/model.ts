@@ -305,6 +305,8 @@ export interface OutboxMessage {
   contactId?: string | null;
   /** Subscription the message is about (renewal reminders; rendered from it at delivery). */
   subscriptionId?: string | null;
+  /** Invoice job whose fiscal documents this e-mail delivers (or whose void it announces). */
+  invoiceJobId?: string | null;
 }
 
 // ---------------------------------------------------------------- WhatsApp channel

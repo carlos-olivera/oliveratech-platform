@@ -7,6 +7,21 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+### Changed (reseller provider gate × SIAT invoicing — merge of #12)
+
+- **Tax invoicing wired in both gate paths.** The placeholder `InvoiceEnqueuer` port (no-op adapter, post-commit
+  call) is removed: the SIAT integration's `enqueueInvoiceInTx`, called in the verified-payment transaction, is
+  the single trigger — reserved (→ automatic activation) and pending-balance (→ `awaiting_balance`), held and
+  unexpected-state payments included; exactly one invoice job per charge (a replayed or redelivered webhook adds
+  none), a human `invoice_due` task when invoicing is off, nothing for "sin factura" (the gate flow, alerts and
+  release are unchanged). Never at activation or release.
+- The razón social of RC finance alerts/webhooks comes from the order's billing identity (null for "sin
+  factura"), else the customer record.
+- Portal quote page: billing identity, then the activation notice (pending balance), then one acceptance
+  checkbox and the QR.
+- Workspace SKUs `ws-plus`/`ws-enterprise` (from main) follow the 12-month-only term rule; migrations apply in
+  order 007 (SIAT) → 008 → 009 (no dependency between them).
+
 ### Changed (reseller provider money model, caps and FX — before the gate is released)
 
 - **RC account currency.** A live read-only call showed the RC wallet is in **BOB**, not USD. Every RC-side
@@ -70,14 +85,13 @@ cancelled`), counted as paid. Entering it sends a finance e-mail (`OT_FINANCE_AL
 - Low-balance alert (`OT_RC_LOW_BALANCE`, see "Changed" above) at most once
   per 12 h. Append-only `rc_ledger` (reservations, attempts, debits, failures, balance snapshots).
 - Ports/adapters: `ResellerProviderClient` (HTTP adapter with configurable base URL for the allow-listed egress IP;
-  fake for tests/dev), `WorkspaceWholesaler` on top of it, `FinanceWebhookSender`, `InvoiceEnqueuer` (called once
-  per verified payment after commit; no-op default, the `invoice_due` task stays), no-op WhatsApp licence hook.
+  fake for tests/dev), `WorkspaceWholesaler` on top of it, `FinanceWebhookSender`, no-op WhatsApp licence hook.
 - reseller provider calls egress through a forward proxy with a fixed IP: `OT_RC_PROXY_URL` (secret,
   `http://user:pass@host:3128`) is used only by the RC HTTP adapter through its own undici `ProxyAgent` dispatcher
   (new dependency `undici ~7.30.5`); no global dispatcher or `HTTP(S)_PROXY`. In production without it the app
   boots but RC calls fail closed (`rc_proxy_not_configured`, no direct call; orders stay pending/awaiting) and an
   `rc.proxy.missing` alert (e-mail, webhook, `escalation` board task) is raised at most once per 12 h.
-- Migration `008_rc_balance.sql` (additive; 007 is reserved by another branch — the runner already tolerates
+- Migration `008_rc_balance.sql` (additive, after 007 SIAT invoicing; the runner tolerates
   gaps, the unit test now requires unique increasing numbers instead of contiguous ones). Docs:
   [docs/reseller-provider-balance.md](docs/reseller-provider-balance.md).
 
@@ -100,6 +114,72 @@ cancelled`), counted as paid. Entering it sends a finance e-mail (`OT_FINANCE_AL
 - The sign-in code page now names the configured lifetime ("El código vence en 10 minutos", or "1 minuto").
 - `GET /` on the "Mi cuenta" origin (`ACCOUNT_PORTAL_ORIGIN`, e.g. cuenta.oliveratech.com) redirects to
   `/cuenta`. The API origin is unchanged (still 404).
+
+### Added (automatic SIAT invoicing at payment)
+
+- Invoices are requested from an authorized invoicing provider **by e-mail** and its PDF reply is received
+  through Resend Inbound. Everything is off by default (`INVOICING_ENABLED`, `INVOICING_PROVIDER=none`,
+  `INVOICE_INBOUND_ENABLED=false`).
+- Migration `007_siat_invoicing.sql` (on top of `006_invoice_billing_identity.sql`) (additive):
+  `billing_identities` (per order; `invoice_requested` false = "sin factura"), `invoice_jobs` (transactional outbox, one per paid charge, unique `OT-FAC`
+  reference, Message-IDs, SLA deadline, re-issues as new sequences), `fiscal_documents` (PDF `bytea`, sha256,
+  content check, append-only), `inbound_emails` (provider replies, metadata only), `email_webhook_events` (replay
+  protection), `invoice_smoke_jobs` (board smoke tests; `fiscal_documents.is_test`, `inbound_emails.smoke_job_id`),
+  SIAT columns on `invoices` (the 005 number/CUF check is widened for job + PDF rows), `outbox.invoice_job_id`.
+- Billing identity before the QR: MCP `get_billing_details` / `set_billing_details` (attention, web_attention,
+  sales; customer-scoped in Mi cuenta conversations); `99001` for unregistered foreign buyers, never
+  `99002/99003`; `issue_charge` refuses with `datos_facturacion_faltantes` until the choice is recorded; optional
+  NIT verification with a board-approved exception code; locked after the QR (opens a case). Mi cuenta renewal
+  form asks for it (prefilled from the customer record).
+- **"Sin factura" (owner rule): "Si no nos das NIT y razón social, no emitimos factura."** NIT/CI and razón
+  social are both optional; both blank with the explicit choice (`set_billing_details invoice_requested=false`,
+  or the portal billing fieldset submitted blank) records "sin factura": at payment `enqueueInvoice` returns
+  `not_requested` (no job, no `invoice_due` task, nothing sent), analytics `invoice_not_requested`, Mi cuenta
+  shows "Sin factura (no se proporcionó NIT ni razón social)", `get_order` returns `invoice_choice`, board
+  `invoice-jobs` lists such orders. Only one of the two → `datos_facturacion_incompletos`. Orders without any
+  billing identity keep the job / human task. Board `invoice-request-late` invoices a "sin factura" order
+  later after a human completes the identity. The `S/N` + `0` consumidor-final path (≤ Bs 1.000) was removed.
+- `InvoiceIssuanceService`: plain-text request e-mail (exact, golden-tested format; product code per SKU —
+  `GWS-START-ANUAL`, `GWS-STD-ANUAL`, `GWS-PLUS-ANUAL`, `GWS-ENT-ANUAL` for 12-month terms, overridable with
+  `INVOICE_PRODUCT_CODES_JSON`; amounts from the paid charge and quote snapshot that must reconcile to the
+  centavo; Bolivian amount format), sent at any hour to `INVOICE_PROVIDER_EMAIL` from `INVOICE_PROVIDER_FROM`
+  with our Message-ID and a Resend idempotency key, `SKIP LOCKED` leases and backoff; SLA counted in the
+  provider's business hours (`INVOICE_PROVIDER_BUSINESS_HOURS`, `_TIMEZONE`, `_HOLIDAYS`, `_SLA_MINUTES`) with one
+  `provider_sla_exceeded` task and no automatic resend; `needs_review` with reason-coded `invoice_due` tasks.
+- Trigger at confirmed payment, not activation: `enqueueInvoiceInTx` (used inside the payment transaction) and
+  `services.invoicing.enqueueInvoice(orderId)` (entry point for other flows, e.g. the wholesaler-balance flow) —
+  one code path, idempotent (`enqueued | already_enqueued | human_task | not_requested | already_invoiced |
+no_paid_charge`),
+  verified paid charge required, independent of fulfillment; held/late payments are invoiced too.
+- `InvoiceInboundService` and `POST /webhooks/email/resend`: Svix signature (±5 min, replay-safe, async), Resend
+  Inbound fetch with an SSRF-guarded, size-capped attachment download, sender allow-list plus DMARC or aligned DKIM,
+  matching
+  by Message-ID → subject → body, bounded PDF validation (magic, encryption, 5 MB, zip-bomb-safe content check for
+  the buyer document and issuer NIT; `INVOICE_PDF_REQUIRE_CONTENT_MATCH`), compare-and-set acceptance, duplicates
+  never delivered, bounce tasks. Delivery e-mail with the PDF (approval by default, `INVOICE_EMAIL_DIRECT_SEND`)
+  and the Mi cuenta PDF download. Analytics `invoice_issued`, `invoice_failed`; audit `invoice:<event>`.
+- Ports/adapters: `InvoicingProvider` (submit / requestVoid) with not-configured, e-mail and mock (refused in
+  production) adapters; `InboundEmailSource` (Resend Inbound client + memory fake); `SvixWebhookVerifier`;
+  `DocumentStorage.put` with a Postgres adapter; `EmailMessage` gains optional from override, reply-to, custom
+  headers and idempotency key (existing callers unchanged).
+- Workspace catalogue lists `ws-plus` (Business Plus seat) and `ws-enterprise` (Enterprise Plus seat); without a
+  price entry they stay non-quotable.
+- Board CLI: `invoice-jobs`, `invoice-run`, `invoice-retry`, `invoice-resend`, `invoice-void` (ANULACION e-mail
+  with the PDF, open case, 5th business day window), `invoice-void-confirm`, `invoice-reissue`,
+  `invoice-add-users`, `invoice-inbound`, `invoice-accept-inbound`, `invoice-nit-exception`, `invoice-health`,
+  `invoice-request-late`. Forbidden capabilities `invoice:issue`, `invoice:void`. Docs: `docs/siat-invoicing.md`.
+- Production smoke test without a charge: `pnpm board invoice-smoke-test --customer-email <addr>` sends a
+  `PRUEBA` request (subject `PRUEBA - …`, first line `PRUEBA: no emitir factura`, `TEST-SMOKE` × 1 at Bs 1,00,
+  buyer `PRUEBA`) to `INVOICE_PROVIDER_EMAIL` through the real e-mail adapter; the reply passes the same inbound
+  checks (content check skipped), the PDF is stored as a test and e-mailed only to the given address; no
+  invoices row, no order or customer change. `pnpm board invoice-smoke-status --job <id>`. Works with
+  `INVOICING_ENABLED=false`: `INVOICE_ISSUER_CONFIG_JSON` is now required only when `INVOICING_ENABLED=true`
+  (no longer for `INVOICING_PROVIDER=email`).
+
+### Changed
+
+- `record-invoice` refuses while an automatic invoice exists or a request waits for the provider within its SLA.
+- Erasure clears the invoice e-mail of billing identities (the fiscal record stays); export includes them.
 
 ### Added (customer accounts, passwordless auth, "Mi cuenta", renewal reminders)
 

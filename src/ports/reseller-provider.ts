@@ -65,14 +65,6 @@ export interface FinanceWebhookSender {
 }
 
 /**
- * Tax-invoice hook, called once per verified payment (after commit, never blocking). The default adapter
- * does nothing; the invoicing integration provides the real implementation (docs/reseller-provider-balance.md).
- */
-export interface InvoiceEnqueuer {
-  enqueueInvoice(orderId: string): Promise<void>;
-}
-
-/**
  * WhatsApp "licence active" notice after a held activation is released. Outside the 24 h service window it
  * needs an approved Meta utility template, which does not exist yet: the default adapter is a no-op.
  */

@@ -9,6 +9,7 @@ import {
   type Subscription,
 } from '../domain/accounts.js';
 import { orderStateLabelEs } from '../domain/customer-copy.js';
+import { SIN_FACTURA_LABEL_ES, SIN_FACTURA_NOTICE_ES } from '../domain/invoicing.js';
 import type { CaseCategory, CaseStatus, Channel } from '../domain/model.js';
 import { formatBoliviaDateTime } from '../domain/time.js';
 
@@ -198,6 +199,8 @@ export interface DashboardModel {
   accounts: Array<{ id: string; label: string }>;
   subscriptions: Array<{ s: Subscription; plan: string; terms: number[] }>;
   invoices: Invoice[];
+  /** Orders recorded "sin factura": no invoice is issued for them. */
+  sinFacturaOrderIds?: string[];
   contacts: CustomerContact[];
   cases: Array<{ id: string; category: CaseCategory; status: CaseStatus; createdAt: Date; summary: string }>;
   conversations: Array<{ id: string; channel: Channel; at: Date; summary: string | null }>;
@@ -217,6 +220,7 @@ function subscriptionCard(m: DashboardModel, x: { s: Subscription; plan: string;
     .map((t) => `<option value="${t}"${t === s.termMonths ? ' selected' : ''}>${esc(termLabel(t))}</option>`)
     .join('');
   const canRenew = s.status !== 'cancelled';
+  const sinFactura = (m.sinFacturaOrderIds ?? []).includes(s.lastRenewalOrderId ?? s.createdFromOrderId);
   return `<div class="card">
 <h3>${esc(s.domain ?? x.plan)}</h3>
 <dl>
@@ -226,7 +230,7 @@ function subscriptionCard(m: DashboardModel, x: { s: Subscription; plan: string;
 <dt>Vence</dt><dd>${esc(formatBoliviaDate(s.expiresAt))}</dd>
 <dt>Quedan</dt><dd class="${cls}">${esc(leftText)}</dd>
 <dt>Estado</dt><dd>${esc(status)}</dd>
-</dl>
+${sinFactura ? `<dt>Factura</dt><dd>${esc(SIN_FACTURA_LABEL_ES)}</dd>\n` : ''}</dl>
 <p class="muted">No se renueva automáticamente.</p>
 ${
   canRenew
@@ -276,7 +280,13 @@ export function dashboardPage(m: DashboardModel): string {
     ? `<ul class="plain">${m.invoices
         .map(
           (i) =>
-            `<li>${i.kind === 'invoice' ? `Factura N.º ${esc(i.siatNumber)}` : 'Comprobante de pago'} · ${esc(i.issuedOn)} · ${
+            `<li>${i.kind === 'invoice' ? (i.siatNumber ? `Factura N.º ${esc(i.siatNumber)}` : 'Factura') : 'Comprobante de pago'} · ${esc(i.issuedOn)}${
+              i.status === 'voided' ? ' · <span class="bad">anulada</span>' : ''
+            }${
+              i.kind === 'receipt' && (m.sinFacturaOrderIds ?? []).includes(i.orderId)
+                ? ` · <span class="muted">${esc(SIN_FACTURA_LABEL_ES)}</span>`
+                : ''
+            } · ${
               i.kind === 'receipt' || i.pdfRef
                 ? `<a href="${PORTAL_BASE}/documentos/${esc(i.id)}">${i.kind === 'invoice' ? 'Descargar PDF' : 'Ver comprobante'}</a>`
                 : '<span class="muted">documento aún no disponible</span>'
@@ -352,6 +362,19 @@ export interface QuotePageModel {
   orderState: string;
   held: boolean;
   termsAccepted: boolean;
+  /** Who the tax invoice is issued to (the customer's own data, prefilled). */
+  billing?: {
+    required: boolean;
+    current: {
+      documentType: string;
+      documentNumber: string;
+      complement: string | null;
+      legalName: string;
+      invoiceEmail: string | null;
+      /** False = recorded "sin factura" (NIT and razón social left blank). */
+      invoiceRequested: boolean;
+    } | null;
+  };
   policies: Array<{ title: string; version: number; content: string | null; current: boolean }>;
   /** Wholesaler pending-balance notice (exact text), accepted with the same checkbox; null otherwise. */
   activationNotice?: string | null;
@@ -368,6 +391,44 @@ export interface QuotePageModel {
 
 /** Only https or data:image URLs are rendered (CSP img-src allows exactly these). */
 const safeUrl = (u: string | null) => (u && /^https:\/\/[^\s"'<>]+$/.test(u) ? u : null);
+
+const DOC_TYPES_ES: Array<[string, string]> = [
+  ['NIT', 'NIT'],
+  ['CI', 'Cédula de identidad (CI)'],
+  ['CEX', 'Cédula de extranjero'],
+  ['PAS', 'Pasaporte'],
+  ['OD', 'Otro documento'],
+];
+
+/**
+ * Factura: NIT o CI y razón social (prefilled with the customer's own data). Both optional: left blank,
+ * no invoice is issued ("sin factura"); the hidden `billing_form` marks that the customer saw this choice.
+ */
+function billingFields(m: QuotePageModel): string {
+  const b = m.billing;
+  if (!b) return '';
+  const c = b.current;
+  const type = c?.documentType ?? 'NIT';
+  return `<fieldset class="card"><legend><strong>Datos para la factura</strong></legend>
+<input type="hidden" name="billing_form" value="1">
+<p class="muted">¿A nombre de quién emitimos la factura? Te la enviamos por correo (PDF) después de confirmado el pago.</p>
+<p class="muted">${esc(SIN_FACTURA_NOTICE_ES)} Puedes dejar NIT y razón social en blanco.</p>${
+    c && !c.invoiceRequested ? `\n<p class="notice">${esc(SIN_FACTURA_LABEL_ES)}.</p>` : ''
+  }
+<label for="doc_type">Tipo de documento</label>
+<select id="doc_type" name="doc_type">${DOC_TYPES_ES.map(
+    ([v, l]) => `<option value="${v}"${v === type ? ' selected' : ''}>${esc(l)}</option>`,
+  ).join('')}</select>
+<label for="doc_number">Número de documento</label>
+<input id="doc_number" name="doc_number" maxlength="30" autocomplete="off" value="${esc(c?.documentNumber ?? '')}">
+<label for="complement">Complemento del CI (si tiene)</label>
+<input id="complement" name="complement" maxlength="5" autocomplete="off" value="${esc(c?.complement ?? '')}">
+<label for="legal_name">Razón social o nombre</label>
+<input id="legal_name" name="legal_name" maxlength="200" autocomplete="organization" value="${esc(c?.legalName ?? '')}">
+<label for="invoice_email">Correo para la factura (opcional)</label>
+<input id="invoice_email" name="invoice_email" type="email" maxlength="254" autocomplete="email" value="${esc(c?.invoiceEmail ?? '')}">
+</fieldset>`;
+}
 
 export function quotePage(m: QuotePageModel): string {
   const facts = `<dl>
@@ -406,9 +467,10 @@ ${m.policies
       `<h4>${esc(p.title)} (versión ${esc(p.version)})</h4><div class="terms" tabindex="0" role="region" aria-label="${esc(p.title)}">${esc(p.content)}</div>`,
   )
   .join('')}
-${m.activationNotice ? `<h3>Activación</h3><p class="notice">${esc(m.activationNotice)}</p>` : ''}
 <form method="post" action="${PORTAL_BASE}/cotizacion/${esc(m.quoteId)}/aceptar">
 ${csrfField(m.csrf)}
+${billingFields(m)}
+${m.activationNotice ? `<h3>Activación</h3><p class="notice">${esc(m.activationNotice)}</p>` : ''}
 <label class="check"><input type="checkbox" name="accept" value="yes" required> ${
           m.activationNotice
             ? 'He leído y acepto estas condiciones y el plazo de activación.'
