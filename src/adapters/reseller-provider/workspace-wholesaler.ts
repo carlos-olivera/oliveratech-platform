@@ -33,7 +33,7 @@ export class ResellerProviderWorkspaceWholesaler implements WorkspaceWholesaler 
     return {
       ok: true as const,
       subscriptionRef: r.rcOrderId,
-      ...(r.debitUsdMinor !== undefined ? { vendorDebitUsdMinor: r.debitUsdMinor } : {}),
+      ...(r.debitMinor !== undefined ? { vendorDebitMinor: r.debitMinor } : {}),
     };
   }
 }

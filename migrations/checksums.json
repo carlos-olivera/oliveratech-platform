@@ -6,5 +6,6 @@
   "004_handoff_voice.sql": "4de6e76d03f835131713f0fd8e7d6ffbf9f7354dc5df800dd1d57387702e1930",
   "005_customer_accounts.sql": "5ebaf25d58463824a2528165f612b5272f3caa30b9dbc12dac7007ebde53139a",
   "006_invoice_billing_identity.sql": "bde958d38ea43c17b38180758d8c64ce541aa6ad26fd764efb5051047e551e8f",
-  "008_rc_balance.sql": "42ec84939ebe7476554e85db502da0b540d472539dbdef37ecc2490ee1f0908f"
+  "008_rc_balance.sql": "bd73e6442070bb1a51d3ddded63e4da1d086acee2514e92de84d5d38672378de",
+  "009_rc_limits.sql": "9d2effc1543be3508f469570c18a365acae74dc63611a2da6a8f7f19a041200b"
 }

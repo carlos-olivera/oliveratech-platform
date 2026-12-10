@@ -1,6 +1,7 @@
 import { activationDelayEmailEs, licenseActiveEmailEs } from '../domain/customer-copy.js';
 import type { Order } from '../domain/model.js';
-import { usd } from '../domain/rc-balance.js';
+import { dec } from '../domain/rc-balance.js';
+import { rateToString } from '../domain/rc-limits.js';
 import { boliviaDay, boliviaDayRange } from '../domain/time.js';
 import { accountsOf, type AppContext, createBoardTask } from './context.js';
 import type { FulfillmentService } from './fulfillment-service.js';
@@ -15,17 +16,19 @@ const SCAN_LIMIT = 200;
 export interface ReleaseResult {
   status: 'ok' | 'rc_unavailable';
   dry_run: boolean;
+  /** Currency of every amount below (the RC account currency, e.g. BOB). */
+  currency: string;
   /** Refs only (order ids), never customer data. */
-  activated: Array<{ ref: string; required_usd: string; rc_order_id: string | null }>;
+  activated: Array<{ ref: string; required: string; rc_order_id: string | null }>;
   /** Claimed but the RC order failed (board task created; humans check RC before any retry). */
   failed: Array<{ ref: string; reason: string }>;
   /** Moved to human review (over the per-order cap, or an RC order was already attempted). */
   held: Array<{ ref: string; reason: string }>;
   /** Still awaiting balance, FIFO; `blocked` when something other than the balance stops them. */
-  remaining: Array<{ ref: string; required_usd: string; blocked?: 'data_not_confirmed' | 'day_cap' }>;
-  balance_usd: string | null;
-  available_usd: string | null;
-  shortfall_usd: string;
+  remaining: Array<{ ref: string; required: string; blocked?: 'data_not_confirmed' | 'day_cap' }>;
+  balance: string | null;
+  available: string | null;
+  shortfall: string;
   sla: { notified: string[] };
 }
 
@@ -46,20 +49,22 @@ export class RcReleaseService {
   async releasePending(opts: { dryRun?: boolean; maxOrders?: number } = {}): Promise<ReleaseResult> {
     const dryRun = opts.dryRun ?? false;
     const maxOrders = Math.max(1, Math.min(opts.maxOrders ?? 50, SCAN_LIMIT));
-    const s = this.rc.settings;
+    const currency = this.rc.currency;
+    const caps = (await this.rc.limits.effective()).caps;
     const empty = { activated: [], failed: [], held: [] };
     const balance = await this.rc.readBalance();
     if (balance === null) {
       const waiting = await this.ctx.repos.rc.listAwaitingBalance(SCAN_LIMIT);
-      const total = waiting.reduce((n, g) => n + g.requiredUsdMinor, 0);
+      const total = waiting.reduce((n, g) => n + g.requiredMinor, 0);
       return {
         status: 'rc_unavailable',
         dry_run: dryRun,
+        currency,
         ...empty,
-        remaining: waiting.map((g) => ({ ref: g.orderId, required_usd: usd(g.requiredUsdMinor) })),
-        balance_usd: null,
-        available_usd: null,
-        shortfall_usd: usd(total),
+        remaining: waiting.map((g) => ({ ref: g.orderId, required: dec(g.requiredMinor) })),
+        balance: null,
+        available: null,
+        shortfall: dec(total),
         sla: { notified: [] },
       };
     }
@@ -71,62 +76,65 @@ export class RcReleaseService {
         await this.rc.sweepIn(tx, now);
         const reserved = await tx.rc.sumActiveReservations(now);
         const day = boliviaDayRange(boliviaDay(now));
-        let budget = s.maxDayUsdMinor - (await tx.rc.sumLedgerBetween('rc_debit', day.from, day.to));
+        let budget =
+          caps.maxDayMinor - (await tx.rc.sumLedgerBetween('rc_debit', day.from, day.to, currency));
         let available = balance - reserved;
         const claimed: Array<{ order: Order; required: number }> = [];
         const held: ReleaseResult['held'] = [];
         const remaining: ReleaseResult['remaining'] = [];
         let stopped = false;
-        /** Required USD of the orders still waiting for balance (not blocked by missing data). */
+        /** Required amount of the orders still waiting for balance (not blocked by missing data). */
         let waitingMinor = 0;
         for (const g of await tx.rc.listAwaitingBalance(SCAN_LIMIT, { lock: true })) {
           const order = await loadOrder(tx, g.orderId);
-          const item = { ref: order.id, required_usd: usd(g.requiredUsdMinor) };
+          const item = { ref: order.id, required: dec(g.requiredMinor) };
           if (stopped || claimed.length >= maxOrders) {
             remaining.push(item);
-            waitingMinor += g.requiredUsdMinor;
+            waitingMinor += g.requiredMinor;
             continue;
           }
           if (!order.confirmation) {
             remaining.push({ ...item, blocked: 'data_not_confirmed' });
             continue;
           }
-          if (
-            g.requiredUsdMinor > s.maxOrderUsdMinor ||
-            (await tx.rc.hasLedgerEntry(order.id, 'rc_order_attempt'))
-          ) {
-            const reason =
-              g.requiredUsdMinor > s.maxOrderUsdMinor
+          const holdReason =
+            g.currency !== currency
+              ? 'rc_currency_mismatch'
+              : g.requiredMinor > caps.maxOrderMinor
                 ? 'rc_order_usd_cap_exceeded'
-                : 'rc_order_already_attempted';
+                : (await tx.rc.hasLedgerEntry(order.id, 'rc_order_attempt'))
+                  ? 'rc_order_already_attempted'
+                  : null;
+          if (holdReason) {
+            const reason = holdReason;
             if (!dryRun)
               await this.rc.holdIn(
                 tx,
                 order,
                 reason,
-                reason === 'rc_order_usd_cap_exceeded' ? 'cap_review' : 'provisioning_failure',
+                reason === 'rc_order_already_attempted' ? 'provisioning_failure' : 'cap_review',
               );
             held.push({ ref: order.id, reason });
             continue;
           }
           // Strict FIFO: the first order that does not fit stops the run (no overtaking).
-          if (g.requiredUsdMinor > budget) {
+          if (g.requiredMinor > budget) {
             remaining.push({ ...item, blocked: 'day_cap' });
-            waitingMinor += g.requiredUsdMinor;
+            waitingMinor += g.requiredMinor;
             stopped = true;
             continue;
           }
-          if (g.requiredUsdMinor > available) {
+          if (g.requiredMinor > available) {
             remaining.push(item);
-            waitingMinor += g.requiredUsdMinor;
+            waitingMinor += g.requiredMinor;
             stopped = true;
             continue;
           }
-          available -= g.requiredUsdMinor;
-          budget -= g.requiredUsdMinor;
+          available -= g.requiredMinor;
+          budget -= g.requiredMinor;
           claimed.push({
             order: dryRun ? order : await this.rc.claimIn(tx, order, g, balance, now),
-            required: g.requiredUsdMinor,
+            required: g.requiredMinor,
           });
         }
         return { claimed, held, remaining, waitingMinor };
@@ -137,7 +145,7 @@ export class RcReleaseService {
     const failed: ReleaseResult['failed'] = [];
     if (dryRun) {
       for (const c of plan.claimed)
-        activated.push({ ref: c.order.id, required_usd: usd(c.required), rc_order_id: null });
+        activated.push({ ref: c.order.id, required: dec(c.required), rc_order_id: null });
     } else {
       for (const c of plan.claimed) {
         await this.fulfillment.provisionClaimed(c.order, balance);
@@ -145,7 +153,7 @@ export class RcReleaseService {
         if (final.state === 'active') {
           activated.push({
             ref: final.id,
-            required_usd: usd(c.required),
+            required: dec(c.required),
             rc_order_id: final.provisioningResult?.externalRef ?? null,
           });
           this.notifyCustomerActive(final);
@@ -173,13 +181,14 @@ export class RcReleaseService {
     return {
       status: 'ok',
       dry_run: dryRun,
+      currency,
       activated,
       failed,
       held: plan.held,
       remaining: plan.remaining,
-      balance_usd: snap.balanceUsdMinor === null ? null : usd(snap.balanceUsdMinor),
-      available_usd: available === null ? null : usd(available),
-      shortfall_usd: usd(shortfall),
+      balance: snap.balanceMinor === null ? null : dec(snap.balanceMinor),
+      available: available === null ? null : dec(available),
+      shortfall: dec(shortfall),
       sla,
     };
   }
@@ -232,7 +241,11 @@ export class RcReleaseService {
           reason: 'rc_activation_sla_breached',
           orderId: o.id,
           leadId: o.leadId,
-          refs: { requiredUsd: usd(g.requiredUsdMinor), slaDueAt: g.slaDueAt?.toISOString() ?? '' },
+          refs: {
+            required: dec(g.requiredMinor),
+            currency: g.currency,
+            slaDueAt: g.slaDueAt?.toISOString() ?? '',
+          },
           createdBy: ACTOR,
         });
         return o;
@@ -265,26 +278,42 @@ export class RcReleaseService {
     return { notified };
   }
 
-  /** Finance read: live balance vs reservations, awaiting orders and the RC ledger totals. */
+  /** Finance read: live balance vs reservations, awaiting orders, RC ledger totals and the caps in force. */
   async reconcile() {
+    const limits = await this.rc.limits.effective();
     const snap = await this.rc.snapshot();
     const available = availableOf(snap);
     const awaiting = await this.ctx.repos.rc.awaitingBalanceTotals();
     const reservations = await this.ctx.repos.rc.reservationTotals();
     const ledger = await this.ctx.repos.rc.ledgerTotals();
     return {
-      rc_balance_usd: snap.balanceUsdMinor === null ? null : usd(snap.balanceUsdMinor),
-      balance_source: snap.balanceUsdMinor === null ? 'unavailable' : 'live',
-      reserved_usd: usd(snap.reservedUsdMinor),
-      available_usd: available === null ? null : usd(available),
-      low_threshold_usd: usd(this.rc.settings.lowBalanceUsdMinor),
-      awaiting_balance: { count: awaiting.count, required_usd: usd(awaiting.sumRequiredUsdMinor) },
-      shortfall_usd: usd(Math.max(0, awaiting.sumRequiredUsdMinor - (available ?? 0))),
-      reservations: reservations.map((r) => ({ status: r.status, count: r.count, usd: usd(r.sumUsdMinor) })),
-      ledger: ledger.map((l) => ({ kind: l.kind, count: l.count, usd: usd(l.sumUsdMinor) })),
+      currency: this.rc.currency,
+      rc_balance: snap.balanceMinor === null ? null : dec(snap.balanceMinor),
+      balance_source: snap.balanceMinor === null ? 'unavailable' : 'live',
+      reserved: dec(snap.reservedMinor),
+      available: available === null ? null : dec(available),
+      low_threshold: dec(this.rc.lowThresholdMinor()),
+      awaiting_balance: { count: awaiting.count, required: dec(awaiting.sumRequiredMinor) },
+      shortfall: dec(Math.max(0, awaiting.sumRequiredMinor - (available ?? 0))),
+      reservations: reservations.map((r) => ({ status: r.status, count: r.count, amount: dec(r.sumMinor) })),
+      ledger: ledger.map((l) => ({
+        kind: l.kind,
+        currency: l.currency,
+        count: l.count,
+        amount: dec(l.sumMinor),
+      })),
+      caps: {
+        max_order_usd: dec(limits.maxOrderUsdMinor),
+        max_day_usd: dec(limits.maxDayUsdMinor),
+        fx_rate: rateToString(limits.fx.rateMicros),
+        fx_stale: limits.fx.stale,
+        order_cap: dec(limits.caps.maxOrderMinor),
+        day_cap: dec(limits.caps.maxDayMinor),
+      },
       notice:
-        'USD figures computed by code. rc_debit = amount RC reported (or the estimated cost when it reports none); ' +
-        'reconcile against the RC statement. Top-ups and refunds are done by humans outside the system.',
+        `Amounts in ${this.rc.currency} (RC account currency) computed by code; caps are USD converted at fx_rate. ` +
+        'rc_debit = amount RC reported (or the estimated cost when it reports none); reconcile against the RC ' +
+        'statement. Top-ups and refunds are done by humans outside the system.',
     };
   }
 }

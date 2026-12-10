@@ -5,13 +5,15 @@ import { DomainError, notFound } from '../domain/errors.js';
 import type { Order, Quote } from '../domain/model.js';
 import type { ProvisioningOutcome } from '../domain/products/plugin.js';
 import {
-  checkUsdCaps,
+  type AccountCaps,
+  checkCaps,
   type CostSource,
-  quoteUsdEquivalentMinor,
+  dec,
+  defaultLowBalanceMinor,
+  quoteAccountEquivalentMinor,
   type RcLedgerEntryInput,
   type RcOrderGate,
   requiredWithMargin,
-  usd,
   wholesaleCost,
 } from '../domain/rc-balance.js';
 import { boliviaDay, boliviaDayRange } from '../domain/time.js';
@@ -20,6 +22,7 @@ import type { Repos } from '../ports/repositories.js';
 import { type AppContext, createBoardTask, type RcSettings } from './context.js';
 import { loadOrder, transitionOrder } from './orders.js';
 import { availableOf, type BalanceSnapshot, RcAlerts } from './rc-alerts.js';
+import { RcLimitsService } from './rc-limits-service.js';
 
 const ACTOR = 'system:rc-balance';
 
@@ -28,10 +31,12 @@ export type RcQuotePrep =
   | { kind: 'cost_unknown' }
   | {
       kind: 'ok';
-      costUsdMinor: number;
-      requiredUsdMinor: number;
+      costMinor: number;
+      requiredMinor: number;
       costSource: CostSource;
-      balanceUsdMinor: number | null;
+      balanceMinor: number | null;
+      /** Effective caps (USD × FX) in the account currency, read before the transaction. */
+      caps: AccountCaps;
     };
 
 export type RcQuoteDecision =
@@ -39,7 +44,7 @@ export type RcQuoteDecision =
 
 /** Result of trying to start an activation (data confirmed, paid). */
 export type ActivationClaim =
-  { kind: 'claimed'; order: Order; balanceBeforeUsdMinor: number } | { kind: 'not_claimed'; order: Order };
+  { kind: 'claimed'; order: Order; balanceBeforeMinor: number } | { kind: 'not_claimed'; order: Order };
 
 /**
  * reseller provider balance gate (OT_RC_ENABLED=true only). Decides at quote time whether an order is covered
@@ -49,13 +54,31 @@ export type ActivationClaim =
  */
 export class RcBalanceService {
   readonly alerts: RcAlerts;
+  /** DB-backed USD caps and the USD→account FX rate (cached ≤ 5 s). */
+  readonly limits: RcLimitsService;
   private chain: Promise<unknown> = Promise.resolve();
 
   constructor(
     private readonly ctx: AppContext,
     readonly settings: RcSettings,
   ) {
-    this.alerts = new RcAlerts(ctx, settings);
+    this.alerts = new RcAlerts(ctx, settings, {
+      lowThresholdMinor: () => this.lowThresholdMinor(),
+      usdRateMicros: () => this.limits.lastRateMicros(),
+    });
+    this.limits = new RcLimitsService(ctx, settings, this.alerts, (fn) => this.serialize(fn));
+  }
+
+  get currency(): string {
+    return this.settings.accountCurrency;
+  }
+
+  /** OT_RC_LOW_BALANCE, else 2 × 12 months of ws-standard, else USD 100 at the current rate. */
+  lowThresholdMinor(): number {
+    return (
+      this.settings.lowBalanceMinor ??
+      defaultLowBalanceMinor(this.settings.costTable, this.limits.lastRateMicros())
+    );
   }
 
   appliesTo(productType: string): boolean {
@@ -77,12 +100,25 @@ export class RcBalanceService {
     return this.alerts.flush();
   }
 
-  /** Live RC balance in USD minor, or null when unreadable (logged as rc_balance_unavailable). */
+  /**
+   * Live RC balance in account-currency minor units, or null when unreadable (logged as
+   * rc_balance_unavailable). A balance in another currency than OT_RC_ACCOUNT_CURRENCY is never compared:
+   * it fails closed as unavailable (`rc_currency_mismatch`).
+   */
   async readBalance(): Promise<number | null> {
     try {
       const b = await this.settings.client.getBalance();
-      if (!Number.isSafeInteger(b.availableUsdMinor)) throw new RcUnavailableError('balance_not_integer');
-      return b.availableUsdMinor;
+      if (!Number.isSafeInteger(b.availableMinor)) throw new RcUnavailableError('balance_not_integer');
+      if (b.currency !== this.settings.accountCurrency) {
+        this.ctx.logger.error(
+          'rc balance currency differs from OT_RC_ACCOUNT_CURRENCY; treated as unavailable',
+          {
+            errorCode: 'rc_currency_mismatch',
+          },
+        );
+        throw new RcUnavailableError('rc_currency_mismatch');
+      }
+      return b.availableMinor;
     } catch (e) {
       const reason = e instanceof RcUnavailableError ? e.reason : 'unknown';
       this.ctx.logger.warn('rc balance unavailable', {
@@ -94,8 +130,15 @@ export class RcBalanceService {
     }
   }
 
-  private newLedger(e: Omit<RcLedgerEntryInput, 'createdBy'> & { createdBy?: string }) {
-    return { ...e, createdBy: e.createdBy ?? ACTOR, id: this.ctx.ids.next('rcl') };
+  private newLedger(
+    e: Omit<RcLedgerEntryInput, 'createdBy' | 'currency'> & { createdBy?: string; currency?: string },
+  ) {
+    return {
+      ...e,
+      currency: e.currency ?? this.settings.accountCurrency,
+      createdBy: e.createdBy ?? ACTOR,
+      id: this.ctx.ids.next('rcl'),
+    };
   }
 
   /** Inside a transaction: expires due reservations and lapsed pending gates (they stop counting). */
@@ -105,10 +148,10 @@ export class RcBalanceService {
         this.newLedger({
           orderId: r.orderId,
           kind: 'reservation_release',
-          amountUsdMinor: r.amountUsdMinor,
+          amountMinor: r.amountMinor,
           rcOrderId: null,
-          balanceBeforeUsdMinor: null,
-          balanceAfterUsdMinor: null,
+          balanceBeforeMinor: null,
+          balanceAfterMinor: null,
           detail: 'expired',
         }),
         now,
@@ -135,8 +178,8 @@ export class RcBalanceService {
   async snapshot(balance?: number | null): Promise<BalanceSnapshot> {
     const b = balance === undefined ? await this.readBalance() : balance;
     return {
-      balanceUsdMinor: b,
-      reservedUsdMinor: await this.ctx.repos.rc.sumActiveReservations(this.ctx.clock.now()),
+      balanceMinor: b,
+      reservedMinor: await this.ctx.repos.rc.sumActiveReservations(this.ctx.clock.now()),
     };
   }
 
@@ -160,8 +203,8 @@ export class RcBalanceService {
         createdBy: ACTOR,
       });
       await this.alerts.proxyMissing({
-        balanceUsdMinor: null,
-        reservedUsdMinor: await this.ctx.repos.rc.sumActiveReservations(now),
+        balanceMinor: null,
+        reservedMinor: await this.ctx.repos.rc.sumActiveReservations(now),
       });
     });
   }
@@ -169,7 +212,7 @@ export class RcBalanceService {
   /** Low-balance alert: at most once per interval (persisted claim), only with a readable balance. */
   checkLowBalance(snap: BalanceSnapshot): void {
     const available = availableOf(snap);
-    if (available === null || available >= this.settings.lowBalanceUsdMinor) return;
+    if (available === null || available >= this.lowThresholdMinor()) return;
     this.alerts.track('rc.balance.low', async () => {
       const claimed = await this.ctx.repos.rc.claimAlert(
         'balance_low',
@@ -186,18 +229,23 @@ export class RcBalanceService {
     sku: string;
     quantity: number;
     termMonths: number | null;
+    operation: 'new' | 'renewal';
     quote: Pick<
       Quote,
       'listCurrency' | 'listUnitPriceMinor' | 'billableUnits' | 'amountMinor' | 'currency' | 'fx'
     >;
   }): Promise<RcQuotePrep> {
-    const cost = wholesaleCost(this.settings.costTable, o, quoteUsdEquivalentMinor(o.quote));
+    // Caps/FX are read here, outside the quote transaction (their read may revert an expired raise).
+    const limits = await this.limits.effective();
+    const fallback = quoteAccountEquivalentMinor(o.quote, this.currency, limits.fx.rateMicros);
+    const cost = wholesaleCost(this.settings.costTable, o, fallback);
     if (!cost) return { kind: 'cost_unknown' };
     return {
       kind: 'ok',
       ...cost,
-      requiredUsdMinor: requiredWithMargin(cost.costUsdMinor, this.settings.marginPct),
-      balanceUsdMinor: await this.readBalance(),
+      requiredMinor: requiredWithMargin(cost.costMinor, this.settings.marginPct),
+      balanceMinor: await this.readBalance(),
+      caps: limits.caps,
     };
   }
 
@@ -212,15 +260,12 @@ export class RcBalanceService {
     await tx.rc.lockState();
     await this.sweepIn(tx, now);
     const day = boliviaDayRange(boliviaDay(now));
-    const usedToday = await tx.rc.sumRequiredCreatedBetween(day.from, day.to);
-    const cap = checkUsdCaps(prep.requiredUsdMinor, usedToday, {
-      maxOrderUsdMinor: this.settings.maxOrderUsdMinor,
-      maxDayUsdMinor: this.settings.maxDayUsdMinor,
-    });
+    const usedToday = await tx.rc.sumRequiredCreatedBetween(day.from, day.to, this.currency);
+    const cap = checkCaps(prep.requiredMinor, usedToday, prep.caps);
     if (!cap.ok) return { kind: 'cap', reason: cap.reason };
     const reserved = await tx.rc.sumActiveReservations(now);
-    const fits = prep.balanceUsdMinor !== null && prep.requiredUsdMinor <= prep.balanceUsdMinor - reserved;
-    if (prep.balanceUsdMinor === null)
+    const fits = prep.balanceMinor !== null && prep.requiredMinor <= prep.balanceMinor - reserved;
+    if (prep.balanceMinor === null)
       this.ctx.logger.warn('rc balance unreadable at quote; pending_balance', {
         orderId: order.id,
         errorCode: 'rc_balance_unavailable',
@@ -228,8 +273,9 @@ export class RcBalanceService {
     const gate: RcOrderGate = {
       orderId: order.id,
       mode: fits ? 'reserved' : 'pending_balance',
-      costUsdMinor: prep.costUsdMinor,
-      requiredUsdMinor: prep.requiredUsdMinor,
+      currency: this.currency,
+      costMinor: prep.costMinor,
+      requiredMinor: prep.requiredMinor,
       costSource: prep.costSource,
       eta: fits ? null : isOpen(now, this.settings.calendar) ? 'within_business_hours' : 'next_business_day',
       noticeAcceptedAt: null,
@@ -247,7 +293,7 @@ export class RcBalanceService {
       await tx.rc.insertReservation({
         id: this.ctx.ids.next('rcr'),
         orderId: order.id,
-        amountUsdMinor: prep.requiredUsdMinor,
+        amountMinor: prep.requiredMinor,
         status: 'active',
         expiresAt: quote.validUntil,
         createdAt: now,
@@ -257,10 +303,10 @@ export class RcBalanceService {
         this.newLedger({
           orderId: order.id,
           kind: 'reservation',
-          amountUsdMinor: prep.requiredUsdMinor,
+          amountMinor: prep.requiredMinor,
           rcOrderId: null,
-          balanceBeforeUsdMinor: prep.balanceUsdMinor,
-          balanceAfterUsdMinor: null,
+          balanceBeforeMinor: prep.balanceMinor,
+          balanceAfterMinor: null,
           detail: prep.costSource,
         }),
         now,
@@ -269,15 +315,16 @@ export class RcBalanceService {
     this.ctx.logger.info('rc quote gate', {
       orderId: order.id,
       outcome: gate.mode,
-      requiredUsdMinor: gate.requiredUsdMinor,
+      currency: gate.currency,
+      requiredMinor: gate.requiredMinor,
       costSource: gate.costSource,
     });
     return {
       kind: 'gated',
       gate,
       snapshot: {
-        balanceUsdMinor: prep.balanceUsdMinor,
-        reservedUsdMinor: reserved + (fits ? prep.requiredUsdMinor : 0),
+        balanceMinor: prep.balanceMinor,
+        reservedMinor: reserved + (fits ? prep.requiredMinor : 0),
       },
     };
   }
@@ -345,14 +392,20 @@ export class RcBalanceService {
     if (existing) return existing;
     const quote = order.currentQuoteId ? await this.ctx.repos.quotes.get(order.currentQuoteId) : null;
     if (!quote) return null;
-    const cost = wholesaleCost(this.settings.costTable, order, quoteUsdEquivalentMinor(quote));
+    const rate = (await this.limits.effective()).fx.rateMicros;
+    const cost = wholesaleCost(
+      this.settings.costTable,
+      order,
+      quoteAccountEquivalentMinor(quote, this.currency, rate),
+    );
     if (!cost) return null;
     const now = this.ctx.clock.now();
     const gate: RcOrderGate = {
       orderId: order.id,
       mode: 'reserved',
+      currency: this.currency,
       ...cost,
-      requiredUsdMinor: requiredWithMargin(cost.costUsdMinor, this.settings.marginPct),
+      requiredMinor: requiredWithMargin(cost.costMinor, this.settings.marginPct),
       eta: null,
       noticeAcceptedAt: null,
       paidAt: null,
@@ -402,10 +455,10 @@ export class RcBalanceService {
         this.newLedger({
           orderId: order.id,
           kind: 'reservation_release',
-          amountUsdMinor: r?.amountUsdMinor ?? 0,
+          amountMinor: r?.amountMinor ?? 0,
           rcOrderId: null,
-          balanceBeforeUsdMinor: null,
-          balanceAfterUsdMinor: null,
+          balanceBeforeMinor: null,
+          balanceAfterMinor: null,
           detail: `awaiting_balance:${reason}`.slice(0, 120),
         }),
         now,
@@ -447,6 +500,7 @@ export class RcBalanceService {
    */
   async claimActivation(order: Order): Promise<ActivationClaim> {
     const gate = await this.ensureGate(order);
+    const caps = (await this.limits.effective()).caps;
     const balance = await this.readBalance();
     let entered: Order | null = null;
     const claim = await this.serialize(() =>
@@ -458,7 +512,12 @@ export class RcBalanceService {
         if (o.state !== 'data_confirmed') return { kind: 'not_claimed', order: o };
         if (!gate)
           return { kind: 'not_claimed', order: await this.holdIn(tx, o, 'rc_cost_unknown', 'cap_review') };
-        if (gate.requiredUsdMinor > this.settings.maxOrderUsdMinor)
+        if (gate.currency !== this.currency)
+          return {
+            kind: 'not_claimed',
+            order: await this.holdIn(tx, o, 'rc_currency_mismatch', 'cap_review'),
+          };
+        if (gate.requiredMinor > caps.maxOrderMinor)
           return {
             kind: 'not_claimed',
             order: await this.holdIn(tx, o, 'rc_order_usd_cap_exceeded', 'cap_review'),
@@ -469,7 +528,7 @@ export class RcBalanceService {
             order: await this.holdIn(tx, o, 'rc_order_already_attempted', 'provisioning_failure'),
           };
         const others = await tx.rc.sumActiveReservations(now, o.id);
-        if (balance === null || gate.requiredUsdMinor > balance - others) {
+        if (balance === null || gate.requiredMinor > balance - others) {
           entered = await this.enterAwaitingIn(
             tx,
             o,
@@ -480,7 +539,7 @@ export class RcBalanceService {
         return {
           kind: 'claimed',
           order: await this.claimIn(tx, o, gate, balance, now),
-          balanceBeforeUsdMinor: balance,
+          balanceBeforeMinor: balance,
         };
       }),
     );
@@ -496,7 +555,7 @@ export class RcBalanceService {
       await tx.rc.insertReservation({
         id: this.ctx.ids.next('rcr'),
         orderId: o.id,
-        amountUsdMinor: gate.requiredUsdMinor,
+        amountMinor: gate.requiredMinor,
         status: 'active',
         expiresAt: null,
         createdAt: now,
@@ -505,7 +564,7 @@ export class RcBalanceService {
     } else {
       await tx.rc.updateReservation(
         o.id,
-        { status: 'active', expiresAt: null, amountUsdMinor: gate.requiredUsdMinor, updatedAt: now },
+        { status: 'active', expiresAt: null, amountMinor: gate.requiredMinor, updatedAt: now },
         ['active', 'released', 'expired'],
       );
     }
@@ -514,10 +573,10 @@ export class RcBalanceService {
         this.newLedger({
           orderId: o.id,
           kind: 'reservation',
-          amountUsdMinor: gate.requiredUsdMinor,
+          amountMinor: gate.requiredMinor,
           rcOrderId: null,
-          balanceBeforeUsdMinor: balance,
-          balanceAfterUsdMinor: null,
+          balanceBeforeMinor: balance,
+          balanceAfterMinor: null,
           detail: 'activation',
         }),
         now,
@@ -527,10 +586,10 @@ export class RcBalanceService {
       this.newLedger({
         orderId: o.id,
         kind: 'rc_order_attempt',
-        amountUsdMinor: gate.requiredUsdMinor,
+        amountMinor: gate.requiredMinor,
         rcOrderId: null,
-        balanceBeforeUsdMinor: balance,
-        balanceAfterUsdMinor: null,
+        balanceBeforeMinor: balance,
+        balanceAfterMinor: null,
         detail: null,
       }),
       now,
@@ -561,7 +620,7 @@ export class RcBalanceService {
     tx: Repos,
     order: Order,
     outcome: ProvisioningOutcome,
-    balanceBeforeUsdMinor: number | null,
+    balanceBeforeMinor: number | null,
   ): Promise<void> {
     const now = this.ctx.clock.now();
     const gate = await tx.rc.getGate(order.id);
@@ -569,15 +628,15 @@ export class RcBalanceService {
     const reservation = await tx.rc.getReservation(order.id);
     if (outcome.status === 'succeeded') {
       await tx.rc.updateReservation(order.id, { status: 'consumed', updatedAt: now });
-      const reported = outcome.vendorDebitUsdMinor;
+      const reported = outcome.vendorDebitMinor;
       await tx.rc.appendLedger(
         this.newLedger({
           orderId: order.id,
           kind: 'rc_debit',
-          amountUsdMinor: reported ?? gate.costUsdMinor,
+          amountMinor: reported ?? gate.costMinor,
           rcOrderId: outcome.externalRef.slice(0, 64),
-          balanceBeforeUsdMinor,
-          balanceAfterUsdMinor: null,
+          balanceBeforeMinor,
+          balanceAfterMinor: null,
           detail: reported !== undefined ? 'amount:rc_reported' : `amount:estimated_${gate.costSource}`,
         }),
         now,
@@ -590,10 +649,10 @@ export class RcBalanceService {
         this.newLedger({
           orderId: order.id,
           kind: 'reservation_release',
-          amountUsdMinor: reservation?.amountUsdMinor ?? gate.requiredUsdMinor,
+          amountMinor: reservation?.amountMinor ?? gate.requiredMinor,
           rcOrderId: null,
-          balanceBeforeUsdMinor: null,
-          balanceAfterUsdMinor: null,
+          balanceBeforeMinor: null,
+          balanceAfterMinor: null,
           detail: 'activation_failed',
         }),
         now,
@@ -602,10 +661,10 @@ export class RcBalanceService {
       this.newLedger({
         orderId: order.id,
         kind: 'rc_debit_failed',
-        amountUsdMinor: 0,
+        amountMinor: 0,
         rcOrderId: null,
-        balanceBeforeUsdMinor,
-        balanceAfterUsdMinor: null,
+        balanceBeforeMinor,
+        balanceAfterMinor: null,
         detail: outcome.reason.replace(/[^a-z0-9_:.-]/gi, '_').slice(0, 120),
       }),
       now,
@@ -614,7 +673,7 @@ export class RcBalanceService {
   }
 
   /** Post-commit after an RC call: balance snapshot row and the low-balance check. Never throws. */
-  async afterProvisioned(order: Order, balanceBeforeUsdMinor: number | null): Promise<void> {
+  async afterProvisioned(order: Order, balanceBeforeMinor: number | null): Promise<void> {
     try {
       const after = await this.readBalance();
       if (after !== null) {
@@ -622,10 +681,10 @@ export class RcBalanceService {
           this.newLedger({
             orderId: order.id,
             kind: 'balance_snapshot',
-            amountUsdMinor: after,
+            amountMinor: after,
             rcOrderId: null,
-            balanceBeforeUsdMinor,
-            balanceAfterUsdMinor: after,
+            balanceBeforeMinor,
+            balanceAfterMinor: after,
             detail: 'after_activation',
           }),
           this.ctx.clock.now(),
@@ -675,9 +734,9 @@ export class RcBalanceService {
     };
   }
 
-  /** Required USD as a decimal string (finance views). */
-  static usd(minor: number): string {
-    return usd(minor);
+  /** Account-currency amount as a decimal string (finance views). */
+  static dec(minor: number): string {
+    return dec(minor);
   }
 }
 

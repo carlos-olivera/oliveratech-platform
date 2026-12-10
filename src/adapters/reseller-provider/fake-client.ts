@@ -1,4 +1,5 @@
 import {
+  type RcBalance,
   type RcOrderResult,
   RcUnavailableError,
   type RcWorkspaceOrderRequest,
@@ -6,8 +7,9 @@ import {
 } from '../../ports/reseller-provider.js';
 
 /**
- * In-memory reseller provider for tests and development: settable balance, debits on order, idempotent by our
- * order id (a repeated call returns the first result and debits nothing).
+ * In-memory reseller provider for tests and development: settable balance (account-currency minor units,
+ * BOB by default), debits on order, idempotent by our order id (a repeated call returns the first result
+ * and debits nothing).
  */
 export class FakeResellerProviderClient implements ResellerProviderClient {
   readonly calls: RcWorkspaceOrderRequest[] = [];
@@ -16,27 +18,29 @@ export class FakeResellerProviderClient implements ResellerProviderClient {
   unavailable = false;
   /** Orders are refused with this reason (balance untouched). */
   failOrdersWith: string | null = null;
+  /** Currency RC reports with the balance (`sellingcurrencysymbol`). */
+  currency = 'BOB';
   private readonly results = new Map<string, RcOrderResult>();
   private n = 0;
 
   constructor(
-    private balanceUsdMinor = 0,
-    /** What RC debits for an order (USD minor). Default: nothing. */
+    private balanceMinor = 0,
+    /** What RC debits for an order (account-currency minor units). Default: nothing. */
     private readonly debitFor: (req: RcWorkspaceOrderRequest) => number = () => 0,
   ) {}
 
-  setBalance(usdMinor: number): void {
-    this.balanceUsdMinor = usdMinor;
+  setBalance(minor: number): void {
+    this.balanceMinor = minor;
   }
 
   get balance(): number {
-    return this.balanceUsdMinor;
+    return this.balanceMinor;
   }
 
-  async getBalance(): Promise<{ availableUsdMinor: number }> {
+  async getBalance(): Promise<RcBalance> {
     this.balanceReads++;
     if (this.unavailable) throw new RcUnavailableError('fake_unavailable');
-    return { availableUsdMinor: this.balanceUsdMinor };
+    return { availableMinor: this.balanceMinor, currency: this.currency };
   }
 
   async addWorkspaceOrder(req: RcWorkspaceOrderRequest): Promise<RcOrderResult> {
@@ -45,9 +49,9 @@ export class FakeResellerProviderClient implements ResellerProviderClient {
     if (previous) return previous;
     if (this.failOrdersWith) return { ok: false, reason: this.failOrdersWith };
     const debit = this.debitFor(req);
-    if (debit > this.balanceUsdMinor) return { ok: false, reason: 'rc_insufficient_funds' };
-    this.balanceUsdMinor -= debit;
-    const r: RcOrderResult = { ok: true, rcOrderId: `rc-fake-${++this.n}`, debitUsdMinor: debit };
+    if (debit > this.balanceMinor) return { ok: false, reason: 'rc_insufficient_funds' };
+    this.balanceMinor -= debit;
+    const r: RcOrderResult = { ok: true, rcOrderId: `rc-fake-${++this.n}`, debitMinor: debit };
     this.results.set(req.orderId, r);
     return r;
   }

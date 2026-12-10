@@ -106,7 +106,7 @@ export class FulfillmentService {
       const claim = await gate.claimActivation(order);
       if (claim.kind !== 'claimed') return claim.order;
       order = claim.order;
-      balanceBefore = claim.balanceBeforeUsdMinor;
+      balanceBefore = claim.balanceBeforeMinor;
     } else {
       // Claim provisioning with a guarded transition so it can only start once.
       order = await this.ctx.tx.run((tx) => transitionOrder(tx, order, 'provisioning', clock.now()));
@@ -118,7 +118,7 @@ export class FulfillmentService {
    * Runs the provisioner for an order already claimed (state `provisioning`) and records the outcome.
    * Also used by the wholesaler release run (awaiting_balance → provisioning).
    */
-  async provisionClaimed(order: Order, balanceBeforeUsdMinor: number | null = null): Promise<Order> {
+  async provisionClaimed(order: Order, balanceBeforeMinor: number | null = null): Promise<Order> {
     const { clock } = this.ctx;
     const gate = this.gateFor(order);
     const plugin = this.ctx.products.get(order.productType);
@@ -135,7 +135,7 @@ export class FulfillmentService {
     }
     const now = clock.now();
     const final = await this.ctx.tx.run(async (tx) => {
-      if (gate) await gate.onProvisionedIn(tx, order, outcome, balanceBeforeUsdMinor);
+      if (gate) await gate.onProvisionedIn(tx, order, outcome, balanceBeforeMinor);
       if (outcome.status === 'succeeded') {
         await tx.orders.setProvisioningResult(
           order.id,
@@ -160,7 +160,7 @@ export class FulfillmentService {
       });
       return failed;
     });
-    if (gate) await gate.afterProvisioned(final, balanceBeforeUsdMinor);
+    if (gate) await gate.afterProvisioned(final, balanceBeforeMinor);
     analyticsOf(this.ctx).emit(final.state === 'active' ? 'order_active' : 'order_failed', final.leadId, {
       product_type: final.productType,
     });

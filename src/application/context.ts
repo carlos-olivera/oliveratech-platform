@@ -129,14 +129,38 @@ export interface RcSettings {
   client: ResellerProviderClient;
   /** Product type whose orders are gated (the RC-fulfilled product). */
   productType: string;
-  /** SKU → USD minor per seat per month (OT_RC_COST_TABLE_JSON). */
+  /**
+   * RC account currency (OT_RC_ACCOUNT_CURRENCY, default BOB): every RC-side amount (balance, reservations,
+   * ledger, cost, required, converted caps, thresholds) is in its minor units.
+   */
+  accountCurrency: string;
+  /** SKU → account-currency minor per seat per month, one number or `{ new, renewal }` (OT_RC_COST_TABLE_JSON). */
   costTable: RcCostTable;
   marginPct: number;
+  /** Env DEFAULT caps in USD minor (OT_RC_MAX_ORDER_USD / _DAY_USD), used while no `rc_limits` row exists. */
   maxOrderUsdMinor: number;
   maxDayUsdMinor: number;
-  lowBalanceUsdMinor: number;
-  /** Minimum time between two low-balance alerts (12 h). */
+  /** Hard ceilings (USD minor) for DB caps: changes above are refused, stored values above are clamped. */
+  ceilingOrderUsdMinor: number;
+  ceilingDayUsdMinor: number;
+  /** OT_RC_LOW_BALANCE in account-currency minor; null = derived (2 × 12 months ws-standard, else USD 100). */
+  lowBalanceMinor: number | null;
+  /** Minimum time between two throttled alerts of one kind (12 h): low balance, proxy missing, stale FX. */
   lowBalanceAlertIntervalMs: number;
+  /** USD → account-currency FX rate (micros). Ignored when the account currency is USD (rate 1). */
+  fx: {
+    /** OT_RC_FX_USD_BOB_FALLBACK: used until a stored rate exists, and as the first ±10 % reference. */
+    fallbackRateMicros: bigint;
+    /** OT_RC_FX_MIN / OT_RC_FX_MAX: absolute bounds, applied even with `force`. */
+    minRateMicros: bigint;
+    maxRateMicros: bigint;
+    /** A stored rate older than this still applies but raises `rc.fx_rate.stale` (72 h). */
+    staleAfterMs: number;
+    /** Largest change accepted without `force` (10 %). */
+    maxChangePct: number;
+  };
+  /** Cache of the effective caps/FX (≤ 5 s; invalidated by every change in this process). */
+  limitsCacheMs: number;
   calendar: BusinessCalendar;
   /** Activation SLA after payment, in business hours (2). */
   slaBusinessHours: number;

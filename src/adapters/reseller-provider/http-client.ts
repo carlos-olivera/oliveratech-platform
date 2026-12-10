@@ -2,6 +2,7 @@ import { type Dispatcher, fetch as undiciFetch, ProxyAgent } from 'undici';
 import type { Logger } from '../../observability/logger.js';
 import {
   RC_PROXY_NOT_CONFIGURED,
+  type RcBalance,
   type RcOrderResult,
   RcUnavailableError,
   type RcWorkspaceOrderRequest,
@@ -16,16 +17,20 @@ import {
  * `requireProxy` (production) and no proxy, nothing is sent: calls fail closed with `rc_proxy_not_configured`.
  *
  * Credentials: RC authenticates with `auth-userid` + `api-key` parameters (query string for the GET balance
- * read, form body for the POST order). Neither URLs nor response bodies are ever logged or put in an error.
+ * read, which also needs `reseller-id`; form body for the POST order). Neither URLs, query strings nor
+ * response bodies are ever logged or put in an error: logs carry an operation label, the HTTP status and a
+ * reason code only.
  *
- * VERIFY BEFORE ENABLING: the response field names below follow the RC docs but must be confirmed with a
- * first call from the allow-listed IP (docs/reseller-provider-balance.md, "First run"). Anything unexpected
- * fails closed.
+ * The balance shape was confirmed by a live read-only call (docs/reseller-provider-balance.md §10):
+ * `{"sellingcurrencysymbol":"BOB","sellingcurrencybalance":1.23,"sellingcurrencylockedbalance":0.0}`.
+ * Anything unexpected fails closed.
  */
 export interface HttpResellerProviderOptions {
   baseUrl: string;
   authUserId: string;
   apiKey: string;
+  /** `reseller-id` of the balance read (OT_RC_RESELLER_ID); defaults to `authUserId`. */
+  resellerId?: string | null;
   /** Path segment of the Workspace (gapps) endpoints, e.g. `gbl`, `us`, `in`. */
   region: string;
   logger: Logger;
@@ -57,39 +62,47 @@ export function createRcProxyAgent(proxyUrl: string): ProxyAgent {
   });
 }
 
-/** RC decimal amounts may carry up to 6 decimals; balances are floored to the cent (never overstated). */
-export function rcDecimalToMinorFloor(v: unknown): number | null {
+/** An RC decimal (JSON number or string, ≤ 6 decimals) as an exact integer of 1e-6 units; null if invalid. */
+export function rcDecimalToMicros(v: unknown): bigint | null {
   const s =
     typeof v === 'number' ? (Number.isFinite(v) ? v.toFixed(6) : '') : typeof v === 'string' ? v.trim() : '';
   const m = /^(-?)(\d{1,12})(?:\.(\d{1,6}))?$/.exec(s);
   if (!m) return null;
-  const cents = Number(m[2]) * 100 + Number((m[3] ?? '').padEnd(6, '0').slice(0, 2));
-  return m[1] === '-' ? -cents : cents;
+  const micros = BigInt(m[2] as string) * 1_000_000n + BigInt((m[3] ?? '').padEnd(6, '0'));
+  return m[1] === '-' ? -micros : micros;
 }
 
-const USD_SYMBOLS = new Set(['USD', '$', 'US$']);
+/** RC decimal amounts truncated to the minor unit (balances are never overstated). */
+export function rcDecimalToMinorFloor(v: unknown): number | null {
+  const micros = rcDecimalToMicros(v);
+  if (micros === null) return null;
+  return Number(micros / 10_000n);
+}
 
 /**
- * Available balance from `GET /api/billing/reseller-balance.json`. Accepted shapes (to be confirmed):
- * `availablebalance`, else `sellingcurrencybalance − lockedbalance`. A selling-currency symbol other than
- * USD fails closed.
+ * Available balance from `GET /api/billing/reseller-balance.json` (confirmed live):
+ * `sellingcurrencybalance − sellingcurrencylockedbalance`, clamped at 0 and rounded DOWN to the minor unit,
+ * in `sellingcurrencysymbol`. Every field is required (a missing locked balance could overstate the
+ * available amount); the currency is compared with the configured account currency by the caller.
  */
-export function parseRcBalance(body: unknown): number {
+export function parseRcBalance(body: unknown): RcBalance {
   if (!body || typeof body !== 'object' || Array.isArray(body))
     throw new RcUnavailableError('balance_not_object');
   const o = body as Record<string, unknown>;
   if (typeof o.status === 'string' && o.status.toUpperCase() === 'ERROR')
     throw new RcUnavailableError('balance_error_response');
-  const symbol = o.sellingcurrencysymbol ?? o.sellingcurrency;
-  if (symbol !== undefined && !(typeof symbol === 'string' && USD_SYMBOLS.has(symbol.trim().toUpperCase())))
-    throw new RcUnavailableError('balance_currency_not_usd');
-  const available = rcDecimalToMinorFloor(o.availablebalance);
-  if (available !== null) return available;
-  const selling = rcDecimalToMinorFloor(o.sellingcurrencybalance);
-  if (selling === null) throw new RcUnavailableError('balance_field_missing');
-  const locked = o.lockedbalance === undefined ? 0 : rcDecimalToMinorFloor(o.lockedbalance);
-  if (locked === null) throw new RcUnavailableError('balance_field_invalid');
-  return selling - Math.abs(locked);
+  const symbol =
+    typeof o.sellingcurrencysymbol === 'string' ? o.sellingcurrencysymbol.trim().toUpperCase() : '';
+  if (!/^[A-Z]{3}$/.test(symbol)) throw new RcUnavailableError('balance_currency_missing');
+  if (o.sellingcurrencybalance === undefined || o.sellingcurrencylockedbalance === undefined)
+    throw new RcUnavailableError('balance_field_missing');
+  const balance = rcDecimalToMicros(o.sellingcurrencybalance);
+  const locked = rcDecimalToMicros(o.sellingcurrencylockedbalance);
+  if (balance === null || locked === null) throw new RcUnavailableError('balance_field_invalid');
+  const available = balance - (locked < 0n ? -locked : locked);
+  const minor = available > 0n ? available / 10_000n : 0n;
+  if (minor > BigInt(Number.MAX_SAFE_INTEGER)) throw new RcUnavailableError('balance_field_invalid');
+  return { availableMinor: Number(minor), currency: symbol };
 }
 
 /** Result of `POST /api/gapps/{region}/add.json`: an entity/order id, or an RC error object. */
@@ -108,7 +121,7 @@ export function parseRcAddOrder(body: unknown): RcOrderResult {
   return {
     ok: true,
     rcOrderId,
-    ...(debit !== null && debit !== 0 ? { debitUsdMinor: Math.abs(debit) } : {}),
+    ...(debit !== null && debit !== 0 ? { debitMinor: Math.abs(debit) } : {}),
   };
 }
 
@@ -134,8 +147,12 @@ export class HttpResellerProviderClient implements ResellerProviderClient {
     return new URLSearchParams({ 'auth-userid': this.opts.authUserId, 'api-key': this.opts.apiKey });
   }
 
-  /** Returns the status and parsed JSON (null body when not JSON), or null on no answer; never throws. */
+  /**
+   * Returns the status and parsed JSON (null body when not JSON), or null on no answer; never throws.
+   * `op` is the only request detail that may be logged (never the URL, path parameters or query string).
+   */
   private async call(
+    op: 'balance' | 'add_order',
     method: 'GET' | 'POST',
     path: string,
     params: URLSearchParams,
@@ -164,21 +181,42 @@ export class HttpResellerProviderClient implements ResellerProviderClient {
       // Deliberately not the error object or message: fetch/proxy errors can echo the request URL (RC
       // credentials) or the proxy address.
       this.opts.logger.warn('reseller provider request failed', {
-        path,
+        op,
         errorName: err instanceof Error ? err.name : 'unknown',
       });
       return null;
     }
   }
 
-  async getBalance(): Promise<{ availableUsdMinor: number }> {
+  async getBalance(): Promise<RcBalance> {
     // Documented by RC as GET with query parameters: this URL carries the credentials, so it is never
     // logged here, and an egress proxy in front must tunnel HTTPS (CONNECT) without logging URLs.
     if (this.proxyMissing) throw new RcUnavailableError(RC_PROXY_NOT_CONFIGURED);
-    const r = await this.call('GET', '/api/billing/reseller-balance.json', this.auth());
+    const params = this.auth();
+    // Required by RC (confirmed live): the reseller's own id, same value as auth-userid by default.
+    params.set('reseller-id', this.opts.resellerId || this.opts.authUserId);
+    const r = await this.call('balance', 'GET', '/api/billing/reseller-balance.json', params);
     if (!r) throw new RcUnavailableError('network');
-    if (r.status < 200 || r.status >= 300) throw new RcUnavailableError(`http_${r.status}`);
-    return { availableUsdMinor: parseRcBalance(r.body) };
+    if (r.status < 200 || r.status >= 300) {
+      this.opts.logger.warn('reseller provider balance read failed', { op: 'balance', httpStatus: r.status });
+      throw new RcUnavailableError(`http_${r.status}`);
+    }
+    try {
+      const b = parseRcBalance(r.body);
+      this.opts.logger.info('reseller provider balance read', {
+        op: 'balance',
+        httpStatus: r.status,
+        outcome: 'ok',
+      });
+      return b;
+    } catch (e) {
+      this.opts.logger.warn('reseller provider balance unparseable', {
+        op: 'balance',
+        httpStatus: r.status,
+        outcome: e instanceof RcUnavailableError ? e.reason : 'unknown',
+      });
+      throw e;
+    }
   }
 
   async addWorkspaceOrder(req: RcWorkspaceOrderRequest): Promise<RcOrderResult> {
@@ -191,7 +229,12 @@ export class HttpResellerProviderClient implements ResellerProviderClient {
     params.set('customer-id', req.customerId);
     params.set('plan-id', req.planId);
     params.set('invoice-option', 'NoInvoice');
-    const r = await this.call('POST', `/api/gapps/${encodeURIComponent(this.opts.region)}/add.json`, params);
+    const r = await this.call(
+      'add_order',
+      'POST',
+      `/api/gapps/${encodeURIComponent(this.opts.region)}/add.json`,
+      params,
+    );
     // No answer: the order may or may not exist at RC. Fail closed; humans check RC before any retry.
     if (!r) return { ok: false, reason: 'rc_unavailable' };
     const parsed = parseRcAddOrder(r.body);

@@ -53,6 +53,12 @@ import type {
   RcReservation,
   ReservationStatus,
 } from '../../domain/rc-balance.js';
+import {
+  type RcAdminAuditEntry,
+  type RcFxRateRow,
+  type RcLimitsRow,
+  SEED_FX,
+} from '../../domain/rc-limits.js';
 import { boliviaDay } from '../../domain/time.js';
 import type { RcBalanceRepo, Repos, TransactionRunner } from '../../ports/repositories.js';
 import { contentTokens, cosine } from '../embeddings/index.js';
@@ -288,7 +294,8 @@ export interface MemoryRepos extends Repos {
   snapshot(): Record<string, unknown>;
 }
 
-export function createMemoryRepos(): MemoryRepos {
+/** `seedAt`: time of the seeded FX rate row (migration 009 equivalent); defaults to the real clock. */
+export function createMemoryRepos(opts: { seedAt?: Date } = {}): MemoryRepos {
   const leads = new Table<Lead>();
   const consents = new Table<Consent>();
   const threads = new Table<Thread>();
@@ -1224,22 +1231,59 @@ export function createMemoryRepos(): MemoryRepos {
       listForSubscription: async (id) => reminders.all().filter((r) => r.subscriptionId === id),
       deleteForSubscription: async (id) => reminders.deleteWhere((r) => r.subscriptionId === id),
     },
-    rc: createMemoryRcRepo((id) => orders.get(id)),
+    rc: createMemoryRcRepo((id) => orders.get(id), opts.seedAt ?? new Date()),
   };
 }
 
 /** In-memory RC balance repository (same semantics as the Postgres adapter, without row locks). */
-function createMemoryRcRepo(getOrder: (id: string) => Order | null): RcBalanceRepo {
+function createMemoryRcRepo(getOrder: (id: string) => Order | null, seedAt: Date): RcBalanceRepo {
   const gates = new Table<RcOrderGate>();
   const reservations = new Table<RcReservation>();
   const alerts = new Map<string, Date>();
   const entries: RcLedgerEntry[] = [];
+  // Caps/FX (migration 009): same seed as the migration — the BCB rate of 2026-12-10 with its audit row.
+  const audit: RcAdminAuditEntry[] = [
+    {
+      id: SEED_FX.auditId,
+      requestId: SEED_FX.requestId,
+      kind: 'fx_rate',
+      oldValue: null,
+      newValue: {
+        pair: SEED_FX.pair,
+        rate: SEED_FX.rate,
+        source: 'Banco Central de Bolivia',
+        source_url: SEED_FX.sourceUrl,
+        rate_date: SEED_FX.rateDate,
+      },
+      forced: false,
+      effectiveUntil: null,
+      requestedBy: 'seed',
+      reason: 'initial BCB rate',
+      actor: 'migration',
+      requestHash: null,
+      createdAt: new Date(seedAt),
+    },
+  ];
+  let limits: RcLimitsRow | null = null;
+  const fx = new Map<string, RcFxRateRow>([
+    [
+      SEED_FX.pair,
+      {
+        pair: SEED_FX.pair,
+        rateMicros: SEED_FX.rateMicros,
+        sourceUrl: SEED_FX.sourceUrl,
+        rateDate: SEED_FX.rateDate,
+        updatedAt: new Date(seedAt),
+        auditId: SEED_FX.auditId,
+      },
+    ],
+  ]);
   const t = (d: Date | null) => d?.getTime() ?? Number.POSITIVE_INFINITY;
   const isLive = (r: RcReservation, at: Date) =>
     r.status === 'active' && (r.expiresAt === null || r.expiresAt.getTime() > at.getTime());
   const awaiting = () => gates.all().filter((g) => getOrder(g.orderId)?.state === 'awaiting_balance');
   const sumOf = (kind: RcLedgerKind, pred: (e: RcLedgerEntry) => boolean) =>
-    entries.filter((e) => e.kind === kind && pred(e)).reduce((n, e) => n + e.amountUsdMinor, 0);
+    entries.filter((e) => e.kind === kind && pred(e)).reduce((n, e) => n + e.amountMinor, 0);
   return {
     lockState: async () => undefined,
     insertGate: async (g) => {
@@ -1254,16 +1298,17 @@ function createMemoryRcRepo(getOrder: (id: string) => Order | null): RcBalanceRe
       gates.patch(id, { slaBreachedAt: at, updatedAt: at });
       return true;
     },
-    sumRequiredCreatedBetween: async (from, to) =>
+    sumRequiredCreatedBetween: async (from, to, currency) =>
       gates
         .all()
         .filter(
           (g) =>
             g.releasedAt === null &&
+            g.currency === currency &&
             g.createdAt.getTime() >= from.getTime() &&
             g.createdAt.getTime() < to.getTime(),
         )
-        .reduce((n, g) => n + g.requiredUsdMinor, 0),
+        .reduce((n, g) => n + g.requiredMinor, 0),
     listAwaitingBalance: async (limit) =>
       awaiting()
         .sort(
@@ -1309,7 +1354,7 @@ function createMemoryRcRepo(getOrder: (id: string) => Order | null): RcBalanceRe
       reservations
         .all()
         .filter((r) => isLive(r, at) && r.orderId !== exclude)
-        .reduce((n, r) => n + r.amountUsdMinor, 0),
+        .reduce((n, r) => n + r.amountMinor, 0),
     expireDue: async (at) => {
       const due = reservations
         .all()
@@ -1320,10 +1365,10 @@ function createMemoryRcRepo(getOrder: (id: string) => Order | null): RcBalanceRe
       return due.map((r) => ({ ...r, status: 'expired' as const, updatedAt: at }));
     },
     reservationTotals: async () => {
-      const by = new Map<ReservationStatus, { count: number; sumUsdMinor: number }>();
+      const by = new Map<ReservationStatus, { count: number; sumMinor: number }>();
       for (const r of reservations.all()) {
-        const v = by.get(r.status) ?? { count: 0, sumUsdMinor: 0 };
-        by.set(r.status, { count: v.count + 1, sumUsdMinor: v.sumUsdMinor + r.amountUsdMinor });
+        const v = by.get(r.status) ?? { count: 0, sumMinor: 0 };
+        by.set(r.status, { count: v.count + 1, sumMinor: v.sumMinor + r.amountMinor });
       }
       return [...by]
         .map(([status, v]) => ({ status, ...v }))
@@ -1331,7 +1376,7 @@ function createMemoryRcRepo(getOrder: (id: string) => Order | null): RcBalanceRe
     },
     awaitingBalanceTotals: async () => {
       const a = awaiting();
-      return { count: a.length, sumRequiredUsdMinor: a.reduce((n, g) => n + g.requiredUsdMinor, 0) };
+      return { count: a.length, sumRequiredMinor: a.reduce((n, g) => n + g.requiredMinor, 0) };
     },
     claimAlert: async (kind, at, minIntervalMs) => {
       const last = alerts.get(kind);
@@ -1340,7 +1385,7 @@ function createMemoryRcRepo(getOrder: (id: string) => Order | null): RcBalanceRe
       return true;
     },
     appendLedger: async (e, at) => {
-      if (!Number.isSafeInteger(e.amountUsdMinor))
+      if (!Number.isSafeInteger(e.amountMinor))
         throw new DomainError('invalid_input', 'RC ledger amount must be integer');
       if (
         (e.kind === 'rc_order_attempt' || e.kind === 'rc_debit') &&
@@ -1354,15 +1399,66 @@ function createMemoryRcRepo(getOrder: (id: string) => Order | null): RcBalanceRe
     hasLedgerEntry: async (id, kind) => entries.some((e) => e.orderId === id && e.kind === kind),
     listLedgerForOrder: async (id) => entries.filter((e) => e.orderId === id).map(clone),
     ledgerTotals: async () => {
-      const by = new Map<RcLedgerKind, { count: number; sumUsdMinor: number }>();
+      const by = new Map<string, { kind: RcLedgerKind; currency: string; count: number; sumMinor: number }>();
       for (const e of entries) {
-        const v = by.get(e.kind) ?? { count: 0, sumUsdMinor: 0 };
-        by.set(e.kind, { count: v.count + 1, sumUsdMinor: v.sumUsdMinor + e.amountUsdMinor });
+        const key = `${e.kind}|${e.currency}`;
+        const v = by.get(key) ?? { kind: e.kind, currency: e.currency, count: 0, sumMinor: 0 };
+        by.set(key, { ...v, count: v.count + 1, sumMinor: v.sumMinor + e.amountMinor });
       }
-      return [...by].map(([kind, v]) => ({ kind, ...v })).sort((a, b) => a.kind.localeCompare(b.kind));
+      return [...by.values()].sort(
+        (a, b) => a.kind.localeCompare(b.kind) || a.currency.localeCompare(b.currency),
+      );
     },
-    sumLedgerBetween: async (kind, from, to) =>
-      sumOf(kind, (e) => e.createdAt.getTime() >= from.getTime() && e.createdAt.getTime() < to.getTime()),
+    sumLedgerBetween: async (kind, from, to, currency) =>
+      sumOf(
+        kind,
+        (e) =>
+          e.currency === currency &&
+          e.createdAt.getTime() >= from.getTime() &&
+          e.createdAt.getTime() < to.getTime(),
+      ),
+    getLimits: async () => (limits ? { ...limits } : null),
+    upsertLimits: async (row) => {
+      limits = { ...row };
+    },
+    revertExpiredLimits: async (at, auditId) => {
+      const l = limits;
+      if (!l || l.effectiveUntil === null || l.effectiveUntil.getTime() > at.getTime()) return false;
+      if (l.previousOrderUsdMinor === null || l.previousDayUsdMinor === null) return false;
+      limits = {
+        maxOrderUsdMinor: l.previousOrderUsdMinor,
+        maxDayUsdMinor: l.previousDayUsdMinor,
+        effectiveUntil: null,
+        previousOrderUsdMinor: null,
+        previousDayUsdMinor: null,
+        updatedAt: new Date(at),
+        auditId,
+      };
+      return true;
+    },
+    getFxRate: async (pair) => {
+      const r = fx.get(pair);
+      return r ? { ...r, updatedAt: new Date(r.updatedAt) } : null;
+    },
+    upsertFxRate: async (row) => {
+      fx.set(row.pair, { ...row, updatedAt: new Date(row.updatedAt) });
+    },
+    insertAdminAudit: async (e) => {
+      // Checked and appended without an intervening await: atomic within the process.
+      if (audit.some((x) => x.requestId === e.requestId || x.id === e.id))
+        throw new DomainError('conflict', 'Duplicate record (rc_admin_audit_request_id_key)');
+      audit.push(Object.freeze(clone(e)));
+    },
+    getAdminAuditByRequestId: async (requestId) => {
+      const e = audit.find((x) => x.requestId === requestId);
+      return e ? clone(e) : null;
+    },
+    listAdminAudit: async (kinds, limit) =>
+      audit
+        .filter((e) => kinds.includes(e.kind))
+        .reverse()
+        .slice(0, limit)
+        .map(clone),
   };
 }
 

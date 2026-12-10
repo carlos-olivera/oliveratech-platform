@@ -2,6 +2,8 @@
 -- does not depend on it). Wholesaler (reseller provider) balance gate: reservations, pending-balance orders,
 -- SLA, alert throttling and an append-only RC ledger. Inert while OT_RC_ENABLED=false (no rows are
 -- written). Re-runnable (IF NOT EXISTS / DROP … IF EXISTS / CREATE OR REPLACE).
+-- Amounts are minor units of the RC ACCOUNT currency (OT_RC_ACCOUNT_CURRENCY, e.g. BOB), recorded per row in
+-- `currency` as they were at the time (never restated).
 
 -- ---------------------------------------------------------------- order state `awaiting_balance`
 -- Paid order waiting for the wholesaler balance (paid | data_confirmed → awaiting_balance → provisioning).
@@ -11,8 +13,8 @@ ALTER TABLE orders ADD CONSTRAINT orders_state_check
                    'awaiting_human','awaiting_balance','expired','cancelled'));
 
 -- ---------------------------------------------------------------- serialization point
--- One row. Every reservation, activation claim and release run locks it (SELECT … FOR UPDATE) so two
--- concurrent quotes can never both reserve the last dollars of the balance.
+-- One row. Every reservation, activation claim, release run and caps/FX change locks it (SELECT … FOR
+-- UPDATE) so two concurrent quotes can never both reserve the last centavos of the balance.
 CREATE TABLE IF NOT EXISTS rc_balance_state (
   id          smallint PRIMARY KEY CHECK (id = 1),
   updated_at  timestamptz NOT NULL DEFAULT now()
@@ -23,8 +25,9 @@ INSERT INTO rc_balance_state (id) VALUES (1) ON CONFLICT (id) DO NOTHING;
 CREATE TABLE IF NOT EXISTS rc_order_gates (
   order_id            text PRIMARY KEY REFERENCES orders(id),
   mode                text NOT NULL CHECK (mode IN ('reserved','pending_balance')),
-  cost_usd_minor      bigint NOT NULL CHECK (cost_usd_minor >= 0),
-  required_usd_minor  bigint NOT NULL CHECK (required_usd_minor >= cost_usd_minor),
+  currency            text NOT NULL CHECK (char_length(currency) = 3),
+  cost_minor          bigint NOT NULL CHECK (cost_minor >= 0),
+  required_minor      bigint NOT NULL CHECK (required_minor >= cost_minor),
   cost_source         text NOT NULL CHECK (cost_source IN ('cost_table','fallback_quote')),
   eta                 text CHECK (eta IS NULL OR eta IN ('within_business_hours','next_business_day')),
   notice_accepted_at  timestamptz,
@@ -33,7 +36,7 @@ CREATE TABLE IF NOT EXISTS rc_order_gates (
   awaiting_since      timestamptz,
   sla_breached_at     timestamptz,
   activated_at        timestamptz,
-  -- Set when the gate stops counting toward the daily USD cap (reservation released/expired, order lapsed).
+  -- Set when the gate stops counting toward the daily cap (reservation released/expired, order lapsed).
   released_at         timestamptz,
   created_at          timestamptz NOT NULL,
   updated_at          timestamptz NOT NULL
@@ -46,7 +49,7 @@ CREATE INDEX IF NOT EXISTS rc_order_gates_sla_idx ON rc_order_gates (sla_due_at)
 CREATE TABLE IF NOT EXISTS rc_reservations (
   id                text PRIMARY KEY,
   order_id          text NOT NULL UNIQUE REFERENCES orders(id),
-  amount_usd_minor  bigint NOT NULL CHECK (amount_usd_minor > 0),
+  amount_minor      bigint NOT NULL CHECK (amount_minor > 0),
   status            text NOT NULL CHECK (status IN ('active','consumed','released','expired')),
   -- NULL = pinned (order paid): consumed or released by the activation, never expired.
   expires_at        timestamptz,
@@ -57,12 +60,12 @@ CREATE INDEX IF NOT EXISTS rc_reservations_active_idx ON rc_reservations (expire
 
 -- ---------------------------------------------------------------- alert throttling (at most once per window)
 CREATE TABLE IF NOT EXISTS rc_alert_state (
-  kind          text PRIMARY KEY CHECK (kind IN ('balance_low','proxy_missing')),
+  kind          text PRIMARY KEY CHECK (kind IN ('balance_low','proxy_missing','fx_stale')),
   last_sent_at  timestamptz NOT NULL
 );
 
 -- ---------------------------------------------------------------- RC ledger (append-only, reconciliation)
--- Amounts in USD minor units. `detail` holds a reason code / source tag only (no PII, no RC payload).
+-- Amounts in `currency` minor units. `detail` holds a reason code / source tag only (no PII, no RC payload).
 CREATE TABLE IF NOT EXISTS rc_ledger (
   id                        text PRIMARY KEY,
   -- Insertion order (entries of one activation share a timestamp).
@@ -71,10 +74,11 @@ CREATE TABLE IF NOT EXISTS rc_ledger (
   kind                      text NOT NULL CHECK (kind IN ('reservation','reservation_release','rc_order_attempt',
                                                           'rc_debit','rc_debit_failed','balance_snapshot',
                                                           'manual_adjustment')),
-  amount_usd_minor          bigint NOT NULL,
+  currency                  text NOT NULL CHECK (char_length(currency) = 3),
+  amount_minor              bigint NOT NULL,
   rc_order_id               text CHECK (rc_order_id IS NULL OR char_length(rc_order_id) BETWEEN 1 AND 64),
-  balance_before_usd_minor  bigint,
-  balance_after_usd_minor   bigint,
+  balance_before_minor      bigint,
+  balance_after_minor       bigint,
   detail                    text CHECK (detail IS NULL OR char_length(detail) <= 120),
   created_by                text NOT NULL,
   created_at                timestamptz NOT NULL
