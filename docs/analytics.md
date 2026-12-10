@@ -1,5 +1,7 @@
 # Analytics, abandonment and agent-readable metrics
 
+[English](analytics.md) · [Español](analytics.es.md)
+
 This document covers what the platform measures, what (little) leaves the service, how the website
 must load PostHog, and how agents and humans use the metrics. The **platform database is the source of
 truth**; PostHog is an optional, trend-level view.
@@ -47,16 +49,16 @@ Guarantees:
 
 ## 2. Configuration
 
-| Variable                          | Default                                               | Notes                                                                                                                               |
-| --------------------------------- | ----------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| `POSTHOG_API_KEY`                 | —                                                     | project API key `phc_…`. Set **together** with `POSTHOG_HOST`; only one of the two = boot error                                     |
-| `POSTHOG_HOST`                    | —                                                     | https only, e.g. `https://eu.i.posthog.com`                                                                                         |
-| `ANALYTICS_PSEUDONYM_KEY`         | —                                                     | secret, ≥ 32 chars, HMAC key for pseudonymous ids. If PostHog is configured without it, analytics stays **off** (1 warning at boot) |
-| `ANALYTICS_SWEEP_SECONDS`         | `300`                                                 | abandonment sweep interval (30–86400); the sweep runs only while analytics is enabled                                               |
-| `ANALYTICS_RELAY_ENABLED`         | `true`                                                | landing relay (§6); active only when `POSTHOG_API_KEY` + `POSTHOG_HOST` are set (does **not** need the pseudonym key)               |
-| `ANALYTICS_RELAY_ORIGINS`         | `https://oliveratech.com,https://www.oliveratech.com` | exact bare https origins allowed to call the relay (no pattern, independent of `WEB_ALLOWED_ORIGINS`)                               |
-| `ANALYTICS_RELAY_RATE_PER_MINUTE` | `120`                                                 | per client IP (1–10000); the IP is an in-memory limiter key only                                                                    |
-| `ANALYTICS_RELAY_MAX_BODY_BYTES`  | `4096`                                                | request body cap (256–65536); larger = 413                                                                                          |
+| Variable                          | Default                                | Notes                                                                                                                               |
+| --------------------------------- | -------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `POSTHOG_API_KEY`                 | —                                      | project API key `phc_…`. Set **together** with `POSTHOG_HOST`; only one of the two = boot error                                     |
+| `POSTHOG_HOST`                    | —                                      | https only, e.g. `https://eu.i.posthog.com`                                                                                         |
+| `ANALYTICS_PSEUDONYM_KEY`         | —                                      | secret, ≥ 32 chars, HMAC key for pseudonymous ids. If PostHog is configured without it, analytics stays **off** (1 warning at boot) |
+| `ANALYTICS_SWEEP_SECONDS`         | `300`                                  | abandonment sweep interval (30–86400); the sweep runs only while analytics is enabled                                               |
+| `ANALYTICS_RELAY_ENABLED`         | `true`                                 | landing relay (§6); active only when `POSTHOG_API_KEY` + `POSTHOG_HOST` are set (does **not** need the pseudonym key)               |
+| `ANALYTICS_RELAY_ORIGINS`         | the public site's apex + `www` origins | exact bare https origins allowed to call the relay (no pattern, independent of `WEB_ALLOWED_ORIGINS`)                               |
+| `ANALYTICS_RELAY_RATE_PER_MINUTE` | `120`                                  | per client IP (1–10000); the IP is an in-memory limiter key only                                                                    |
+| `ANALYTICS_RELAY_MAX_BODY_BYTES`  | `4096`                                 | request body cap (256–65536); larger = 413                                                                                          |
 
 **Disable:** unset `POSTHOG_API_KEY` and `POSTHOG_HOST` (empty values count as unset). The platform then
 uses the no-op sink: no network, no errors. Conversation insights, the KB-gap list and all MCP metrics
@@ -98,6 +100,9 @@ All properties are bounded enums, integers, booleans or short slugs. `channel` �
 | `handoff_link_sent`        | a WhatsApp → web link (`create_handoff_link`) or a "Mi cuenta" → web link     | `reason` (`quote`/`purchase`/`long_support`/`voice_note`/`other`/`account`), `source_channel` (`whatsapp`/`account`) — never the token or url |
 | `handoff_link_opened`      | `resume_handoff` redeemed a link                                              | `reason`, `minutes_since_sent` bucket (`lt_15m`, `15m_1h`, `1h_6h`, `6h_24h`, `gt_24h`)                                                       |
 | `web_conversation_started` | ElevenLabs post-call webhook (first delivery); timestamp = conversation start | `channel` (`web_voice`/`web_chat`), `via_handoff`                                                                                             |
+| `invoice_issued`           | a provider reply was accepted as the charge's invoice (SIAT invoicing)        | `product_type`                                                                                                                                |
+| `invoice_failed`           | an automatic invoice did not get validated                                    | `product_type`, `reason` (`rejected`/`needs_review`/`max_attempts`/`provider_sla_exceeded`) — codes only                                      |
+| `invoice_not_requested`    | verified payment of an order recorded "sin factura" (no NIT, no razón social) | `product_type`                                                                                                                                |
 | `voice_minutes`            | same webhook, voice conversations only                                        | `minutes` (one decimal, 0–600), `over_limit` (duration > `VOICE_MAX_CALL_SECONDS`)                                                            |
 
 The handoff events use the lead pseudonym; the two web-conversation events use the lead pseudonym when the
