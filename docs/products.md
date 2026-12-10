@@ -58,7 +58,7 @@ Never let a plugin accept amounts: quantities and SKUs come from the agent, mone
 
 ### `workspace` (productivity-suite seats, reseller)
 
-- SKUs `ws-starter`, `ws-standard`; `per_unit_month`, terms 1 or 12 months, quantity 1–300; supports `new` and `renewal`.
+- SKUs `ws-starter`, `ws-standard`; `per_unit_month`, term 12 months only (any other term → `term_not_supported` until monthly billing exists: the 1-month price was below the wholesale monthly cost), quantity 1–300; supports `new` and `renewal`.
 - Facts: `{ domain }` (normalized lowercase, no trailing dot, validated hostname).
 - Eligibility via a `DnsResolver` port (NS, MX, TXT): no records ⇒ `domain_not_resolvable`; MX host
   ending with one of `WORKSPACE_EXISTING_TENANT_MX_SUFFIXES` ⇒ not eligible,
