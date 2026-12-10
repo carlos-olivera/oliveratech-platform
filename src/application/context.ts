@@ -5,11 +5,14 @@ import type { PriceTable } from '../domain/pricing/price-table.js';
 import type { ProductRegistry } from '../domain/products/registry.js';
 import type { Logger } from '../observability/logger.js';
 import type { DocumentStorage, EmailSender, GoogleOidcClient } from '../ports/accounts.js';
+import type { BusinessSchedule } from '../domain/business-hours.js';
+import { DEFAULT_ADD_USERS_PRODUCT_CODE, DEFAULT_PROVIDER_PRODUCT_CODES } from '../domain/invoice-request.js';
+import type { IssuerConfig } from '../domain/invoicing.js';
+import type { EmailWebhookVerifier, InboundEmailSource, InvoicingProvider } from '../ports/invoicing.js';
 import type { ChannelGateway } from '../ports/misc.js';
 import type { PaymentProvider } from '../ports/payments.js';
 import type {
   FinanceWebhookSender,
-  InvoiceEnqueuer,
   LicenseActiveWhatsAppHook,
   ResellerClubClient,
 } from '../ports/resellerclub.js';
@@ -171,6 +174,87 @@ export interface RcSettings {
   whatsappHook: LicenseActiveWhatsAppHook;
 }
 
+/** Replies of the invoicing provider through Resend Inbound (docs/siat-invoicing.md §5). */
+export interface InvoiceInboundSettings {
+  /** INVOICE_INBOUND_ENABLED and a webhook secret: the route exists and replies are processed. */
+  enabled: boolean;
+  source: InboundEmailSource | null;
+  verifier: EmailWebhookVerifier | null;
+  /** Lowercase From addresses accepted as provider replies (default: INVOICE_PROVIDER_EMAIL). */
+  allowedSenders: readonly string[];
+  /** INVOICE_INBOUND_REQUIRE_AUTH: DMARC pass, or DKIM pass aligned with the From domain. */
+  requireAuth: boolean;
+  /** INVOICE_PDF_REQUIRE_CONTENT_MATCH: a PDF whose content check is not `verified` goes to a human. */
+  requireContentMatch: boolean;
+}
+
+/** Automatic SIAT invoicing through an e-mail provider (docs/siat-invoicing.md). */
+export interface InvoicingSettings {
+  /** INVOICING_ENABLED and a configured provider: payments create invoice jobs instead of a human task. */
+  enabled: boolean;
+  provider: InvoicingProvider;
+  /** Issuer data (runtime configuration); required when enabled. */
+  issuer: IssuerConfig | null;
+  /** INVOICE_REQUIRE_BILLING_IDENTITY: issue_charge refuses until NIT/CI + razón social or "sin factura" is recorded. */
+  requireBillingIdentity: boolean;
+  /** INVOICE_EMAIL_DIRECT_SEND: false = delivery e-mail waits for board approval like other outbound. */
+  emailDirectSend: boolean;
+  /** `<catalogue type>/<sku>` → provider product code (one-year licences). */
+  productCodes: Readonly<Record<string, string>>;
+  addUsersProductCode: string;
+  /** Domain of our Message-IDs (the domain of INVOICE_PROVIDER_FROM). */
+  messageIdDomain: string;
+  /** Provider business hours and the SLA (open minutes) for a reply. */
+  schedule: BusinessSchedule;
+  slaMinutes: number;
+  /** Send attempts (transient failures) before a human task. */
+  maxAttempts: number;
+  /** Worker lease on a claimed job / inbound e-mail. */
+  leaseSeconds: number;
+  inbound: InvoiceInboundSettings;
+  /** Jitter source for backoff (tests pass a constant). */
+  random?: () => number;
+}
+
+const notConfiguredProvider: InvoicingProvider = {
+  name: 'none',
+  configured: false,
+  submit: async () => ({ status: 'rejected', reasonCode: 'invoicing_not_configured' }),
+  requestVoid: async () => ({ status: 'rejected', reasonCode: 'invoicing_not_configured' }),
+  health: async () => ({ ok: false, detail: 'not_configured' }),
+};
+
+/** mon-fri 08:00-18:00; sat 08:00-16:00 in America/La_Paz (the documented default). */
+export const DEFAULT_PROVIDER_SCHEDULE: BusinessSchedule = {
+  timeZone: 'America/La_Paz',
+  week: [null, [480, 1080], [480, 1080], [480, 1080], [480, 1080], [480, 1080], [480, 960]],
+  holidays: new Set(),
+};
+
+/** Absent settings (older wiring, most tests): invoicing off, billing identity not required. */
+export const DEFAULT_INVOICING_SETTINGS: InvoicingSettings = {
+  enabled: false,
+  provider: notConfiguredProvider,
+  issuer: null,
+  requireBillingIdentity: false,
+  emailDirectSend: false,
+  productCodes: DEFAULT_PROVIDER_PRODUCT_CODES,
+  addUsersProductCode: DEFAULT_ADD_USERS_PRODUCT_CODE,
+  messageIdDomain: 'localhost',
+  schedule: DEFAULT_PROVIDER_SCHEDULE,
+  slaMinutes: 120,
+  maxAttempts: 8,
+  leaseSeconds: 120,
+  inbound: {
+    enabled: false,
+    source: null,
+    verifier: null,
+    allowedSenders: [],
+    requireAuth: true,
+    requireContentMatch: false,
+  },
+};
+
 /** Everything application services need. Built once by the composition root (src/app.ts). */
 export interface AppContext {
   repos: Repos;
@@ -194,8 +278,18 @@ export interface AppContext {
   accounts?: AccountSettings;
   /** Wholesaler balance gate; absent/null = disabled (OT_RC_ENABLED=false). */
   rc?: RcSettings | null;
-  /** Tax-invoice hook called once per verified payment; absent = no-op. */
-  invoices?: InvoiceEnqueuer;
+  /** SIAT invoicing; absent = defaults (off: invoice_due tasks for humans, as before). */
+  invoicing?: InvoicingSettings;
+}
+
+export function invoicingOf(ctx: AppContext): InvoicingSettings {
+  return ctx.invoicing ?? DEFAULT_INVOICING_SETTINGS;
+}
+
+/** Jobs are created only when invoicing is enabled with a configured provider and issuer data. */
+export function invoicingActive(ctx: AppContext): boolean {
+  const s = invoicingOf(ctx);
+  return s.enabled && s.provider.configured && s.issuer !== null;
 }
 
 export function accountsOf(ctx: AppContext): AccountSettings {

@@ -117,11 +117,12 @@ describe.skipIf(!DATABASE_URL)('handoff + web voice on Postgres (integration)', 
     await copyFile(join(MIGRATIONS_DIR, '004_handoff_voice.sql'), join(tmp, '004_handoff_voice.sql'));
     expect(await migrate(pool, tmp)).toEqual(['004_handoff_voice.sql']);
     expect(await migrate(pool, tmp)).toEqual([]);
-    // Later migrations (005 customer accounts, 006 invoice billing identity, 008/009 RC) apply on top;
-    // the rest of this file uses the full schema.
+    // Later migrations (005 customer accounts, 006 invoice billing identity, 007 SIAT invoicing, 008/009 RC)
+    // apply on top; the rest of this file uses the full schema.
     expect(await migrate(pool)).toEqual([
       '005_customer_accounts.sql',
       '006_invoice_billing_identity.sql',
+      '007_siat_invoicing.sql',
       '008_rc_balance.sql',
       '009_rc_limits.sql',
     ]);

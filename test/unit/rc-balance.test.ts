@@ -13,6 +13,7 @@ import {
 import {
   createHarness,
   type Harness,
+  invoiceTrail,
   payQuote,
   TEST_FINANCE_EMAIL,
   TEST_RC_CUSTOMER_ID,
@@ -205,7 +206,7 @@ describe('RC gate disabled (OT_RC_ENABLED=false): previous behaviour', () => {
     expect(h.wholesaler.calls).toHaveLength(1);
     expect(await h.repos.rc.getGate(q.orderId)).toBeNull();
     expect(await h.repos.rc.ledgerTotals()).toEqual([]);
-    expect(h.invoices.orderIds).toEqual([q.orderId]);
+    expect(await invoiceTrail(h, q.quoteId)).toEqual({ jobs: 0, tasks: 1 });
     const status = await h.call('sales', 'get_order_status', { order_id: q.orderId });
     expect(status.data).not.toHaveProperty('fulfillment');
     expect((await acceptNotice(h, q.orderId, q.quoteId)).error.code).toBe('conflict');
@@ -270,7 +271,7 @@ describe('RC gate: fits path (reservation → automatic activation)', () => {
     expect(ledger.find((e) => e.kind === 'balance_snapshot')?.balanceAfterMinor).toBe(7600);
     expect(gate?.currency).toBe('BOB');
     // Invoice hook at payment confirmation, exactly once.
-    expect(h.invoices.orderIds).toEqual([q.orderId]);
+    expect(await invoiceTrail(h, q.quoteId)).toEqual({ jobs: 0, tasks: 1 });
     // No finance alert on the happy path.
     expect(h.email.sent.filter((m) => m.tag.startsWith('rc_'))).toEqual([]);
 
@@ -278,7 +279,7 @@ describe('RC gate: fits path (reservation → automatic activation)', () => {
     await h.services.fulfillment.advance(q.orderId);
     await payQuote(h, q.quoteId);
     expect(h.rcClient?.calls).toHaveLength(1);
-    expect(h.invoices.orderIds).toEqual([q.orderId]);
+    expect(await invoiceTrail(h, q.quoteId)).toEqual({ jobs: 0, tasks: 1 });
   });
 
   it('re-checks the real balance before buying: no longer fits → awaiting_balance, no RC call', async () => {
@@ -420,7 +421,7 @@ describe('RC gate: pending-balance path', () => {
     await h.services.rc?.flush();
     expect(await state(h, q.orderId)).toBe('awaiting_balance');
     expect(h.rcClient?.calls).toHaveLength(0);
-    expect(h.invoices.orderIds).toEqual([q.orderId]);
+    expect(await invoiceTrail(h, q.quoteId)).toEqual({ jobs: 0, tasks: 1 });
     const gate = await h.repos.rc.getGate(q.orderId);
     // Paid Tuesday 08:00 La Paz → SLA 10:00 La Paz.
     expect(gate?.slaDueAt?.toISOString()).toBe('2026-03-10T14:00:00.000Z');

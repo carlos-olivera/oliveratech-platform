@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type pg from 'pg';
@@ -8,11 +8,18 @@ import { FakeResellerClubClient } from '../../src/adapters/resellerclub/fake-cli
 import { createPool, migrate, MIGRATIONS_DIR } from '../../src/adapters/postgres/db.js';
 import { createPgRepos, pgTx } from '../../src/adapters/postgres/repos.js';
 import { ManualClock } from '../../src/domain/clock.js';
-import { createHarness, type Harness, payQuote, TEST_RC_COSTS, TEST_RC_PLANS } from '../helpers/harness.js';
+import {
+  createHarness,
+  type Harness,
+  invoiceTrail,
+  payQuote,
+  TEST_RC_COSTS,
+  TEST_RC_PLANS,
+} from '../helpers/harness.js';
 
 /**
- * Migration 008 and the ResellerClub balance gate on Postgres: additive on top of 001–006 (gap at 007
- * tolerated), re-runnable, append-only RC ledger, and the race-safety that the in-memory adapter can only
+ * Migration 008 and the ResellerClub balance gate on Postgres: additive on top of 001–007 (SIAT invoicing),
+ * re-runnable, append-only RC ledger, and the race-safety that the in-memory adapter can only
  * emulate — two service instances (separate in-process serializers) on one database must still never
  * reserve the same dollars twice or activate an order twice. Runs only with DATABASE_URL; every scenario
  * gets a fresh schema dropped afterwards.
@@ -108,7 +115,7 @@ describe.skipIf(!DATABASE_URL)('ResellerClub balance gate on Postgres (integrati
     return q;
   }
 
-  it('008 applies on top of 001–006 (gap at 007 tolerated), is re-runnable, and a later 007 still applies', async () => {
+  it('008 applies on top of 001–007 (SIAT invoicing) and is re-runnable', async () => {
     const pool = await freshPool(false);
     const dir = join(tmp, 'm');
     await rm(dir, { recursive: true, force: true });
@@ -120,9 +127,10 @@ describe.skipIf(!DATABASE_URL)('ResellerClub balance gate on Postgres (integrati
       '004_handoff_voice.sql',
       '005_customer_accounts.sql',
       '006_invoice_billing_identity.sql',
+      '007_siat_invoicing.sql',
     ])
       await copyFile(join(MIGRATIONS_DIR, f), join(dir, f));
-    expect(await migrate(pool, dir)).toHaveLength(6);
+    expect(await migrate(pool, dir)).toHaveLength(7);
     const at = new Date('2026-03-01T12:00:00Z');
     await pool.query(
       `INSERT INTO leads (id, contact_channel, contact_handle, stage, locale, created_at, last_activity_at)
@@ -163,13 +171,6 @@ describe.skipIf(!DATABASE_URL)('ResellerClub balance gate on Postgres (integrati
         `INSERT INTO rc_ledger (id, order_id, kind, currency, amount_minor, created_by, created_at) VALUES ('rcl_c', 'ord_pre8', 'reservation', 'BOLIVIANOS', 1, 't', now())`,
       ),
     ).rejects.toThrow();
-
-    // The branch holding 007 merges later: the runner applies it after 008.
-    await writeFile(
-      join(dir, '007_other_branch.sql'),
-      'CREATE TABLE IF NOT EXISTS other_branch_fixture (id int);\n',
-    );
-    expect(await migrate(pool, dir)).toEqual(['007_other_branch.sql']);
   });
 
   it('fits path on Postgres: reservation, single RC order, consumed reservation, ledger rows', async () => {
@@ -186,7 +187,7 @@ describe.skipIf(!DATABASE_URL)('ResellerClub balance gate on Postgres (integrati
       'rc_debit',
       'balance_snapshot',
     ]);
-    expect(h.invoices.orderIds).toEqual([q.orderId]);
+    expect(await invoiceTrail(h, q.quoteId)).toEqual({ jobs: 0, tasks: 1 });
     await h.services.fulfillment.advance(q.orderId);
     expect(client.calls).toHaveLength(1);
   });

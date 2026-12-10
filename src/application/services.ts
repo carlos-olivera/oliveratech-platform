@@ -1,4 +1,8 @@
 import { AccountService } from './account-service.js';
+import { BillingIdentityService } from './billing-identity-service.js';
+import { InvoiceSmokeService } from './invoice-smoke-service.js';
+import { InvoiceInboundService } from './invoice-inbound-service.js';
+import { InvoiceIssuanceService } from './invoice-issuance-service.js';
 import { AbandonmentSweep, AnalyticsService } from './analytics-service.js';
 import { BoardService } from './board-service.js';
 import { ChannelGatewayService } from './channel-gateway-service.js';
@@ -47,6 +51,10 @@ export interface Services {
   /** Wholesaler (ResellerClub) balance gate and its release/SLA/reconcile service; null when OT_RC_ENABLED=false. */
   rc: RcBalanceService | null;
   rcRelease: RcReleaseService | null;
+  billing: BillingIdentityService;
+  invoicing: InvoiceIssuanceService;
+  invoiceInbound: InvoiceInboundService;
+  invoiceSmoke: InvoiceSmokeService;
 }
 
 export function createServices(
@@ -70,7 +78,13 @@ export function createServices(
   const quotes = new QuoteService(ctx, rc);
   const charges = new ChargeService(ctx, chargeOpts, rc);
   const handoffs = new HandoffService(ctx);
-  accounts = new AccountService(ctx, quotes, charges, handoffs, rc);
+  const billing = new BillingIdentityService(ctx, crm);
+  accounts = new AccountService(ctx, quotes, charges, handoffs, billing, rc);
+  const invoicing = new InvoiceIssuanceService(ctx, accounts, messaging, billing);
+  accounts.beforeManualInvoice = (chargeId, actor) => invoicing.prepareManualRecord(chargeId, actor);
+  const invoiceSmoke = new InvoiceSmokeService(ctx);
+  const invoiceInbound = new InvoiceInboundService(ctx, invoicing, invoiceSmoke);
+  invoicing.inbound = invoiceInbound;
   return {
     ctx,
     crm,
@@ -78,7 +92,7 @@ export function createServices(
     charges,
     fulfillment,
     messaging,
-    paymentEvents: new PaymentEventService(ctx, verifier, fulfillment, messaging, accounts, rc),
+    paymentEvents: new PaymentEventService(ctx, verifier, fulfillment, messaging, accounts, invoicing, rc),
     finance: new FinanceService(ctx),
     board: new BoardService(ctx),
     privacy: new PrivacyService(ctx, crm, accounts),
@@ -97,5 +111,9 @@ export function createServices(
     renewalReminders: new RenewalReminderService(ctx, crm, messaging),
     rc,
     rcRelease: rc ? new RcReleaseService(ctx, rc, fulfillment) : null,
+    billing,
+    invoicing,
+    invoiceInbound,
+    invoiceSmoke,
   };
 }

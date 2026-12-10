@@ -137,6 +137,24 @@ export function createWorkspacePlugin(opts: WorkspacePluginOptions): ProductType
         minQuantity: 1,
         maxQuantity: 300,
       },
+      // Listed for invoicing (provider product codes) and quotes; without a price entry in the active
+      // table they stay non-quotable (`price_not_configured`). 12 months only, like every workspace SKU.
+      {
+        sku: 'ws-plus',
+        title: 'Business Plus seat',
+        pricingUnit: 'per_unit_month',
+        termsMonths: [12],
+        minQuantity: 1,
+        maxQuantity: 300,
+      },
+      {
+        sku: 'ws-enterprise',
+        title: 'Enterprise Plus seat',
+        pricingUnit: 'per_unit_month',
+        termsMonths: [12],
+        minQuantity: 1,
+        maxQuantity: 300,
+      },
     ],
     factsSchema: workspaceFactsSchema,
     lifecycle: {

@@ -40,7 +40,9 @@ import {
   parseRateMicros6,
   rateToFixed6,
 } from '../../domain/rc-limits.js';
-import type { Repos, TransactionRunner } from '../../ports/repositories.js';
+import type { BillingIdentity, InvoiceJob, InvoiceSmokeJob } from '../../domain/invoicing.js';
+import { normalizeMessageId, type InboundEmail } from '../../domain/inbound-email.js';
+import type { InvoiceJobPatch, Repos, TransactionRunner } from '../../ports/repositories.js';
 import type { Queryable } from './db.js';
 
 /* eslint-disable @typescript-eslint/no-explicit-any -- row mappers convert untyped pg rows */
@@ -136,7 +138,8 @@ const toSubscription = (r: Row): Subscription => ({
 });
 
 /** `issued_on` is selected as text (`YYYY-MM-DD`): a pg `date` would be parsed at local midnight. */
-const INVOICE_COLS = `id, customer_id, order_id, charge_id, kind, siat_number, cuf, issued_on::text AS issued_on, pdf_ref, legal_name, nit, created_by, created_at`;
+const INVOICE_COLS = `id, customer_id, order_id, charge_id, kind, siat_number, cuf, issued_on::text AS issued_on, pdf_ref, legal_name, nit, created_by, created_at,
+  status, provider, provider_ref, pdf_sha256, validated_at, voided_at, void_reason_code, void_case_id, job_id`;
 const toInvoice = (r: Row): Invoice => ({
   id: r.id,
   customerId: r.customer_id,
@@ -151,7 +154,241 @@ const toInvoice = (r: Row): Invoice => ({
   nit: r.nit,
   createdBy: r.created_by,
   createdAt: d(r.created_at),
+  status: r.status ?? null,
+  provider: r.provider ?? null,
+  providerRef: r.provider_ref ?? null,
+  pdfSha256: r.pdf_sha256 ?? null,
+  validatedAt: dn(r.validated_at),
+  voidedAt: dn(r.voided_at),
+  voidReasonCode:
+    r.void_reason_code === null || r.void_reason_code === undefined ? null : num(r.void_reason_code),
+  voidCaseId: r.void_case_id ?? null,
+  jobId: r.job_id ?? null,
 });
+
+const toBilling = (r: Row): BillingIdentity => ({
+  orderId: r.order_id,
+  invoiceRequested: r.invoice_requested,
+  documentType:
+    r.document_type === null ? null : (num(r.document_type) as NonNullable<BillingIdentity['documentType']>),
+  documentNumber: r.document_number,
+  complement: r.complement,
+  legalName: r.legal_name,
+  invoiceEmail: r.invoice_email,
+  nitVerification: r.nit_verification,
+  exceptionCode: num(r.exception_code) as 0 | 1,
+  exceptionApprovedBy: r.exception_approved_by,
+  source: r.source,
+  setBy: r.set_by,
+  createdAt: d(r.created_at),
+  updatedAt: d(r.updated_at),
+});
+
+const toJob = (r: Row): InvoiceJob => ({
+  id: r.id,
+  chargeId: r.charge_id,
+  orderId: r.order_id,
+  seq: num(r.seq),
+  idempotencyKey: r.idempotency_key,
+  status: r.status,
+  attempts: num(r.attempts),
+  nextAttemptAt: d(r.next_attempt_at),
+  lockedUntil: dn(r.locked_until),
+  lockToken: r.lock_token,
+  paidAt: d(r.paid_at),
+  lastErrorCode: r.last_error_code,
+  provider: r.provider,
+  providerReference: r.provider_reference,
+  requestMessageId: r.request_message_id,
+  lastMessageId: r.last_message_id,
+  requestEmailId: r.request_email_id,
+  sentAt: dn(r.sent_at),
+  sendOutcomeUnknownAt: dn(r.send_outcome_unknown_at),
+  slaDueAt: dn(r.sla_due_at),
+  resendCount: num(r.resend_count),
+  addUsersQuantity:
+    r.add_users_quantity === null || r.add_users_quantity === undefined ? null : num(r.add_users_quantity),
+  needsReviewReason: r.needs_review_reason,
+  invoiceNumber: r.invoice_number,
+  pdfRef: r.pdf_ref,
+  pdfSha256: r.pdf_sha256,
+  pdfContentCheck: r.pdf_content_check,
+  inboundEmailId: r.inbound_email_id,
+  validatedAt: dn(r.validated_at),
+  escalatedAt: dn(r.escalated_at),
+  escalationReason: r.escalation_reason,
+  emailQueuedAt: dn(r.email_queued_at),
+  emailedAt: dn(r.emailed_at),
+  emailAttempts: num(r.email_attempts),
+  voidRequestedAt: dn(r.void_requested_at),
+  voidMessageId: r.void_message_id,
+  voidEmailId: r.void_email_id,
+  voidedAt: dn(r.voided_at),
+  voidReasonCode:
+    r.void_reason_code === null || r.void_reason_code === undefined ? null : num(r.void_reason_code),
+  voidCaseId: r.void_case_id,
+  createdBy: r.created_by,
+  createdAt: d(r.created_at),
+  updatedAt: d(r.updated_at),
+});
+
+/** camelCase patch keys → columns (whitelist: nothing else can be written through a patch). */
+const JOB_COLUMNS: Record<keyof InvoiceJobPatch, string> = {
+  status: 'status',
+  attempts: 'attempts',
+  nextAttemptAt: 'next_attempt_at',
+  lockedUntil: 'locked_until',
+  lockToken: 'lock_token',
+  paidAt: 'paid_at',
+  lastErrorCode: 'last_error_code',
+  provider: 'provider',
+  providerReference: 'provider_reference',
+  requestMessageId: 'request_message_id',
+  lastMessageId: 'last_message_id',
+  requestEmailId: 'request_email_id',
+  sentAt: 'sent_at',
+  sendOutcomeUnknownAt: 'send_outcome_unknown_at',
+  slaDueAt: 'sla_due_at',
+  resendCount: 'resend_count',
+  addUsersQuantity: 'add_users_quantity',
+  needsReviewReason: 'needs_review_reason',
+  invoiceNumber: 'invoice_number',
+  pdfRef: 'pdf_ref',
+  pdfSha256: 'pdf_sha256',
+  pdfContentCheck: 'pdf_content_check',
+  inboundEmailId: 'inbound_email_id',
+  validatedAt: 'validated_at',
+  escalatedAt: 'escalated_at',
+  escalationReason: 'escalation_reason',
+  emailQueuedAt: 'email_queued_at',
+  emailedAt: 'emailed_at',
+  emailAttempts: 'email_attempts',
+  voidRequestedAt: 'void_requested_at',
+  voidMessageId: 'void_message_id',
+  voidEmailId: 'void_email_id',
+  voidedAt: 'voided_at',
+  voidReasonCode: 'void_reason_code',
+  voidCaseId: 'void_case_id',
+  updatedAt: 'updated_at',
+};
+
+const INVOICE_PATCH_COLUMNS: Record<string, string> = {
+  siatNumber: 'siat_number',
+  cuf: 'cuf',
+  issuedOn: 'issued_on',
+  pdfRef: 'pdf_ref',
+  legalName: 'legal_name',
+  nit: 'nit',
+  status: 'status',
+  provider: 'provider',
+  providerRef: 'provider_ref',
+  pdfSha256: 'pdf_sha256',
+  validatedAt: 'validated_at',
+  voidedAt: 'voided_at',
+  voidReasonCode: 'void_reason_code',
+  voidCaseId: 'void_case_id',
+  jobId: 'job_id',
+};
+
+/** `SET a = $2, b = $3 …` from a whitelisted patch; values follow `offset`. */
+function setClause(patch: Record<string, unknown>, columns: Record<string, string>, offset: number) {
+  const sets: string[] = [];
+  const values: unknown[] = [];
+  for (const [k, v] of Object.entries(patch)) {
+    if (v === undefined) continue;
+    const col = columns[k];
+    if (!col) throw new Error(`unknown patch field ${k}`);
+    values.push(v);
+    sets.push(`${col} = $${offset + values.length}${col === 'issued_on' ? '::date' : ''}`);
+  }
+  return { sets, values };
+}
+
+/** Claimable at $2 (= now): the same predicate as the memory adapter. */
+const JOB_CLAIMABLE_SQL = `escalated_at IS NULL AND (
+  (status IN ('queued','failed_retryable') AND next_attempt_at <= $2)
+  OR (status = 'sending' AND (locked_until IS NULL OR locked_until < $2)))`;
+
+/** Same predicate as the memory adapter (pending with a back-off in locked_until, or an expired lease). */
+const INBOUND_CLAIMABLE_SQL = `((status = 'pending' AND (locked_until IS NULL OR locked_until <= $2))
+  OR (status = 'processing' AND (locked_until IS NULL OR locked_until < $2)))`;
+
+const toInbound = (r: Row): InboundEmail => ({
+  id: r.id,
+  providerEmailId: r.provider_email_id,
+  svixId: r.svix_id,
+  receivedAt: d(r.received_at),
+  fromAddress: r.from_address,
+  fromHash: r.from_hash,
+  subject: r.subject,
+  status: r.status,
+  reason: r.reason,
+  matchedJobId: r.matched_job_id,
+  smokeJobId: r.smoke_job_id ?? null,
+  attachmentSha256: r.attachment_sha256,
+  fiscalDocumentRef: r.fiscal_document_ref,
+  attempts: num(r.attempts),
+  lockedUntil: dn(r.locked_until),
+  processedAt: dn(r.processed_at),
+});
+
+const INBOUND_COLUMNS: Record<string, string> = {
+  fromAddress: 'from_address',
+  fromHash: 'from_hash',
+  subject: 'subject',
+  status: 'status',
+  reason: 'reason',
+  matchedJobId: 'matched_job_id',
+  smokeJobId: 'smoke_job_id',
+  attachmentSha256: 'attachment_sha256',
+  fiscalDocumentRef: 'fiscal_document_ref',
+  attempts: 'attempts',
+  lockedUntil: 'locked_until',
+  processedAt: 'processed_at',
+};
+
+const toSmokeJob = (r: Row): InvoiceSmokeJob => ({
+  id: r.id,
+  providerReference: r.provider_reference,
+  idempotencyKey: r.idempotency_key,
+  requestMessageId: r.request_message_id,
+  requestEmailId: r.request_email_id,
+  status: r.status,
+  lastErrorCode: r.last_error_code,
+  deliveryEmail: r.delivery_email,
+  sentAt: dn(r.sent_at),
+  matchMethod: r.match_method,
+  needsReviewReason: r.needs_review_reason,
+  pdfRef: r.pdf_ref,
+  pdfSha256: r.pdf_sha256,
+  inboundEmailId: r.inbound_email_id,
+  validatedAt: dn(r.validated_at),
+  deliveryStatus: r.delivery_status,
+  deliveryEmailId: r.delivery_email_id,
+  deliveredAt: dn(r.delivered_at),
+  createdBy: r.created_by,
+  createdAt: d(r.created_at),
+  updatedAt: d(r.updated_at),
+});
+
+const SMOKE_COLUMNS: Record<string, string> = {
+  requestMessageId: 'request_message_id',
+  requestEmailId: 'request_email_id',
+  status: 'status',
+  lastErrorCode: 'last_error_code',
+  deliveryEmail: 'delivery_email',
+  sentAt: 'sent_at',
+  matchMethod: 'match_method',
+  needsReviewReason: 'needs_review_reason',
+  pdfRef: 'pdf_ref',
+  pdfSha256: 'pdf_sha256',
+  inboundEmailId: 'inbound_email_id',
+  validatedAt: 'validated_at',
+  deliveryStatus: 'delivery_status',
+  deliveryEmailId: 'delivery_email_id',
+  deliveredAt: 'delivered_at',
+  updatedAt: 'updated_at',
+};
 
 const toOrderLink = (r: Row): CustomerOrderLink => ({
   orderId: r.order_id,
@@ -313,8 +550,8 @@ const toAdminAudit = (r: Row): RcAdminAuditEntry => ({
   createdAt: d(r.created_at),
 });
 
-/** `SET a = $2, b = $3` for an allow-listed patch; params start after `offset`. */
-function setClause(patch: Record<string, unknown>, columns: Record<string, string>, offset: number) {
+/** `SET a = $2, b = $3` for an allow-listed RC patch (unknown keys skipped); params start after `offset`. */
+function rcSetClause(patch: Record<string, unknown>, columns: Record<string, string>, offset: number) {
   const sets: string[] = [];
   const params: unknown[] = [];
   for (const [k, v] of Object.entries(patch)) {
@@ -508,6 +745,7 @@ const toOutbox = (r: Row): OutboxMessage => ({
   decidedAt: dn(r.decided_at),
   contactId: r.contact_id ?? null,
   subscriptionId: r.subscription_id ?? null,
+  invoiceJobId: r.invoice_job_id ?? null,
 });
 
 const toEvent = (r: Row): PaymentEventRecord => ({
@@ -1304,8 +1542,8 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
     outbox: {
       async insert(m) {
         await q(
-          `INSERT INTO outbox (id, lead_id, thread_id, channel, kind, template_id, order_id, body, band, reasons, status, created_by, created_at, decided_by, decided_at, contact_id, subscription_id)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
+          `INSERT INTO outbox (id, lead_id, thread_id, channel, kind, template_id, order_id, body, band, reasons, status, created_by, created_at, decided_by, decided_at, contact_id, subscription_id, invoice_job_id)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)`,
           [
             m.id,
             m.leadId,
@@ -1324,10 +1562,13 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
             m.decidedAt,
             m.contactId ?? null,
             m.subscriptionId ?? null,
+            m.invoiceJobId ?? null,
           ],
         );
       },
       get: (id) => one('SELECT * FROM outbox WHERE id = $1', [id], toOutbox),
+      listForInvoiceJob: (jobId) =>
+        many('SELECT * FROM outbox WHERE invoice_job_id = $1 ORDER BY created_at, id', [jobId], toOutbox),
       async decide(id, status, by, at) {
         await q('UPDATE outbox SET status = $2, decided_by = $3, decided_at = $4 WHERE id = $1', [
           id,
@@ -2096,8 +2337,9 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
     invoices: {
       async insert(i) {
         await q(
-          `INSERT INTO invoices (id, customer_id, order_id, charge_id, kind, siat_number, cuf, issued_on, pdf_ref, legal_name, nit, created_by, created_at)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8::date,$9,$10,$11,$12,$13)`,
+          `INSERT INTO invoices (id, customer_id, order_id, charge_id, kind, siat_number, cuf, issued_on, pdf_ref, legal_name, nit, created_by, created_at,
+             status, provider, provider_ref, pdf_sha256, validated_at, voided_at, void_reason_code, void_case_id, job_id)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8::date,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)`,
           [
             i.id,
             i.customerId,
@@ -2112,10 +2354,24 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
             i.nit,
             i.createdBy,
             i.createdAt,
+            i.status ?? null,
+            i.provider ?? null,
+            i.providerRef ?? null,
+            i.pdfSha256 ?? null,
+            i.validatedAt ?? null,
+            i.voidedAt ?? null,
+            i.voidReasonCode ?? null,
+            i.voidCaseId ?? null,
+            i.jobId ?? null,
           ],
         );
       },
       get: (id) => one(`SELECT ${INVOICE_COLS} FROM invoices WHERE id = $1`, [id], toInvoice),
+      async update(id, patch) {
+        const { sets, values } = setClause(patch, INVOICE_PATCH_COLUMNS, 1);
+        if (sets.length === 0) return;
+        await q(`UPDATE invoices SET ${sets.join(', ')} WHERE id = $1`, [id, ...values]);
+      },
       getByChargeKind: (chargeId, kind) =>
         one(
           `SELECT ${INVOICE_COLS} FROM invoices WHERE charge_id = $1 AND kind = $2`,
@@ -2132,7 +2388,9 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
         const r = await q(
           `UPDATE invoices SET legal_name = COALESCE(legal_name, $2), nit = COALESCE(nit, $3)
             WHERE customer_id = $1
-              AND (($2::text IS NOT NULL AND legal_name IS NULL) OR ($3::text IS NOT NULL AND nit IS NULL))`,
+              AND (($2::text IS NOT NULL AND legal_name IS NULL) OR ($3::text IS NOT NULL AND nit IS NULL))
+              AND NOT EXISTS (SELECT 1 FROM billing_identities b
+                              WHERE b.order_id = invoices.order_id AND NOT b.invoice_requested)`,
           [customerId, identity.legalName, identity.nit],
         );
         return r.rowCount ?? 0;
@@ -2302,6 +2560,375 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
           toSession,
         ),
     },
+    billingIdentities: {
+      get: (orderId) => one('SELECT * FROM billing_identities WHERE order_id = $1', [orderId], toBilling),
+      async upsert(b) {
+        await q(
+          `INSERT INTO billing_identities (order_id, invoice_requested, document_type, document_number, complement, legal_name,
+             invoice_email, nit_verification, exception_code, exception_approved_by, source, set_by, created_at, updated_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+           ON CONFLICT (order_id) DO UPDATE SET invoice_requested = EXCLUDED.invoice_requested,
+             document_type = EXCLUDED.document_type,
+             document_number = EXCLUDED.document_number, complement = EXCLUDED.complement,
+             legal_name = EXCLUDED.legal_name, invoice_email = EXCLUDED.invoice_email,
+             nit_verification = EXCLUDED.nit_verification, exception_code = EXCLUDED.exception_code,
+             exception_approved_by = EXCLUDED.exception_approved_by, source = EXCLUDED.source,
+             set_by = EXCLUDED.set_by, updated_at = EXCLUDED.updated_at`,
+          [
+            b.orderId,
+            b.invoiceRequested,
+            b.documentType,
+            b.documentNumber,
+            b.complement,
+            b.legalName,
+            b.invoiceEmail,
+            b.nitVerification,
+            b.exceptionCode,
+            b.exceptionApprovedBy,
+            b.source,
+            b.setBy,
+            b.createdAt,
+            b.updatedAt,
+          ],
+        );
+      },
+      listForOrders: (ids) =>
+        ids.length === 0
+          ? Promise.resolve([])
+          : many(
+              'SELECT * FROM billing_identities WHERE order_id = ANY($1::text[]) ORDER BY order_id',
+              [ids],
+              toBilling,
+            ),
+      listNotRequested: (limit) =>
+        many(
+          'SELECT * FROM billing_identities WHERE NOT invoice_requested ORDER BY updated_at DESC, order_id LIMIT $1',
+          [limit],
+          toBilling,
+        ),
+    },
+    invoiceSmokeJobs: {
+      async insert(x) {
+        await q(
+          `INSERT INTO invoice_smoke_jobs (id, is_test, provider_reference, idempotency_key, request_message_id, request_email_id,
+             status, last_error_code, delivery_email, sent_at, match_method, needs_review_reason, pdf_ref, pdf_sha256,
+             inbound_email_id, validated_at, delivery_status, delivery_email_id, delivered_at, created_by, created_at, updated_at)
+           VALUES ($1,true,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)`,
+          [
+            x.id,
+            x.providerReference,
+            x.idempotencyKey,
+            x.requestMessageId,
+            x.requestEmailId,
+            x.status,
+            x.lastErrorCode,
+            x.deliveryEmail,
+            x.sentAt,
+            x.matchMethod,
+            x.needsReviewReason,
+            x.pdfRef,
+            x.pdfSha256,
+            x.inboundEmailId,
+            x.validatedAt,
+            x.deliveryStatus,
+            x.deliveryEmailId,
+            x.deliveredAt,
+            x.createdBy,
+            x.createdAt,
+            x.updatedAt,
+          ],
+        );
+      },
+      get: (id) => one('SELECT * FROM invoice_smoke_jobs WHERE id = $1', [id], toSmokeJob),
+      getByReference: (ref) =>
+        one('SELECT * FROM invoice_smoke_jobs WHERE provider_reference = $1', [ref], toSmokeJob),
+      findByMessageIds: (ids) => {
+        const wanted = [...new Set(ids.map(normalizeMessageId))];
+        if (wanted.length === 0) return Promise.resolve([]);
+        return many(
+          `SELECT * FROM invoice_smoke_jobs WHERE lower(btrim(request_message_id, '<>')) = ANY($1::text[]) ORDER BY id`,
+          [wanted],
+          toSmokeJob,
+        );
+      },
+      findByOutboundEmailId: (emailId) =>
+        one(
+          'SELECT * FROM invoice_smoke_jobs WHERE request_email_id = $1 ORDER BY id LIMIT 1',
+          [emailId],
+          toSmokeJob,
+        ),
+      async update(id, patch) {
+        const { sets, values } = setClause(patch, SMOKE_COLUMNS, 1);
+        if (sets.length === 0) return;
+        await q(`UPDATE invoice_smoke_jobs SET ${sets.join(', ')} WHERE id = $1`, [id, ...values]);
+      },
+      async transition(id, from, patch) {
+        const { sets, values } = setClause(patch, SMOKE_COLUMNS, 2);
+        if (sets.length === 0) return false;
+        const r = await q(
+          `UPDATE invoice_smoke_jobs SET ${sets.join(', ')} WHERE id = $1 AND status = ANY($2::text[])`,
+          [id, [...from], ...values],
+        );
+        return r.rowCount === 1;
+      },
+    },
+    invoiceJobs: {
+      async insertIfNew(x) {
+        const r = await q(
+          `INSERT INTO invoice_jobs (id, charge_id, order_id, seq, idempotency_key, status, attempts, next_attempt_at, locked_until, lock_token, paid_at, last_error_code, provider, provider_reference, request_message_id, last_message_id, request_email_id, sent_at, send_outcome_unknown_at, sla_due_at, resend_count, add_users_quantity, needs_review_reason, invoice_number, pdf_ref, pdf_sha256, pdf_content_check, inbound_email_id, validated_at, escalated_at, escalation_reason, email_queued_at, emailed_at, email_attempts, void_requested_at, void_message_id, void_email_id, voided_at, void_reason_code, void_case_id, created_by, created_at, updated_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40,$41,$42,$43)
+           ON CONFLICT (charge_id, seq) DO NOTHING`,
+          [
+            x.id,
+            x.chargeId,
+            x.orderId,
+            x.seq,
+            x.idempotencyKey,
+            x.status,
+            x.attempts,
+            x.nextAttemptAt,
+            x.lockedUntil,
+            x.lockToken,
+            x.paidAt,
+            x.lastErrorCode,
+            x.provider,
+            x.providerReference,
+            x.requestMessageId,
+            x.lastMessageId,
+            x.requestEmailId,
+            x.sentAt,
+            x.sendOutcomeUnknownAt,
+            x.slaDueAt,
+            x.resendCount,
+            x.addUsersQuantity,
+            x.needsReviewReason,
+            x.invoiceNumber,
+            x.pdfRef,
+            x.pdfSha256,
+            x.pdfContentCheck,
+            x.inboundEmailId,
+            x.validatedAt,
+            x.escalatedAt,
+            x.escalationReason,
+            x.emailQueuedAt,
+            x.emailedAt,
+            x.emailAttempts,
+            x.voidRequestedAt,
+            x.voidMessageId,
+            x.voidEmailId,
+            x.voidedAt,
+            x.voidReasonCode,
+            x.voidCaseId,
+            x.createdBy,
+            x.createdAt,
+            x.updatedAt,
+          ],
+        );
+        return r.rowCount === 1;
+      },
+      get: (id) => one('SELECT * FROM invoice_jobs WHERE id = $1', [id], toJob),
+      getByReference: (ref) => one('SELECT * FROM invoice_jobs WHERE provider_reference = $1', [ref], toJob),
+      findByMessageIds: (ids) => {
+        const wanted = [...new Set(ids.map(normalizeMessageId))];
+        if (wanted.length === 0) return Promise.resolve([]);
+        // Stored with angle brackets as sent; compared normalized (lowercase, no brackets).
+        const norm = (c: string) => `lower(btrim(${c}, '<>'))`;
+        return many(
+          `SELECT * FROM invoice_jobs WHERE ${norm('request_message_id')} = ANY($1::text[])
+             OR ${norm('last_message_id')} = ANY($1::text[]) OR ${norm('void_message_id')} = ANY($1::text[])
+           ORDER BY id`,
+          [wanted],
+          toJob,
+        );
+      },
+      findByOutboundEmailId: (emailId) =>
+        one(
+          'SELECT * FROM invoice_jobs WHERE request_email_id = $1 OR void_email_id = $1 ORDER BY id LIMIT 1',
+          [emailId],
+          toJob,
+        ),
+      listForCharge: (chargeId) =>
+        many('SELECT * FROM invoice_jobs WHERE charge_id = $1 ORDER BY seq', [chargeId], toJob),
+      async listDue(now, limit) {
+        const r = await q(
+          `SELECT id FROM invoice_jobs WHERE status IN ('queued','sending','failed_retryable')
+             AND ${JOB_CLAIMABLE_SQL.replaceAll('$2', '$1')} ORDER BY next_attempt_at, id LIMIT $2`,
+          [now, limit],
+        );
+        return r.rows.map((x) => String(x.id));
+      },
+      // One statement: the row is locked with SKIP LOCKED (a concurrent worker gets nothing) and leased.
+      claim: (id, now, leaseUntil, token) =>
+        one(
+          `UPDATE invoice_jobs SET status = 'sending', attempts = attempts + 1,
+             locked_until = $3, lock_token = $4, updated_at = $2
+           WHERE id = (SELECT id FROM invoice_jobs WHERE id = $1 AND ${JOB_CLAIMABLE_SQL} FOR UPDATE SKIP LOCKED)
+           RETURNING *`,
+          [id, now, leaseUntil, token],
+          toJob,
+        ),
+      async patchLeased(id, token, patch) {
+        const { sets, values } = setClause(
+          { ...patch, lockToken: undefined, lockedUntil: undefined },
+          JOB_COLUMNS,
+          2,
+        );
+        if (sets.length === 0) return true;
+        const r = await q(`UPDATE invoice_jobs SET ${sets.join(', ')} WHERE id = $1 AND lock_token = $2`, [
+          id,
+          token,
+          ...values,
+        ]);
+        return r.rowCount === 1;
+      },
+      async finish(id, token, patch) {
+        const { sets, values } = setClause(
+          { ...patch, lockToken: undefined, lockedUntil: undefined },
+          JOB_COLUMNS,
+          2,
+        );
+        const r = await q(
+          `UPDATE invoice_jobs SET ${[...sets, 'lock_token = NULL', 'locked_until = NULL'].join(', ')}
+           WHERE id = $1 AND lock_token = $2`,
+          [id, token, ...values],
+        );
+        return r.rowCount === 1;
+      },
+      async update(id, patch) {
+        const { sets, values } = setClause(patch, JOB_COLUMNS, 1);
+        if (sets.length === 0) return;
+        await q(`UPDATE invoice_jobs SET ${sets.join(', ')} WHERE id = $1`, [id, ...values]);
+      },
+      async transition(id, from, patch, now) {
+        const { sets, values } = setClause(
+          { ...patch, lockToken: undefined, lockedUntil: undefined },
+          JOB_COLUMNS,
+          2,
+        );
+        const r = await q(
+          `UPDATE invoice_jobs SET ${[...sets, 'lock_token = NULL', 'locked_until = NULL'].join(', ')}
+           WHERE id = $1 AND status = ANY($2::text[]) AND (locked_until IS NULL OR locked_until < $${values.length + 3})`,
+          [id, [...from], ...values, now],
+        );
+        return r.rowCount === 1;
+      },
+      listSlaDue: (now, limit) =>
+        many(
+          `SELECT * FROM invoice_jobs WHERE status = 'sent_to_provider' AND escalated_at IS NULL
+             AND sla_due_at <= $1 ORDER BY sla_due_at, id LIMIT $2`,
+          [now, limit],
+          toJob,
+        ),
+      listEmailPending: (limit) =>
+        many(
+          `SELECT * FROM invoice_jobs WHERE status = 'validated'
+             AND email_queued_at IS NOT NULL AND emailed_at IS NULL
+           ORDER BY paid_at, id LIMIT $1`,
+          [limit],
+          toJob,
+        ),
+      async countByStatus() {
+        const r = await q(
+          `SELECT status, COUNT(*) AS n, COUNT(escalated_at) AS e FROM invoice_jobs GROUP BY status ORDER BY status`,
+        );
+        return r.rows.map((x) => ({ status: x.status, count: num(x.n), escalated: num(x.e) }));
+      },
+      list: (qq) =>
+        many(
+          `SELECT * FROM invoice_jobs WHERE ($1::text IS NULL OR status = $1) ORDER BY created_at DESC, id DESC LIMIT $2`,
+          [qq.status, qq.limit],
+          toJob,
+        ),
+    },
+    inboundEmails: {
+      async insertIfNew(x) {
+        const r = await q(
+          `INSERT INTO inbound_emails (id, provider_email_id, svix_id, received_at, from_address, from_hash, subject, status,
+             reason, matched_job_id, attachment_sha256, fiscal_document_ref, attempts, locked_until, processed_at, smoke_job_id)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) ON CONFLICT DO NOTHING`,
+          [
+            x.id,
+            x.providerEmailId,
+            x.svixId,
+            x.receivedAt,
+            x.fromAddress,
+            x.fromHash,
+            x.subject,
+            x.status,
+            x.reason,
+            x.matchedJobId,
+            x.attachmentSha256,
+            x.fiscalDocumentRef,
+            x.attempts,
+            x.lockedUntil,
+            x.processedAt,
+            x.smokeJobId,
+          ],
+        );
+        return r.rowCount === 1;
+      },
+      async recordWebhookDelivery(svixId, eventType, at) {
+        const r = await q(
+          `INSERT INTO email_webhook_events (svix_id, event_type, received_at) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING`,
+          [svixId, eventType.slice(0, 60), at],
+        );
+        return r.rowCount === 1;
+      },
+      get: (id) => one('SELECT * FROM inbound_emails WHERE id = $1', [id], toInbound),
+      async listPending(now, limit) {
+        const r = await q(
+          `SELECT id FROM inbound_emails WHERE ${INBOUND_CLAIMABLE_SQL.replaceAll('$2', '$1')}
+           ORDER BY received_at, id LIMIT $2`,
+          [now, limit],
+        );
+        return r.rows.map((x) => String(x.id));
+      },
+      claim: (id, now, leaseUntil) =>
+        one(
+          `UPDATE inbound_emails SET status = 'processing', locked_until = $3
+           WHERE id = (SELECT id FROM inbound_emails WHERE id = $1 AND ${INBOUND_CLAIMABLE_SQL} FOR UPDATE SKIP LOCKED)
+           RETURNING *`,
+          [id, now, leaseUntil],
+          toInbound,
+        ),
+      async update(id, patch) {
+        const { sets, values } = setClause(patch, INBOUND_COLUMNS, 1);
+        if (sets.length === 0) return;
+        await q(`UPDATE inbound_emails SET ${sets.join(', ')} WHERE id = $1`, [id, ...values]);
+      },
+      async updateIf(id, expect, patch) {
+        const withLease = expect.lockedUntil !== undefined;
+        const { sets, values } = setClause(patch, INBOUND_COLUMNS, withLease ? 3 : 2);
+        if (sets.length === 0) return false;
+        const r = await q(
+          `UPDATE inbound_emails SET ${sets.join(', ')} WHERE id = $1 AND status = $2${
+            withLease ? ' AND locked_until IS NOT DISTINCT FROM $3::timestamptz' : ''
+          }`,
+          withLease ? [id, expect.status, expect.lockedUntil, ...values] : [id, expect.status, ...values],
+        );
+        return r.rowCount === 1;
+      },
+      list: (qq) =>
+        many(
+          `SELECT * FROM inbound_emails WHERE ($1::text IS NULL OR status = $1) ORDER BY received_at DESC, id DESC LIMIT $2`,
+          [qq.status, qq.limit],
+          toInbound,
+        ),
+      async countByStatus() {
+        const r = await q('SELECT status, COUNT(*) AS n FROM inbound_emails GROUP BY status ORDER BY status');
+        return r.rows.map((x) => ({ status: x.status, count: num(x.n) }));
+      },
+      async purge(o) {
+        const a = await q('DELETE FROM email_webhook_events WHERE received_at < $1', [o.webhookEventsBefore]);
+        const b = await q(
+          `DELETE FROM inbound_emails i WHERE i.received_at < $1 AND i.fiscal_document_ref IS NULL
+             AND NOT EXISTS (SELECT 1 FROM invoice_jobs j WHERE j.inbound_email_id = i.id)
+             AND NOT EXISTS (SELECT 1 FROM invoice_smoke_jobs s WHERE s.inbound_email_id = i.id)`,
+          [o.inboundBefore],
+        );
+        return (a.rowCount ?? 0) + (b.rowCount ?? 0);
+      },
+    },
     reminders: {
       async insertIfNew(x) {
         const r = await q(
@@ -2367,7 +2994,7 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
       },
       getGate: (id) => one('SELECT * FROM rc_order_gates WHERE order_id = $1', [id], toGate),
       async updateGate(id, patch) {
-        const set = setClause(patch, GATE_PATCH_COLUMNS, 1);
+        const set = rcSetClause(patch, GATE_PATCH_COLUMNS, 1);
         if (set.params.length === 0) return;
         await q(`UPDATE rc_order_gates SET ${set.sql} WHERE order_id = $1`, [id, ...set.params]);
       },
@@ -2422,7 +3049,7 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
       },
       getReservation: (id) => one('SELECT * FROM rc_reservations WHERE order_id = $1', [id], toReservation),
       async updateReservation(id, patch, onlyIf = ['active']) {
-        const set = setClause(patch, RESERVATION_PATCH_COLUMNS, 2);
+        const set = rcSetClause(patch, RESERVATION_PATCH_COLUMNS, 2);
         if (set.params.length === 0) return false;
         const r = await q(
           `UPDATE rc_reservations SET ${set.sql} WHERE order_id = $1 AND status = ANY($2::text[])`,

@@ -4,7 +4,8 @@ import type { Charge, Order, Quote } from '../domain/model.js';
 import { formatMoney } from '../domain/money.js';
 import { ProviderError, type ProviderCharge, type ProviderLimits } from '../ports/payments.js';
 import type { Repos } from '../ports/repositories.js';
-import { analyticsOf, type AppContext, createBoardTask } from './context.js';
+import { assertBillingReady } from './billing-identity-service.js';
+import { analyticsOf, type AppContext, createBoardTask, invoicingOf } from './context.js';
 import { isOrderPaid, loadOrder, transitionOrder } from './orders.js';
 import { sameRefs } from './quote-service.js';
 import type { RcBalanceService } from './rc-balance-service.js';
@@ -122,6 +123,10 @@ export class ChargeService {
     }
     // Pending-balance orders: no QR before the customer accepted the activation notice.
     if (this.rc?.appliesTo(order.productType)) await this.rc.assertChargeable(order);
+
+    // SIAT invoice: who it is issued to (or the explicit "sin factura" choice) must be known before the QR
+    // (fail closed, no provider call).
+    if (invoicingOf(this.ctx).requireBillingIdentity) await assertBillingReady(repos, order);
 
     // Provider limits are checked BEFORE issuing a QR. Unreadable limits → fail closed.
     let limits: ProviderLimits;

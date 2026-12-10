@@ -17,8 +17,25 @@ import { ElevenLabsAccountClient } from './adapters/elevenlabs/account.js';
 import { ElevenLabsWebhookVerifier } from './adapters/elevenlabs/webhook.js';
 import { ResendEmailSender, UnconfiguredEmailSender } from './adapters/email/index.js';
 import { GoogleOidcHttpClient } from './adapters/google/oidc.js';
-import { NotConfiguredDocumentStorage } from './adapters/storage/index.js';
-import { NoopInvoiceEnqueuer, NoopLicenseActiveWhatsAppHook } from './adapters/invoicing/index.js';
+import { MemoryDocumentStorage } from './adapters/storage/index.js';
+import { PgFiscalDocumentStorage } from './adapters/postgres/fiscal-documents.js';
+import { NotConfiguredInvoicingProvider } from './adapters/invoicing/not-configured.js';
+import { MockInvoicingProvider } from './adapters/invoicing/mock.js';
+import { EmailInvoicingProvider } from './adapters/invoicing/email.js';
+import { ResendInboundClient } from './adapters/email/resend-inbound.js';
+import { SvixWebhookVerifier } from './adapters/email/resend-webhook.js';
+import type { InvoicingProvider } from './ports/invoicing.js';
+import { parseBusinessHours, parseHolidays } from './domain/business-hours.js';
+import { parseEmailAddress } from './domain/inbound-email.js';
+import { AnalyticsEmitter } from './application/analytics.js';
+import type {
+  AccountSettings,
+  AppContext,
+  InvoicingSettings,
+  RcSettings,
+  WebAgentSettings,
+} from './application/context.js';
+import { NoopLicenseActiveWhatsAppHook } from './adapters/invoicing/index.js';
 import { FakeResellerClubClient } from './adapters/resellerclub/fake-client.js';
 import { HttpFinanceWebhookSender } from './adapters/resellerclub/finance-webhook.js';
 import { HttpResellerClubClient } from './adapters/resellerclub/http-client.js';
@@ -27,11 +44,9 @@ import { parseOpeningWindow, weeklyCalendar } from './domain/business-calendar.j
 import { amountToMinor } from './domain/rc-balance.js';
 import { parseRateMicros6 } from './domain/rc-limits.js';
 import type { ResellerClubClient } from './ports/resellerclub.js';
-import { AnalyticsEmitter } from './application/analytics.js';
-import type { AccountSettings, AppContext, RcSettings, WebAgentSettings } from './application/context.js';
 import { KbService } from './application/kb-service.js';
 import { createServices, type Services } from './application/services.js';
-import { analyticsMode, type Config } from './config/env.js';
+import { analyticsMode, type Config, issuerConfigFromJson, productCodesFromJson } from './config/env.js';
 import { systemClock, uuidIds } from './domain/clock.js';
 import { ProductRegistry } from './domain/products/registry.js';
 import {
@@ -293,6 +308,15 @@ export async function buildApp(config: Config, opts: { logger?: Logger } = {}): 
     },
   };
 
+  const email =
+    config.RESEND_API_KEY && config.AUTH_EMAIL_FROM
+      ? new ResendEmailSender({
+          apiKey: config.RESEND_API_KEY,
+          authFrom: config.AUTH_EMAIL_FROM,
+          noticesFrom: config.NOTICES_EMAIL_FROM ?? config.AUTH_EMAIL_FROM,
+          logger,
+        })
+      : new UnconfiguredEmailSender();
   const accounts: AccountSettings = {
     portalEnabled: config.ACCOUNT_PORTAL_ENABLED,
     portalOrigin: config.ACCOUNT_PORTAL_ORIGIN ?? config.PUBLIC_WEB_BASE_URL,
@@ -325,19 +349,75 @@ export async function buildApp(config: Config, opts: { logger?: Logger } = {}): 
       requireApproval: config.RENEWAL_REMINDERS_REQUIRE_APPROVAL,
       whatsappTemplate: config.RENEWAL_REMINDER_WA_TEMPLATE ?? null,
     },
-    email:
-      config.RESEND_API_KEY && config.AUTH_EMAIL_FROM
-        ? new ResendEmailSender({
-            apiKey: config.RESEND_API_KEY,
-            authFrom: config.AUTH_EMAIL_FROM,
-            noticesFrom: config.NOTICES_EMAIL_FROM ?? config.AUTH_EMAIL_FROM,
-            logger,
-          })
-        : new UnconfiguredEmailSender(),
-    // No document storage backend yet: invoice PDFs show as "not available" (port ready for an adapter).
-    storage: new NotConfiguredDocumentStorage(),
+    email,
+    // Fiscal documents (invoice PDFs) in the platform database (`fiscal_documents`); in-memory in dev.
+    storage: pool ? new PgFiscalDocumentStorage(pool, () => clock.now()) : new MemoryDocumentStorage(),
     trustProxy: config.TRUST_PROXY,
     otpMinResponseMs: 400,
+  };
+
+  // SIAT invoicing through an e-mail provider (validated by loadConfig; addresses and issuer data never logged).
+  const providerEmail = config.INVOICE_PROVIDER_EMAIL
+    ? parseEmailAddress(config.INVOICE_PROVIDER_EMAIL)
+    : null;
+  const fromAddress = config.INVOICE_PROVIDER_FROM ? parseEmailAddress(config.INVOICE_PROVIDER_FROM) : null;
+  const provider: InvoicingProvider =
+    config.INVOICING_PROVIDER === 'mock'
+      ? new MockInvoicingProvider()
+      : config.INVOICING_PROVIDER === 'email' &&
+          providerEmail &&
+          config.INVOICE_PROVIDER_FROM &&
+          email.configured
+        ? new EmailInvoicingProvider({
+            sender: email,
+            from: config.INVOICE_PROVIDER_FROM,
+            to: providerEmail,
+            logger,
+          })
+        : new NotConfiguredInvoicingProvider();
+  if (config.INVOICING_PROVIDER === 'mock')
+    logger.warn('INVOICING_PROVIDER=mock: requests are recorded in memory, nothing reaches a provider');
+  const issuer = config.INVOICE_ISSUER_CONFIG_JSON
+    ? issuerConfigFromJson(config.INVOICE_ISSUER_CONFIG_JSON)
+    : null;
+  const codes = productCodesFromJson(config.INVOICE_PRODUCT_CODES_JSON);
+  const inboundOn =
+    config.INVOICE_INBOUND_ENABLED && !!config.RESEND_WEBHOOK_SECRET && !!config.RESEND_API_KEY;
+  const invoicing: InvoicingSettings = {
+    enabled: config.INVOICING_ENABLED,
+    provider,
+    issuer: issuer?.ok ? issuer.value : null,
+    requireBillingIdentity: config.INVOICE_REQUIRE_BILLING_IDENTITY,
+    emailDirectSend: config.INVOICE_EMAIL_DIRECT_SEND,
+    productCodes: codes.ok ? codes.value : {},
+    addUsersProductCode: config.INVOICE_ADD_USERS_PRODUCT_CODE,
+    messageIdDomain: fromAddress?.split('@')[1] ?? 'localhost',
+    schedule: {
+      timeZone: config.INVOICE_PROVIDER_TIMEZONE,
+      week: parseBusinessHours(config.INVOICE_PROVIDER_BUSINESS_HOURS),
+      holidays: parseHolidays(config.INVOICE_PROVIDER_HOLIDAYS),
+    },
+    slaMinutes: config.INVOICE_PROVIDER_SLA_MINUTES,
+    maxAttempts: config.INVOICE_MAX_ATTEMPTS,
+    leaseSeconds: 120,
+    inbound: {
+      enabled: inboundOn,
+      source:
+        inboundOn && config.RESEND_API_KEY
+          ? new ResendInboundClient({
+              apiKey: config.RESEND_API_KEY,
+              baseUrl: config.RESEND_API_BASE_URL,
+              downloadHostSuffixes: config.RESEND_DOWNLOAD_HOST_SUFFIXES,
+              logger,
+            })
+          : null,
+      verifier: inboundOn ? new SvixWebhookVerifier(config.RESEND_WEBHOOK_SECRET ?? null) : null,
+      allowedSenders: (config.INVOICE_INBOUND_ALLOWED_SENDERS ?? (providerEmail ? [providerEmail] : []))
+        .map((a) => parseEmailAddress(a))
+        .filter((a): a is string => a !== null),
+      requireAuth: config.INVOICE_INBOUND_REQUIRE_AUTH,
+      requireContentMatch: config.INVOICE_PDF_REQUIRE_CONTENT_MATCH,
+    },
   };
 
   const ctx: AppContext = {
@@ -364,8 +444,7 @@ export async function buildApp(config: Config, opts: { logger?: Logger } = {}): 
     web,
     accounts,
     rc,
-    // Tax-invoice hook: no-op until the invoicing integration provides an adapter (invoice_due tasks remain).
-    invoices: new NoopInvoiceEnqueuer(),
+    invoicing,
   };
   const services = createServices(ctx, verifier);
   const executor = new ToolExecutor(services, new RateLimiter(config.RATE_LIMIT_PER_MINUTE, clock));
