@@ -52,6 +52,8 @@ export interface DocumentStorage {
     body: Buffer;
     /** Result of the bounded content check of the PDF (buyer document and issuer NIT found?). */
     contentCheck?: 'verified' | 'not_found' | 'unreadable' | null;
+    /** A board smoke-test PDF (never a customer's fiscal document). */
+    isTest?: boolean;
   }): Promise<{ ref: string; sha256: string }>;
 }
 

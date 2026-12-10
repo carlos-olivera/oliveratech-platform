@@ -341,6 +341,16 @@ export class PaymentEventService {
           held,
         },
       },
+      // "Sin factura" (the customer gave no NIT and no razón social): counted, nothing else (no PII).
+      ...(invoice.status === 'not_requested'
+        ? [
+            {
+              name: 'invoice_not_requested' as const,
+              leadId: order.leadId,
+              props: { product_type: order.productType },
+            },
+          ]
+        : []),
     ];
     if (order.state === 'charge_issued' || order.state === 'expired') {
       const paid = await transitionOrder(tx, order, 'paid', now);

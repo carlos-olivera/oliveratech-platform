@@ -33,18 +33,27 @@ export function checkStorable(body: Buffer): string {
 /** Test double / development storage (same contract as the Postgres adapter). */
 export class MemoryDocumentStorage implements DocumentStorage {
   readonly configured = true;
-  readonly docs = new Map<string, { contentType: string; body: Buffer; contentCheck: string | null }>();
+  readonly docs = new Map<
+    string,
+    { contentType: string; body: Buffer; contentCheck: string | null; isTest: boolean }
+  >();
   async get(ref: string) {
     const d = this.docs.get(ref);
     return d ? { contentType: d.contentType, body: Buffer.from(d.body) } : null;
   }
-  async put(doc: { contentType: StoredContentType; body: Buffer; contentCheck?: string | null }) {
+  async put(doc: {
+    contentType: StoredContentType;
+    body: Buffer;
+    contentCheck?: string | null;
+    isTest?: boolean;
+  }) {
     const sha256 = checkStorable(doc.body);
     const ref = newDocumentRef();
     this.docs.set(ref, {
       contentType: doc.contentType,
       body: Buffer.from(doc.body),
       contentCheck: doc.contentCheck ?? null,
+      isTest: doc.isTest ?? false,
     });
     return { ref, sha256 };
   }

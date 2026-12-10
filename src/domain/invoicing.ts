@@ -4,7 +4,7 @@ import { boliviaDay, boliviaDayStart, boliviaParts } from './time.js';
 
 /**
  * SIAT tax invoicing through an authorized invoicing provider reached by e-mail (docs/siat-invoicing.md).
- * Pure rules only: billing identity (nominativity), issuer data, the invoice-job model and state machine,
+ * Pure rules only: billing identity (or the customer's "sin factura" choice), issuer data, the invoice-job model and state machine,
  * and the void window. The request e-mail format lives in invoice-request.ts. No I/O.
  */
 
@@ -20,19 +20,6 @@ export function documentTypeName(t: SiatDocumentType): SiatDocumentTypeName {
   return SIAT_DOCUMENT_TYPE_NAMES.find((n) => SIAT_DOCUMENT_TYPES[n] === t) as SiatDocumentTypeName;
 }
 
-/**
- * Nominativity threshold (RND 102100000011): above Bs 1.000,00 the buyer must be identified. Compared
- * with the charged amount in BOB minor units. A constant of the tax rule, deliberately not configuration.
- */
-export const NOMINATIVE_THRESHOLD_MINOR = 100_000;
-/** Buyer who declines to identify (only up to the threshold): legal name `S/N`, number `0`. */
-export const ANONYMOUS_LEGAL_NAME = 'S/N';
-export const ANONYMOUS_DOCUMENT_NUMBER = '0';
-/**
- * Document type sent with the anonymous `0` number. TO CONFIRM WITH THE PROVIDER: the usual SIAT practice
- * is CI (1); the authorized system may require another code from the synced catalogue.
- */
-export const ANONYMOUS_DOCUMENT_TYPE: SiatDocumentType = SIAT_DOCUMENT_TYPES.CI;
 /** Foreign entity not registered in the Bolivian taxpayer registry (e.g. a company abroad). */
 export const FOREIGN_UNREGISTERED_NUMBER = '99001';
 /** TO CONFIRM WITH THE PROVIDER: document type that accompanies 99001 (assumed "otro documento"). */
@@ -43,19 +30,26 @@ export const RESERVED_DOCUMENT_NUMBERS: readonly string[] = ['99002', '99003'];
 export type NitVerification = 'not_checked' | 'valid' | 'invalid' | 'unavailable';
 export type BillingIdentitySource = 'agent' | 'portal' | 'board' | 'customer_record';
 
-/** Who the tax invoice of an order is issued to. Stored per order; part of the fiscal record. */
+/**
+ * Who the tax invoice of an order is issued to, or the customer's explicit choice of no invoice. Stored
+ * per order; part of the fiscal record. Tri-state for an order: no row (nothing recorded yet → the QR is
+ * refused), a complete identity (`invoiceRequested: true`, document + razón social), or "sin factura"
+ * (`invoiceRequested: false`, NIT/CI and razón social left blank by the customer → no invoice requested).
+ */
 export interface BillingIdentity {
   orderId: string;
-  documentType: SiatDocumentType;
+  /** False = "sin factura": the customer left NIT/CI and razón social blank; no invoice is requested. */
+  invoiceRequested: boolean;
+  /** Null only when `invoiceRequested` is false (same for the number and the legal name). */
+  documentType: SiatDocumentType | null;
   /** Normalized: NIT/CI digits; other documents uppercase alphanumerics (and `-`). PII — never logged. */
-  documentNumber: string;
+  documentNumber: string | null;
   /** CI complement (e.g. `1A`), CI only. */
   complement: string | null;
   /** Razón social / nombre, 1–200 chars, trimmed. PII for individuals — never logged. */
-  legalName: string;
+  legalName: string | null;
   /** Lowercase; null → the customer's verified billing/admin contact at delivery. */
   invoiceEmail: string | null;
-  anonymous: boolean;
   nitVerification: NitVerification;
   /** SIAT `codigoExcepcion`: 1 only after a human confirmed an unverifiable/invalid NIT (board CLI). */
   exceptionCode: 0 | 1;
@@ -72,20 +66,37 @@ export interface BillingIdentityInput {
   complement?: string | null;
   legalName?: string | null;
   invoiceEmail?: string | null;
-  anonymous?: boolean;
+  /**
+   * `false` = the customer chose to leave NIT/CI and razón social blank ("sin factura"). Must be explicit:
+   * blank fields without it are "nothing recorded yet" (`datos_facturacion_faltantes`), never a silent
+   * "no invoice".
+   */
+  invoiceRequested?: boolean | null;
 }
+
+/** "Sin factura": the customer left NIT and razón social blank, so no invoice is requested. */
+export const isSinFactura = (b: Pick<BillingIdentity, 'invoiceRequested'> | null | undefined): boolean =>
+  !!b && !b.invoiceRequested;
+
+/** Customer-facing label of an order without an invoice (Mi cuenta). */
+export const SIN_FACTURA_LABEL_ES = 'Sin factura (no se proporcionó NIT ni razón social)';
+/** The plain statement of the owner rule (agents and the portal say it once, without pressure). */
+export const SIN_FACTURA_NOTICE_ES = 'Si no nos das NIT y razón social, no emitimos factura.';
 
 /**
  * Snapshot for `invoices.legal_name` / `invoices.nit` (migration 006). The NIT column only accepts
- * 5–20 digits, so CI, `S/N`+`0` and `99001` store the name (or `S/N`) and leave `nit` null.
+ * 5–20 digits, so CI and `99001` store the name and leave `nit` null. "Sin factura" stores nothing (the
+ * customer gave no fiscal data for the order; no fallback to the customer record).
  */
 export function fiscalBillingSnapshot(
   identity: BillingIdentity | null,
   fallback: { legalName: string | null; nit: string | null } | null = null,
 ): { legalName: string | null; nit: string | null } {
   if (identity) {
+    if (!identity.invoiceRequested) return { legalName: null, nit: null };
     const isNit =
-      identity.documentType === SIAT_DOCUMENT_TYPES.NIT && /^[0-9]{5,20}$/.test(identity.documentNumber);
+      identity.documentType === SIAT_DOCUMENT_TYPES.NIT &&
+      /^[0-9]{5,20}$/.test(identity.documentNumber ?? '');
     return { legalName: identity.legalName, nit: isNit ? identity.documentNumber : null };
   }
   return { legalName: fallback?.legalName ?? null, nit: fallback?.nit ?? null };
@@ -95,55 +106,82 @@ export function fiscalBillingSnapshot(
 export const BILLING_ERRORS = {
   missing: 'datos_facturacion_faltantes',
   invalid: 'datos_facturacion_invalidos',
+  /** Only one of NIT/CI and razón social was given: both, or neither ("sin factura"). */
+  incomplete: 'datos_facturacion_incompletos',
   nitInvalid: 'datos_facturacion_nit_invalido',
 } as const;
 
 const invalid = (message: string, field: string) =>
   new DomainError(BILLING_ERRORS.invalid, message, { field });
+const incomplete = (message: string, field: string) =>
+  new DomainError(BILLING_ERRORS.incomplete, message, { field });
 
 /** Collapses whitespace and rejects control characters. */
 function cleanText(raw: string): string {
   return raw.replace(/\s+/g, ' ').trim();
 }
 
-/**
- * Validates and normalizes a billing identity for an order whose charged total is `totalMinor` (BOB).
- * Anonymous (`S/N`, `0`) only when the customer explicitly chose it and the total is ≤ Bs 1.000.
- */
-export function normalizeBillingIdentity(
-  input: BillingIdentityInput,
-  ctx: { totalMinor: number; currency: string },
-): Pick<
+type NormalizedBilling = Pick<
   BillingIdentity,
-  'documentType' | 'documentNumber' | 'complement' | 'legalName' | 'invoiceEmail' | 'anonymous'
-> {
+  'invoiceRequested' | 'documentType' | 'documentNumber' | 'complement' | 'legalName' | 'invoiceEmail'
+>;
+
+/**
+ * Validates and normalizes a billing identity. Both NIT/CI and razón social are optional for the
+ * customer, but the choice is explicit (tri-state):
+ * - both given → a complete identity, validated (document type, number, complement, legal name);
+ * - both blank AND `invoiceRequested: false` → "sin factura" (no invoice is requested for the order);
+ * - both blank without that explicit choice → `datos_facturacion_faltantes` (ask the customer);
+ * - only one of the two → `datos_facturacion_incompletos`.
+ * The invoice e-mail is optional (and only kept with a complete identity: no invoice, no invoice e-mail).
+ */
+export function normalizeBillingIdentity(input: BillingIdentityInput): NormalizedBilling {
+  const rawNumber = cleanText(input.documentNumber ?? '');
+  const rawName = cleanText(input.legalName ?? '');
+  const rawComplement = cleanText(input.complement ?? '').toUpperCase();
+  if (!rawNumber && !rawName) {
+    if (input.invoiceRequested !== false)
+      throw new DomainError(
+        BILLING_ERRORS.missing,
+        'Faltan NIT o CI y razón social. Si el cliente prefiere dejarlos en blanco, no se emite factura: regístralo explícitamente como "sin factura".',
+        { field: 'document_number' },
+      );
+    if (rawComplement) throw incomplete('Sin NIT ni CI no corresponde un complemento.', 'complement');
+    // A correo para la factura shows the customer wants one: never "sin factura" with it.
+    if (cleanText(input.invoiceEmail ?? ''))
+      throw incomplete(
+        'Se indicó un correo para la factura: pide NIT o CI y razón social, o confirma que no quiere factura (sin correo).',
+        'invoice_email',
+      );
+    return {
+      invoiceRequested: false,
+      documentType: null,
+      documentNumber: null,
+      complement: null,
+      legalName: null,
+      invoiceEmail: null,
+    };
+  }
+  if (!rawNumber || !rawName)
+    throw incomplete(
+      'Indica NIT o CI y razón social, o deja ambos en blanco (entonces no se emite factura).',
+      rawNumber ? 'legal_name' : 'document_number',
+    );
+  if (input.invoiceRequested === false)
+    throw invalid(
+      'Se indicó "sin factura" pero también NIT/CI y razón social: confirma con el cliente si quiere factura.',
+      'invoice_requested',
+    );
+
   let invoiceEmail: string | null = null;
   if (input.invoiceEmail !== undefined && input.invoiceEmail !== null && input.invoiceEmail.trim() !== '') {
     invoiceEmail = normalizeEmail(input.invoiceEmail);
     if (!invoiceEmail) throw invalid('El correo para la factura no es válido.', 'invoice_email');
   }
-  if (input.anonymous) {
-    if (ctx.currency !== 'BOB' || ctx.totalMinor > NOMINATIVE_THRESHOLD_MINOR) {
-      throw invalid(
-        'Por normativa del SIN, una factura por más de Bs 1.000 debe emitirse a nombre del comprador: pide NIT o CI y razón social.',
-        'anonymous',
-      );
-    }
-    return {
-      documentType: ANONYMOUS_DOCUMENT_TYPE,
-      documentNumber: ANONYMOUS_DOCUMENT_NUMBER,
-      complement: null,
-      legalName: ANONYMOUS_LEGAL_NAME,
-      invoiceEmail,
-      anonymous: true,
-    };
-  }
   const typeName = input.documentType ?? null;
   if (!typeName || !(typeName in SIAT_DOCUMENT_TYPES))
     throw invalid('Indica el tipo de documento (NIT, CI, CEX, PAS u OD).', 'document_type');
   const documentType = SIAT_DOCUMENT_TYPES[typeName];
-  const rawNumber = cleanText(input.documentNumber ?? '');
-  if (!rawNumber) throw invalid('Falta el número de documento.', 'document_number');
   let documentNumber: string;
   if (documentType === SIAT_DOCUMENT_TYPES.NIT) {
     const nit = normalizeNit(rawNumber);
@@ -159,9 +197,9 @@ export function normalizeBillingIdentity(
       throw invalid('El número de documento admite letras, dígitos y guion (hasta 20).', 'document_number');
     documentNumber = other;
   }
-  if (documentNumber === ANONYMOUS_DOCUMENT_NUMBER)
+  if (/^0+$/.test(documentNumber))
     throw invalid(
-      'Para una factura sin nombre usa la opción anónima (solo hasta Bs 1.000).',
+      'El número de documento no puede ser 0. Si el cliente no da NIT ni razón social, no se emite factura (deja ambos en blanco).',
       'document_number',
     );
   if (RESERVED_DOCUMENT_NUMBERS.includes(documentNumber))
@@ -173,7 +211,6 @@ export function normalizeBillingIdentity(
     );
 
   let complement: string | null = null;
-  const rawComplement = cleanText(input.complement ?? '').toUpperCase();
   if (rawComplement) {
     if (documentType !== SIAT_DOCUMENT_TYPES.CI)
       throw invalid('El complemento solo aplica a un CI.', 'complement');
@@ -182,23 +219,25 @@ export function normalizeBillingIdentity(
     complement = rawComplement;
   }
 
-  const legalName = cleanText(input.legalName ?? '');
+  const legalName = rawName;
   // eslint-disable-next-line no-control-regex -- reject control characters in the fiscal name
   if (legalName.length < 1 || legalName.length > 200 || /[\u0000-\u001f\u007f]/.test(legalName))
     throw invalid('Indica la razón social o el nombre (1 a 200 caracteres).', 'legal_name');
-  if (legalName.toUpperCase() === ANONYMOUS_LEGAL_NAME)
-    throw invalid('Para una factura sin nombre usa la opción anónima (solo hasta Bs 1.000).', 'legal_name');
+  // "S/N" is not a name: without NIT and razón social there is no invoice (both blank).
+  if (/^S\s*\/?\s*N$/i.test(legalName))
+    throw invalid(
+      'S/N no es una razón social. Si el cliente no da NIT ni razón social, no se emite factura (deja ambos en blanco).',
+      'legal_name',
+    );
 
-  return { documentType, documentNumber, complement, legalName, invoiceEmail, anonymous: false };
+  return { invoiceRequested: true, documentType, documentNumber, complement, legalName, invoiceEmail };
 }
 
-/** Whether the order may be charged with this identity (amount rule re-checked at charge time). */
+/** Whether the order may be charged with this identity ("sin factura" is a valid choice). */
 export function billingIdentityProblem(
-  b: Pick<BillingIdentity, 'anonymous' | 'nitVerification' | 'exceptionCode' | 'documentType'>,
-  ctx: { totalMinor: number; currency: string },
+  b: Pick<BillingIdentity, 'invoiceRequested' | 'nitVerification' | 'exceptionCode' | 'documentType'>,
 ): string | null {
-  if (b.anonymous && (ctx.currency !== 'BOB' || ctx.totalMinor > NOMINATIVE_THRESHOLD_MINOR))
-    return BILLING_ERRORS.invalid;
+  if (!b.invoiceRequested) return null;
   if (b.documentType === SIAT_DOCUMENT_TYPES.NIT && b.nitVerification === 'invalid' && b.exceptionCode !== 1)
     return BILLING_ERRORS.nitInvalid;
   return null;
@@ -206,13 +245,11 @@ export function billingIdentityProblem(
 
 /** `1000000010` → `******0010`; short values fully masked. For agents (never the full value). */
 export function maskDocumentNumber(n: string): string {
-  if (n === ANONYMOUS_DOCUMENT_NUMBER) return n;
   return n.length <= 4 ? '*'.repeat(n.length) : `${'*'.repeat(n.length - 4)}${n.slice(-4)}`;
 }
 
 /** `EMPRESA FICTICIA S.R.L.` → `EMP***`. */
 export function maskLegalName(n: string): string {
-  if (n === ANONYMOUS_LEGAL_NAME) return n;
   return `${n.slice(0, 3)}***`;
 }
 
@@ -382,6 +419,49 @@ export function newInvoiceJob(o: {
     createdAt: o.now,
     updatedAt: o.now,
   };
+}
+
+// ---------------------------------------------------------------- smoke test (board only)
+
+export const INVOICE_SMOKE_STATUSES = [
+  'sending',
+  'sent_to_provider',
+  /** The e-mail service did not accept the request (reason code); run the command again. */
+  'send_failed',
+  /** A reply needs a human (no PDF, invalid PDF …); a later valid reply can still validate the test. */
+  'needs_review',
+  'validated',
+] as const;
+export type InvoiceSmokeStatus = (typeof INVOICE_SMOKE_STATUSES)[number];
+export type SmokeMatchMethod = 'header' | 'subject' | 'body' | 'board';
+
+/**
+ * A smoke-test request (docs/siat-invoicing.md §16): a live round-trip with the provider, without a
+ * charge, an order or a customer. Kept apart from `InvoiceJob` so nothing of it can reach real orders.
+ */
+export interface InvoiceSmokeJob {
+  id: string;
+  providerReference: string;
+  idempotencyKey: string;
+  requestMessageId: string;
+  requestEmailId: string | null;
+  status: InvoiceSmokeStatus;
+  lastErrorCode: string | null;
+  /** The operator's test address (`--customer-email`): the accepted PDF goes there. Never printed. */
+  deliveryEmail: string;
+  sentAt: Date | null;
+  matchMethod: SmokeMatchMethod | null;
+  needsReviewReason: string | null;
+  pdfRef: string | null;
+  pdfSha256: string | null;
+  inboundEmailId: string | null;
+  validatedAt: Date | null;
+  deliveryStatus: 'sent' | 'failed' | null;
+  deliveryEmailId: string | null;
+  deliveredAt: Date | null;
+  createdBy: string;
+  createdAt: Date;
+  updatedAt: Date;
 }
 
 /** Exponential backoff with ±20 % jitter: 30 s, 60 s, 120 s … capped at 30 min. */

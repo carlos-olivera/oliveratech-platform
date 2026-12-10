@@ -34,7 +34,7 @@ its jurisdiction.
 | Customer contacts        | `customer_contacts`                                          | e-mail addresses and phone numbers with role and verification time                                                                              | sign-in, reminders, account administration                 |
 | Subscriptions            | `subscriptions`, `customer_order_links`                      | domain, plan, seats, term and expiry (no amounts)                                                                                               | the service sold, renewals                                 |
 | Invoices and receipts    | `invoices`                                                   | ids, SIAT number, CUF (manual), date, opaque document reference, snapshot of the legal name and NIT the document was issued to                  | tax obligations, customer access to documents              |
-| Billing identities       | `billing_identities`                                         | per order: document type and number (NIT/CI/…), CI complement, legal name, invoice e-mail, anonymous flag                                       | issuing the SIAT tax invoice (legal obligation)            |
+| Billing identities       | `billing_identities`                                         | per order: "sin factura" choice, or document type and number (NIT/CI/…), CI complement, legal name, invoice e-mail                              | issuing the SIAT tax invoice (legal obligation)            |
 | Invoice jobs             | `invoice_jobs`                                               | none directly: ids, status, `OT-FAC` reference, Message-IDs, e-mail service ids, invoice number, document refs                                  | issuance, fiscal history (voided documents too)            |
 | Fiscal documents         | `fiscal_documents`                                           | the invoice PDF received from the provider (buyer document number and legal name), immutable                                                    | legal obligation to keep and deliver fiscal documents      |
 | Provider replies         | `inbound_emails`, `email_webhook_events`                     | no customer data: service ids, status/reason, matched job, PDF sha256, provider address or a sha256, subject; no body                           | matching provider invoices, replay protection              |
@@ -74,6 +74,11 @@ Typical mapping (to be confirmed by the controller for its jurisdiction):
   non-personal order label.
 - The payer data the provider sends arrives masked and is not stored, except an optional provider
   transaction id (`payerProviderTxId`) kept in the ledger reference fields.
+- No tax id is needed without an invoice: the customer may leave NIT/CI and razón social blank ("Si no nos das
+  NIT y razón social, no emitimos factura."). The order is then recorded "sin factura" (`invoice_requested =
+false`) with no document number, legal name or invoice e-mail, and nothing is sent to the invoicing provider.
+- The board smoke test of the invoicing provider (`invoice-smoke-test`) sends only synthetic data (`PRUEBA`);
+  the operator's own test address it stores is never printed by the board.
 
 ## Retention
 
@@ -140,8 +145,9 @@ Depending on configuration:
   message (sign-in codes; approved renewal reminders; invoice e-mails with the PDF attached; invoice requests to
   the invoicing provider). With `INVOICE_INBOUND_ENABLED=true` it also receives the provider's replies (Resend
   Inbound); the platform fetches them, keeps metadata only (no body) and the accepted PDF.
-- **Authorized invoicing provider** (only with `INVOICING_ENABLED=true` and `INVOICING_PROVIDER=email`): receives,
-  **by e-mail**, per paid order: the `OT-FAC` reference, product codes, quantities and amounts, the buyer's document
+- **Authorized invoicing provider** (only with `INVOICING_ENABLED=true` and `INVOICING_PROVIDER=email`; the board
+  smoke test sends it only a synthetic `PRUEBA` request without customer data): receives, **by e-mail**, per paid
+  order that requests an invoice: the `OT-FAC` reference, product codes, quantities and amounts, the buyer's document
   type and number (CI complement if any), razón social, and the customer's invoice e-mail address; it issues the
   invoice to the SIN and replies with the PDF. Processor under the business's contract; e-mail between the
   platform's sending subdomain and the provider travels over the e-mail system (TLS where both sides support it).

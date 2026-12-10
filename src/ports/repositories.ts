@@ -44,7 +44,7 @@ import type {
   Subscription,
 } from '../domain/accounts.js';
 import type { KbCandidate, KbChunk, KbDocument, KbSearchFilter } from '../domain/kb/model.js';
-import type { BillingIdentity, InvoiceJob, InvoiceJobStatus } from '../domain/invoicing.js';
+import type { BillingIdentity, InvoiceJob, InvoiceJobStatus, InvoiceSmokeJob } from '../domain/invoicing.js';
 import type { InboundEmail, InboundStatus } from '../domain/inbound-email.js';
 
 /**
@@ -458,6 +458,29 @@ export interface BillingIdentityRepo {
   /** Insert or replace the order's identity (callers enforce the "not after the QR" rule). */
   upsert(b: BillingIdentity): Promise<void>;
   listForOrders(orderIds: string[]): Promise<BillingIdentity[]>;
+  /** "Sin factura" identities (invoice_requested = false), most recently set first. */
+  listNotRequested(limit: number): Promise<BillingIdentity[]>;
+}
+
+export type InvoiceSmokeJobPatch = Partial<
+  Omit<InvoiceSmokeJob, 'id' | 'providerReference' | 'idempotencyKey' | 'createdBy' | 'createdAt'>
+>;
+
+/** Board smoke-test requests (no charge, no order, no customer). */
+export interface InvoiceSmokeJobRepo {
+  /** A duplicate reference throws a `conflict` DomainError (the caller draws another one). */
+  insert(j: InvoiceSmokeJob): Promise<void>;
+  get(id: string): Promise<InvoiceSmokeJob | null>;
+  getByReference(providerReference: string): Promise<InvoiceSmokeJob | null>;
+  findByMessageIds(messageIds: string[]): Promise<InvoiceSmokeJob[]>;
+  findByOutboundEmailId(emailId: string): Promise<InvoiceSmokeJob | null>;
+  update(id: string, patch: InvoiceSmokeJobPatch): Promise<void>;
+  /** Compare-and-set on the status; false when it is no longer one of `from`. */
+  transition(
+    id: string,
+    from: readonly InvoiceSmokeJob['status'][],
+    patch: InvoiceSmokeJobPatch,
+  ): Promise<boolean>;
 }
 
 export type InvoiceJobPatch = Partial<
@@ -749,6 +772,7 @@ export interface Repos {
   sessions: CustomerSessionRepo;
   reminders: RenewalReminderRepo;
   billingIdentities: BillingIdentityRepo;
+  invoiceSmokeJobs: InvoiceSmokeJobRepo;
   invoiceJobs: InvoiceJobRepo;
   inboundEmails: InboundEmailRepo;
 }

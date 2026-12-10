@@ -9,17 +9,19 @@
 
 -- ---------------------------------------------------------------- billing identity (who the invoice is for)
 -- One row per order, captured before the QR. Part of the fiscal record: kept on data-subject erasure.
--- document_type: SIAT catalogue (1 CI, 2 CEX, 3 PAS, 4 OD, 5 NIT). Anonymous buyers (only up to the
--- nominativity threshold, enforced by code): legal name 'S/N', number '0'. 99002/99003 are SIN-reserved.
+-- document_type: SIAT catalogue (1 CI, 2 CEX, 3 PAS, 4 OD, 5 NIT). 99002/99003 are SIN-reserved.
+-- invoice_requested = false is the customer's explicit "sin factura" choice (NIT/CI and razón social left
+-- blank): no invoice is requested for the order, and the row then holds no document, name or e-mail.
 CREATE TABLE IF NOT EXISTS billing_identities (
   order_id               text PRIMARY KEY REFERENCES orders(id),
-  document_type          smallint NOT NULL CHECK (document_type BETWEEN 1 AND 5),
-  document_number        text NOT NULL CHECK (document_number ~ '^[0-9A-Z-]{1,20}$'
-                                              AND document_number NOT IN ('99002','99003')),
+  invoice_requested      boolean NOT NULL DEFAULT true,
+  document_type          smallint CHECK (document_type BETWEEN 1 AND 5),
+  document_number        text CHECK (document_number ~ '^[0-9A-Z-]{1,20}$'
+                                     AND document_number NOT IN ('99002','99003')
+                                     AND document_number !~ '^0+$'),
   complement             text CHECK (complement IS NULL OR (complement ~ '^[0-9A-Z]{1,5}$' AND document_type = 1)),
-  legal_name             text NOT NULL CHECK (char_length(legal_name) BETWEEN 1 AND 200),
+  legal_name             text CHECK (char_length(legal_name) BETWEEN 1 AND 200),
   invoice_email          text CHECK (invoice_email IS NULL OR char_length(invoice_email) BETWEEN 3 AND 254),
-  anonymous              boolean NOT NULL DEFAULT false,
   nit_verification       text NOT NULL DEFAULT 'not_checked'
                          CHECK (nit_verification IN ('not_checked','valid','invalid','unavailable')),
   exception_code         smallint NOT NULL DEFAULT 0 CHECK (exception_code IN (0,1)),
@@ -28,10 +30,18 @@ CREATE TABLE IF NOT EXISTS billing_identities (
   set_by                 text NOT NULL,
   created_at             timestamptz NOT NULL,
   updated_at             timestamptz NOT NULL,
-  CHECK (NOT anonymous OR (document_number = '0' AND legal_name = 'S/N')),
-  CHECK (anonymous OR document_number <> '0'),
+  -- Complete identity, or "sin factura" with nothing fiscal stored (document/name nullable only then).
+  CHECK (
+    (invoice_requested AND document_type IS NOT NULL AND document_number IS NOT NULL AND legal_name IS NOT NULL)
+    OR (NOT invoice_requested AND document_type IS NULL AND document_number IS NULL AND complement IS NULL
+        AND legal_name IS NULL AND invoice_email IS NULL AND nit_verification = 'not_checked'
+        AND exception_code = 0)
+  ),
   CHECK (exception_code = 0 OR exception_approved_by IS NOT NULL)
 );
+-- Board listing of paid orders recorded as "sin factura".
+CREATE INDEX IF NOT EXISTS billing_identities_not_requested_idx ON billing_identities (updated_at DESC)
+  WHERE NOT invoice_requested;
 
 -- ---------------------------------------------------------------- invoice jobs (transactional outbox)
 -- Inserted in the SAME transaction that records the verified payment (seq 0, idempotency key = charge id).
@@ -114,6 +124,8 @@ CREATE TABLE IF NOT EXISTS fiscal_documents (
   sha256         char(64) NOT NULL CHECK (sha256 ~ '^[0-9a-f]{64}$'),
   body           bytea NOT NULL,
   content_check  text CHECK (content_check IS NULL OR content_check IN ('verified','not_found','unreadable')),
+  -- A smoke-test PDF (board `invoice-smoke-test`): never a fiscal document of a customer.
+  is_test        boolean NOT NULL DEFAULT false,
   created_at     timestamptz NOT NULL,
   CHECK (octet_length(body) = size_bytes)
 );
@@ -125,6 +137,41 @@ $$ LANGUAGE plpgsql;
 DROP TRIGGER IF EXISTS fiscal_documents_no_update ON fiscal_documents;
 CREATE TRIGGER fiscal_documents_no_update BEFORE UPDATE OR DELETE ON fiscal_documents
   FOR EACH ROW EXECUTE FUNCTION fiscal_documents_immutable();
+
+-- ---------------------------------------------------------------- smoke-test requests (board only)
+-- `pnpm board invoice-smoke-test`: a live round-trip with the provider before invoicing is enabled. A
+-- separate table (no charge, no order, no customer): nothing here can reach an order, an invoice row or
+-- a customer. The reference shares the OT-FAC format (and is checked against invoice_jobs on creation).
+-- delivery_email is the operator's own test address given on the command line (the accepted test PDF is
+-- sent there); it is never printed by the board.
+CREATE TABLE IF NOT EXISTS invoice_smoke_jobs (
+  id                   text PRIMARY KEY,
+  is_test              boolean NOT NULL DEFAULT true CHECK (is_test),
+  provider_reference   text NOT NULL UNIQUE CHECK (provider_reference ~ '^OT-FAC-[0-9A-HJKMNP-TV-Z]{6}$'),
+  idempotency_key      text NOT NULL UNIQUE CHECK (char_length(idempotency_key) BETWEEN 8 AND 100),
+  request_message_id   text NOT NULL CHECK (char_length(request_message_id) <= 300),
+  request_email_id     text CHECK (request_email_id IS NULL OR char_length(request_email_id) <= 100),
+  status               text NOT NULL CHECK (status IN ('sending','sent_to_provider','send_failed','needs_review','validated')),
+  last_error_code      text CHECK (last_error_code IS NULL OR char_length(last_error_code) <= 120),
+  delivery_email       text NOT NULL CHECK (char_length(delivery_email) BETWEEN 3 AND 254),
+  sent_at              timestamptz,
+  match_method         text CHECK (match_method IS NULL OR match_method IN ('header','subject','body','board')),
+  needs_review_reason  text CHECK (needs_review_reason IS NULL OR char_length(needs_review_reason) <= 120),
+  pdf_ref              text REFERENCES fiscal_documents(ref),
+  pdf_sha256           char(64),
+  inbound_email_id     text,
+  validated_at         timestamptz,
+  delivery_status      text CHECK (delivery_status IS NULL OR delivery_status IN ('sent','failed')),
+  delivery_email_id    text CHECK (delivery_email_id IS NULL OR char_length(delivery_email_id) <= 100),
+  delivered_at         timestamptz,
+  created_by           text NOT NULL,
+  created_at           timestamptz NOT NULL,
+  updated_at           timestamptz NOT NULL,
+  CHECK (status <> 'validated' OR (pdf_ref IS NOT NULL AND pdf_sha256 IS NOT NULL))
+);
+CREATE INDEX IF NOT EXISTS invoice_smoke_jobs_msg_idx ON invoice_smoke_jobs (request_message_id);
+CREATE INDEX IF NOT EXISTS invoice_smoke_jobs_email_idx ON invoice_smoke_jobs (request_email_id)
+  WHERE request_email_id IS NOT NULL;
 
 -- ---------------------------------------------------------------- received provider replies
 -- One row per received e-mail (Resend Inbound), written by the verified webhook and processed
@@ -141,12 +188,15 @@ CREATE TABLE IF NOT EXISTS inbound_emails (
   status                text NOT NULL CHECK (status IN ('pending','processing','accepted','needs_review','duplicate','rejected_sender','ignored')),
   reason                text CHECK (reason IS NULL OR char_length(reason) <= 120),
   matched_job_id        text REFERENCES invoice_jobs(id),
+  -- A reply to a smoke-test request (never also matched to a real job).
+  smoke_job_id          text REFERENCES invoice_smoke_jobs(id),
   attachment_sha256     char(64),
   fiscal_document_ref   text REFERENCES fiscal_documents(ref),
   attempts              integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
   locked_until          timestamptz,
   processed_at          timestamptz,
-  CHECK (status <> 'accepted' OR (matched_job_id IS NOT NULL AND fiscal_document_ref IS NOT NULL))
+  CHECK (status <> 'accepted' OR ((matched_job_id IS NOT NULL OR smoke_job_id IS NOT NULL) AND fiscal_document_ref IS NOT NULL)),
+  CHECK (matched_job_id IS NULL OR smoke_job_id IS NULL)
 );
 CREATE INDEX IF NOT EXISTS inbound_emails_pending_idx ON inbound_emails (received_at)
   WHERE status IN ('pending','processing');

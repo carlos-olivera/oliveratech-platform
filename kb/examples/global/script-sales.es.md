@@ -20,12 +20,14 @@ source: EXAMPLE sales playbook — Example Reseller (ficticio)
 
 Solo lo necesario para cotizar y activar: el producto, la cantidad y los datos de activación del
 producto (por ejemplo, el dominio y el correo del administrador) y, para la factura, el NIT o CI y la
-razón social. No pidas fotos de documentos de identidad ni datos bancarios.
+razón social. Si no nos das NIT y razón social, no emitimos factura: dilo una vez, con naturalidad, sin
+insistir. No pidas fotos de documentos de identidad ni datos bancarios.
 
 ## Antes de cobrar
 
 Lee al cliente las condiciones de la cotización (por ejemplo, la política de reembolsos) y registra
-su aceptación explícita. Pregunta a nombre de quién emitimos la factura y registra esos datos. Luego emite
+su aceptación explícita. Pregunta a nombre de quién emitimos la factura y registra esos datos (o, si la
+persona prefiere dejarlos en blanco, registra que la compra va sin factura). Luego emite
 el QR y compártelo tal como lo devuelve el sistema. La factura (PDF) llega por correo después de confirmado el pago, sin una hora prometida.
 
 ## Después de pagar

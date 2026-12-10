@@ -9,11 +9,11 @@ import {
   documentTypeName,
   maskDocumentNumber,
   maskLegalName,
-  NOMINATIVE_THRESHOLD_MINOR,
   normalizeBillingIdentity,
   SIAT_DOCUMENT_TYPES,
+  SIN_FACTURA_NOTICE_ES,
 } from '../domain/invoicing.js';
-import type { Order, Quote } from '../domain/model.js';
+import type { Order } from '../domain/model.js';
 import { PAID_OR_LATER } from '../domain/order/state-machine.js';
 import type { Repos } from '../ports/repositories.js';
 import { type AppContext, invoicingActive, invoicingOf } from './context.js';
@@ -54,7 +54,7 @@ export class BillingIdentityService {
 
   /** Masked view for agents: current identity, whether it is required, and the customer-record proposal. */
   async view(orderId: string, opts: { customerId?: string | null } = {}) {
-    const { order, quote, locked } = await this.orderContext(orderId, opts.customerId ?? null);
+    const { order, locked } = await this.orderContext(orderId, opts.customerId ?? null);
     const current = await this.ctx.repos.billingIdentities.get(order.id);
     const customer = await this.ctx.repos.customers.getByLead(order.leadId);
     const proposal =
@@ -68,11 +68,12 @@ export class BillingIdentityService {
     return {
       order_id: order.id,
       required: invoicingOf(this.ctx).requireBillingIdentity,
-      anonymous_allowed: quote.currency === 'BOB' && quote.amountMinor <= NOMINATIVE_THRESHOLD_MINOR,
       locked,
+      // null = nothing recorded yet (ask); otherwise a complete identity or "sin factura".
       billing: current ? presentBilling(current) : null,
       customer_record_proposal: proposal,
       question: BILLING_QUESTION_ES,
+      sin_factura_notice: SIN_FACTURA_NOTICE_ES,
     };
   }
 
@@ -90,7 +91,7 @@ export class BillingIdentityService {
     customerId?: string | null;
   }) {
     const { repos, clock } = this.ctx;
-    const { order, quote, locked } = await this.orderContext(input.orderId, input.customerId ?? null);
+    const { order, locked } = await this.orderContext(input.orderId, input.customerId ?? null);
     if (locked) {
       const c = await this.crm.openCase({
         leadId: order.leadId,
@@ -123,13 +124,19 @@ export class BillingIdentityService {
         documentNumber: customer.nit,
         legalName: customer.legalName,
         invoiceEmail: input.data.invoiceEmail ?? null,
+        invoiceRequested: true,
       };
       source = 'customer_record';
     }
-    const n = normalizeBillingIdentity(data, { totalMinor: quote.amountMinor, currency: quote.currency });
+    const n = normalizeBillingIdentity(data);
     let nitVerification: BillingIdentity['nitVerification'] = 'not_checked';
     const provider = invoicingOf(this.ctx).provider;
-    if (n.documentType === SIAT_DOCUMENT_TYPES.NIT && invoicingActive(this.ctx) && provider.verifyNit) {
+    if (
+      n.documentType === SIAT_DOCUMENT_TYPES.NIT &&
+      n.documentNumber &&
+      invoicingActive(this.ctx) &&
+      provider.verifyNit
+    ) {
       try {
         nitVerification = await provider.verifyNit(n.documentNumber);
       } catch {
@@ -149,14 +156,29 @@ export class BillingIdentityService {
       createdAt: previous?.createdAt ?? now,
       updatedAt: now,
     };
+    // Re-checked right before writing: a QR issued meanwhile locks the identity (no silent change after it).
+    if (order.currentQuoteId && (await repos.charges.getByQuote(order.currentQuoteId)))
+      throw new DomainError(
+        'conflict',
+        'El QR ya fue emitido: los datos de facturación ya no se cambian aquí',
+      );
     await repos.billingIdentities.upsert(b);
     await auditInvoice(this.ctx, {
       event: 'billing_identity_set',
       actor: input.actor,
       role: input.source === 'portal' ? 'customer' : 'agent',
       orderId: order.id,
-      reason: nitVerification === 'invalid' ? 'nit_invalid' : null,
+      reason: !n.invoiceRequested ? 'sin_factura' : nitVerification === 'invalid' ? 'nit_invalid' : null,
     });
+    if (!n.invoiceRequested) {
+      return {
+        status: 'saved_sin_factura' as const,
+        billing: presentBilling(b),
+        next_step:
+          'Registrado "sin factura": el cliente no dio NIT ni razón social, así que no se emitirá factura para este pedido. ' +
+          'Continúa con issue_charge. Si el cliente luego quiere factura antes del QR, registra NIT/CI y razón social con set_billing_details.',
+      };
+    }
     if (nitVerification === 'invalid') {
       return {
         status: 'nit_invalid' as const,
@@ -178,7 +200,7 @@ export class BillingIdentityService {
   async approveNitException(orderId: string, boardActor: string) {
     const b = await this.ctx.repos.billingIdentities.get(orderId);
     if (!b) throw notFound('Billing identity', orderId);
-    if (b.documentType !== SIAT_DOCUMENT_TYPES.NIT)
+    if (!b.invoiceRequested || b.documentType !== SIAT_DOCUMENT_TYPES.NIT)
       throw new DomainError('invalid_input', 'The exception code applies to NIT buyers only');
     await this.ctx.repos.billingIdentities.upsert({
       ...b,
@@ -195,13 +217,15 @@ export class BillingIdentityService {
     return { orderId, exceptionCode: 1 };
   }
 
-  /** Board (re-issue after a void): replaces the identity even though the order is paid. */
+  /**
+   * Board (re-issue after a void, or a late invoice request after "sin factura"): replaces the identity
+   * even though the order is paid. Always a complete identity: the board never records "sin factura".
+   */
   async boardReplace(orderId: string, data: BillingIdentityInput, boardActor: string) {
     const { repos, clock } = this.ctx;
     const order = await repos.orders.get(orderId);
     if (!order?.currentQuoteId) throw notFound('Order', orderId);
-    const quote = (await repos.quotes.get(order.currentQuoteId)) as Quote;
-    const n = normalizeBillingIdentity(data, { totalMinor: quote.amountMinor, currency: quote.currency });
+    const n = normalizeBillingIdentity({ ...data, invoiceRequested: true });
     const previous = await repos.billingIdentities.get(orderId);
     const now = clock.now();
     await repos.billingIdentities.upsert({
@@ -224,37 +248,48 @@ export class BillingIdentityService {
   }
 }
 
-/** Refuses the QR when the order has no usable billing identity (ChargeService, before any provider call). */
-export async function assertBillingReady(repos: Repos, order: Order, quote: Quote): Promise<void> {
+/**
+ * Refuses the QR until the billing choice was made (ChargeService, before any provider call): a
+ * complete identity or the explicit "sin factura" choice. Nothing recorded → `datos_facturacion_faltantes`.
+ */
+export async function assertBillingReady(repos: Repos, order: Order): Promise<void> {
   const b = await repos.billingIdentities.get(order.id);
   if (!b) {
     throw new DomainError(
       BILLING_ERRORS.missing,
-      `Faltan los datos de facturación. Antes del QR pregunta: "${BILLING_QUESTION_ES}" y regístralos con set_billing_details.`,
+      `Faltan los datos de facturación. Antes del QR pregunta: "${BILLING_QUESTION_ES}" ` +
+        `y avisa: "${SIN_FACTURA_NOTICE_ES}" Regístralo con set_billing_details (NIT/CI y razón social, o invoice_requested=false si el cliente los deja en blanco).`,
     );
   }
-  const problem = billingIdentityProblem(b, { totalMinor: quote.amountMinor, currency: quote.currency });
-  if (problem === BILLING_ERRORS.nitInvalid)
+  if (billingIdentityProblem(b) === BILLING_ERRORS.nitInvalid)
     throw new DomainError(
       BILLING_ERRORS.nitInvalid,
       'El NIT registrado no figura como válido: pide al cliente que lo revise (o espera la autorización de una persona del equipo).',
-    );
-  if (problem)
-    throw new DomainError(
-      BILLING_ERRORS.invalid,
-      'Una factura por más de Bs 1.000 debe emitirse a nombre del comprador: registra NIT o CI y razón social.',
     );
 }
 
 /** Masked for agents: never the full document number, legal name or e-mail. */
 export function presentBilling(b: BillingIdentity) {
+  if (!b.invoiceRequested)
+    return {
+      invoice_requested: false,
+      sin_factura: true,
+      document_type: null,
+      document_number_masked: null,
+      complement_set: false,
+      legal_name_masked: null,
+      invoice_email_masked: null,
+      nit_verification: b.nitVerification,
+      exception_approved: false,
+    };
   return {
-    document_type: documentTypeName(b.documentType),
-    document_number_masked: maskDocumentNumber(b.documentNumber),
+    invoice_requested: true,
+    sin_factura: false,
+    document_type: b.documentType === null ? null : documentTypeName(b.documentType),
+    document_number_masked: b.documentNumber === null ? null : maskDocumentNumber(b.documentNumber),
     complement_set: b.complement !== null,
-    legal_name_masked: maskLegalName(b.legalName),
+    legal_name_masked: b.legalName === null ? null : maskLegalName(b.legalName),
     invoice_email_masked: b.invoiceEmail ? maskEmail(b.invoiceEmail) : null,
-    anonymous: b.anonymous,
     nit_verification: b.nitVerification,
     exception_approved: b.exceptionCode === 1,
   };

@@ -32,7 +32,7 @@ import type {
   RenewalReminder,
   Subscription,
 } from '../../domain/accounts.js';
-import type { BillingIdentity, InvoiceJob } from '../../domain/invoicing.js';
+import type { BillingIdentity, InvoiceJob, InvoiceSmokeJob } from '../../domain/invoicing.js';
 import { normalizeMessageId, type InboundEmail } from '../../domain/inbound-email.js';
 import type { InvoiceJobPatch, Repos, TransactionRunner } from '../../ports/repositories.js';
 import type { Queryable } from './db.js';
@@ -160,12 +160,13 @@ const toInvoice = (r: Row): Invoice => ({
 
 const toBilling = (r: Row): BillingIdentity => ({
   orderId: r.order_id,
-  documentType: num(r.document_type) as BillingIdentity['documentType'],
+  invoiceRequested: r.invoice_requested,
+  documentType:
+    r.document_type === null ? null : (num(r.document_type) as NonNullable<BillingIdentity['documentType']>),
   documentNumber: r.document_number,
   complement: r.complement,
   legalName: r.legal_name,
   invoiceEmail: r.invoice_email,
-  anonymous: r.anonymous,
   nitVerification: r.nit_verification,
   exceptionCode: num(r.exception_code) as 0 | 1,
   exceptionApprovedBy: r.exception_approved_by,
@@ -315,6 +316,7 @@ const toInbound = (r: Row): InboundEmail => ({
   status: r.status,
   reason: r.reason,
   matchedJobId: r.matched_job_id,
+  smokeJobId: r.smoke_job_id ?? null,
   attachmentSha256: r.attachment_sha256,
   fiscalDocumentRef: r.fiscal_document_ref,
   attempts: num(r.attempts),
@@ -329,11 +331,55 @@ const INBOUND_COLUMNS: Record<string, string> = {
   status: 'status',
   reason: 'reason',
   matchedJobId: 'matched_job_id',
+  smokeJobId: 'smoke_job_id',
   attachmentSha256: 'attachment_sha256',
   fiscalDocumentRef: 'fiscal_document_ref',
   attempts: 'attempts',
   lockedUntil: 'locked_until',
   processedAt: 'processed_at',
+};
+
+const toSmokeJob = (r: Row): InvoiceSmokeJob => ({
+  id: r.id,
+  providerReference: r.provider_reference,
+  idempotencyKey: r.idempotency_key,
+  requestMessageId: r.request_message_id,
+  requestEmailId: r.request_email_id,
+  status: r.status,
+  lastErrorCode: r.last_error_code,
+  deliveryEmail: r.delivery_email,
+  sentAt: dn(r.sent_at),
+  matchMethod: r.match_method,
+  needsReviewReason: r.needs_review_reason,
+  pdfRef: r.pdf_ref,
+  pdfSha256: r.pdf_sha256,
+  inboundEmailId: r.inbound_email_id,
+  validatedAt: dn(r.validated_at),
+  deliveryStatus: r.delivery_status,
+  deliveryEmailId: r.delivery_email_id,
+  deliveredAt: dn(r.delivered_at),
+  createdBy: r.created_by,
+  createdAt: d(r.created_at),
+  updatedAt: d(r.updated_at),
+});
+
+const SMOKE_COLUMNS: Record<string, string> = {
+  requestMessageId: 'request_message_id',
+  requestEmailId: 'request_email_id',
+  status: 'status',
+  lastErrorCode: 'last_error_code',
+  deliveryEmail: 'delivery_email',
+  sentAt: 'sent_at',
+  matchMethod: 'match_method',
+  needsReviewReason: 'needs_review_reason',
+  pdfRef: 'pdf_ref',
+  pdfSha256: 'pdf_sha256',
+  inboundEmailId: 'inbound_email_id',
+  validatedAt: 'validated_at',
+  deliveryStatus: 'delivery_status',
+  deliveryEmailId: 'delivery_email_id',
+  deliveredAt: 'delivered_at',
+  updatedAt: 'updated_at',
 };
 
 const toOrderLink = (r: Row): CustomerOrderLink => ({
@@ -2222,7 +2268,9 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
         const r = await q(
           `UPDATE invoices SET legal_name = COALESCE(legal_name, $2), nit = COALESCE(nit, $3)
             WHERE customer_id = $1
-              AND (($2::text IS NOT NULL AND legal_name IS NULL) OR ($3::text IS NOT NULL AND nit IS NULL))`,
+              AND (($2::text IS NOT NULL AND legal_name IS NULL) OR ($3::text IS NOT NULL AND nit IS NULL))
+              AND NOT EXISTS (SELECT 1 FROM billing_identities b
+                              WHERE b.order_id = invoices.order_id AND NOT b.invoice_requested)`,
           [customerId, identity.legalName, identity.nit],
         );
         return r.rowCount ?? 0;
@@ -2396,23 +2444,24 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
       get: (orderId) => one('SELECT * FROM billing_identities WHERE order_id = $1', [orderId], toBilling),
       async upsert(b) {
         await q(
-          `INSERT INTO billing_identities (order_id, document_type, document_number, complement, legal_name, invoice_email, anonymous,
-             nit_verification, exception_code, exception_approved_by, source, set_by, created_at, updated_at)
+          `INSERT INTO billing_identities (order_id, invoice_requested, document_type, document_number, complement, legal_name,
+             invoice_email, nit_verification, exception_code, exception_approved_by, source, set_by, created_at, updated_at)
            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
-           ON CONFLICT (order_id) DO UPDATE SET document_type = EXCLUDED.document_type,
+           ON CONFLICT (order_id) DO UPDATE SET invoice_requested = EXCLUDED.invoice_requested,
+             document_type = EXCLUDED.document_type,
              document_number = EXCLUDED.document_number, complement = EXCLUDED.complement,
-             legal_name = EXCLUDED.legal_name, invoice_email = EXCLUDED.invoice_email, anonymous = EXCLUDED.anonymous,
+             legal_name = EXCLUDED.legal_name, invoice_email = EXCLUDED.invoice_email,
              nit_verification = EXCLUDED.nit_verification, exception_code = EXCLUDED.exception_code,
              exception_approved_by = EXCLUDED.exception_approved_by, source = EXCLUDED.source,
              set_by = EXCLUDED.set_by, updated_at = EXCLUDED.updated_at`,
           [
             b.orderId,
+            b.invoiceRequested,
             b.documentType,
             b.documentNumber,
             b.complement,
             b.legalName,
             b.invoiceEmail,
-            b.anonymous,
             b.nitVerification,
             b.exceptionCode,
             b.exceptionApprovedBy,
@@ -2431,6 +2480,77 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
               [ids],
               toBilling,
             ),
+      listNotRequested: (limit) =>
+        many(
+          'SELECT * FROM billing_identities WHERE NOT invoice_requested ORDER BY updated_at DESC, order_id LIMIT $1',
+          [limit],
+          toBilling,
+        ),
+    },
+    invoiceSmokeJobs: {
+      async insert(x) {
+        await q(
+          `INSERT INTO invoice_smoke_jobs (id, is_test, provider_reference, idempotency_key, request_message_id, request_email_id,
+             status, last_error_code, delivery_email, sent_at, match_method, needs_review_reason, pdf_ref, pdf_sha256,
+             inbound_email_id, validated_at, delivery_status, delivery_email_id, delivered_at, created_by, created_at, updated_at)
+           VALUES ($1,true,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)`,
+          [
+            x.id,
+            x.providerReference,
+            x.idempotencyKey,
+            x.requestMessageId,
+            x.requestEmailId,
+            x.status,
+            x.lastErrorCode,
+            x.deliveryEmail,
+            x.sentAt,
+            x.matchMethod,
+            x.needsReviewReason,
+            x.pdfRef,
+            x.pdfSha256,
+            x.inboundEmailId,
+            x.validatedAt,
+            x.deliveryStatus,
+            x.deliveryEmailId,
+            x.deliveredAt,
+            x.createdBy,
+            x.createdAt,
+            x.updatedAt,
+          ],
+        );
+      },
+      get: (id) => one('SELECT * FROM invoice_smoke_jobs WHERE id = $1', [id], toSmokeJob),
+      getByReference: (ref) =>
+        one('SELECT * FROM invoice_smoke_jobs WHERE provider_reference = $1', [ref], toSmokeJob),
+      findByMessageIds: (ids) => {
+        const wanted = [...new Set(ids.map(normalizeMessageId))];
+        if (wanted.length === 0) return Promise.resolve([]);
+        return many(
+          `SELECT * FROM invoice_smoke_jobs WHERE lower(btrim(request_message_id, '<>')) = ANY($1::text[]) ORDER BY id`,
+          [wanted],
+          toSmokeJob,
+        );
+      },
+      findByOutboundEmailId: (emailId) =>
+        one(
+          'SELECT * FROM invoice_smoke_jobs WHERE request_email_id = $1 ORDER BY id LIMIT 1',
+          [emailId],
+          toSmokeJob,
+        ),
+      async update(id, patch) {
+        const { sets, values } = setClause(patch, SMOKE_COLUMNS, 1);
+        if (sets.length === 0) return;
+        await q(`UPDATE invoice_smoke_jobs SET ${sets.join(', ')} WHERE id = $1`, [id, ...values]);
+      },
+      async transition(id, from, patch) {
+        const { sets, values } = setClause(patch, SMOKE_COLUMNS, 2);
+        if (sets.length === 0) return false;
+        const r = await q(
+          `UPDATE invoice_smoke_jobs SET ${sets.join(', ')} WHERE id = $1 AND status = ANY($2::text[])`,
+          [id, [...from], ...values],
+        );
+        return r.rowCount === 1;
+      },
     },
     invoiceJobs: {
       async insertIfNew(x) {
@@ -2604,8 +2724,8 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
       async insertIfNew(x) {
         const r = await q(
           `INSERT INTO inbound_emails (id, provider_email_id, svix_id, received_at, from_address, from_hash, subject, status,
-             reason, matched_job_id, attachment_sha256, fiscal_document_ref, attempts, locked_until, processed_at)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) ON CONFLICT DO NOTHING`,
+             reason, matched_job_id, attachment_sha256, fiscal_document_ref, attempts, locked_until, processed_at, smoke_job_id)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) ON CONFLICT DO NOTHING`,
           [
             x.id,
             x.providerEmailId,
@@ -2622,6 +2742,7 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
             x.attempts,
             x.lockedUntil,
             x.processedAt,
+            x.smokeJobId,
           ],
         );
         return r.rowCount === 1;
@@ -2681,7 +2802,8 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
         const a = await q('DELETE FROM email_webhook_events WHERE received_at < $1', [o.webhookEventsBefore]);
         const b = await q(
           `DELETE FROM inbound_emails i WHERE i.received_at < $1 AND i.fiscal_document_ref IS NULL
-             AND NOT EXISTS (SELECT 1 FROM invoice_jobs j WHERE j.inbound_email_id = i.id)`,
+             AND NOT EXISTS (SELECT 1 FROM invoice_jobs j WHERE j.inbound_email_id = i.id)
+             AND NOT EXISTS (SELECT 1 FROM invoice_smoke_jobs s WHERE s.inbound_email_id = i.id)`,
           [o.inboundBefore],
         );
         return (a.rowCount ?? 0) + (b.rowCount ?? 0);

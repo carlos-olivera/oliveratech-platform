@@ -116,7 +116,7 @@ sequenceDiagram
     Q-->>AG: order quoted, quote {amount, valid_until, policies_to_disclose}
   end
   AG->>Q: accept_quote_terms(order, quote, exact policy refs)
-  AG->>Q: set_billing_details(order, NIT/CI + razón social) — required before the QR
+  AG->>Q: set_billing_details(order, NIT/CI + razón social, or "sin factura") — required before the QR
   AG->>CH: issue_charge(quote_id)
   CH->>KP: GET /v1/limits (short cache) — unreadable ⇒ refuse (fail closed)
   alt over per-charge or window limit
@@ -153,7 +153,7 @@ Key properties, all enforced in code:
 | Provider answer | `amount`, `amountCents` and `currency` must equal the quote; otherwise `rejected_mismatch` + escalation                             | `ChargeService.createAtProvider`                   |
 | Paid            | Only `PaymentEventService` (verified `charge.paid`) can transition to `paid`                                                        | `payment-event-service.ts`                         |
 | Ledger          | `payment_received` with the GROSS amount only; commission/net only from settlements                                                 | same                                               |
-| Billing         | `issue_charge` refuses without a billing identity (NIT/CI + razón social; anonymous only ≤ Bs 1.000)                                | `assertBillingReady`                               |
+| Billing         | `issue_charge` refuses until NIT/CI + razón social or the explicit "sin factura" choice is recorded (then no invoice)               | `assertBillingReady`                               |
 | Invoice         | Verified payment → `invoice_jobs` row in the same transaction → SIAT invoice issued by the worker (or `invoice_due` task when off)  | `PaymentEventService`, `InvoiceIssuanceService`    |
 | Provisioning    | Requires `paid` AND double-confirmed data; idempotency key `prov-<orderId>`; failures never auto-retried                            | `FulfillmentService`                               |
 

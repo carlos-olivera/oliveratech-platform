@@ -3,7 +3,13 @@ import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createHttpServer } from '../../src/http/server.js';
 import { AgentTokenAuthenticator } from '../../src/mcp/auth.js';
-import { createHarness, paidCustomer, TEST_PORTAL_ORIGIN, type Harness } from '../helpers/harness.js';
+import {
+  createHarness,
+  paidCustomer,
+  payQuote,
+  TEST_PORTAL_ORIGIN,
+  type Harness,
+} from '../helpers/harness.js';
 import { providerReply, signedResendEvent, TEST_BOB_PRICES } from '../helpers/invoicing.js';
 
 const servers: Server[] = [];
@@ -133,21 +139,86 @@ describe('Mi cuenta: invoice PDF downloads (IDOR)', () => {
     const page = await br.get(loc);
     expect(page.body).toContain('Datos para la factura');
     const csrf = csrfOf(page.body);
-    // The customer record has no NIT yet → nothing prefilled; an empty form is refused (no QR).
+    expect(page.body).toContain('Si no nos das NIT y razón social, no emitimos factura.');
+    expect(page.body).toContain('name="billing_form" value="1"');
+    // Without the billing fieldset nothing is recorded → refused (no QR).
     const bad = await br.post(`${loc}/aceptar`, { csrf, accept: 'yes' });
     expect(bad.res.status).toBe(400);
     expect(bad.body).toContain('datos de facturación');
+    // Only one of the two → incomplete (no QR).
+    const half = await br.post(`${loc}/aceptar`, {
+      csrf,
+      accept: 'yes',
+      billing_form: '1',
+      doc_type: 'NIT',
+      doc_number: '1000000010',
+    });
+    expect(half.res.status).toBe(400);
+    expect(half.body).toContain('o deja ambos en blanco');
     const ok = await br.post(`${loc}/aceptar`, {
       csrf,
       accept: 'yes',
+      billing_form: '1',
       doc_type: 'CI',
-      doc_number: '0000000',
+      doc_number: '1234567',
       complement: '1A',
       legal_name: 'Persona Ficticia',
       invoice_email: 'cliente@example.com',
     });
     expect(ok.res.status).toBe(303);
     expect((await br.get(loc)).body).toContain('Paga con QR');
+  });
+});
+
+describe('Mi cuenta: "sin factura" (blank NIT and razón social)', () => {
+  it('blank fields on the form → QR issued, no invoice; Mi cuenta shows "Sin factura"', async () => {
+    const h = await createHarness({ invoicing: {} });
+    await paidCustomer(h);
+    const br = new Browser(await start(h));
+    const dash = await signIn(h, br);
+    const subId = /name="subscription_id" value="([^"]+)"/.exec(dash.body)![1]!;
+    const q = await br.post('/cuenta/renovar', {
+      csrf: csrfOf(dash.body),
+      subscription_id: subId,
+      seats: '2',
+      term_months: '12',
+    });
+    const loc = q.res.headers.get('location')!;
+    const page = await br.get(loc);
+    // An invoice e-mail with blank NIT and name is ambiguous: refused, never "sin factura".
+    const withMail = await br.post(`${loc}/aceptar`, {
+      csrf: csrfOf(page.body),
+      accept: 'yes',
+      billing_form: '1',
+      doc_type: 'NIT',
+      doc_number: '',
+      legal_name: '',
+      invoice_email: 'cliente@example.com',
+    });
+    expect(withMail.res.status).toBe(400);
+    const ok = await br.post(`${loc}/aceptar`, {
+      csrf: csrfOf(page.body),
+      accept: 'yes',
+      billing_form: '1',
+      doc_type: 'NIT',
+      doc_number: '',
+      legal_name: '',
+      invoice_email: '',
+    });
+    expect(ok.res.status).toBe(303);
+    const after = await br.get(loc);
+    expect(after.body).toContain('Paga con QR');
+    const quoteId = loc.split('/').at(-1)!;
+    const order = (await h.repos.quotes.get(quoteId))!;
+    const b = (await h.repos.billingIdentities.get(order.orderId))!;
+    expect(b).toMatchObject({ invoiceRequested: false, invoiceEmail: null, source: 'portal' });
+    // Paid: the subscription shows "Sin factura" and no invoice job exists for that charge.
+    await payQuote(h, quoteId);
+    await h.services.invoicing.runOnce();
+    const charge = (await h.repos.charges.getByQuote(quoteId))!;
+    expect(await h.repos.invoiceJobs.listForCharge(charge.id)).toHaveLength(0);
+    const dash2 = await br.get('/cuenta');
+    expect(dash2.body).toContain('Sin factura (no se proporcionó NIT ni razón social)');
   });
 });
 
@@ -176,6 +247,21 @@ describe('Resend Inbound webhook route', () => {
         })
       ).status,
     ).toBe(404);
+  });
+
+  it('exists with INVOICE_INBOUND_ENABLED and INVOICING_ENABLED=false without issuer data (smoke test)', async () => {
+    const h = await createHarness({ invoicing: { enabled: false, issuer: null } });
+    const base = await start(h, { maxBodyBytes: 10_000 });
+    const ev = signedResendEvent(
+      { type: 'email.received', data: { email_id: 'rcv_smoke_1' } },
+      { at: h.clock.now() },
+    );
+    const res = await fetch(`${base}/webhooks/email/resend`, {
+      method: 'POST',
+      headers: ev.headers,
+      body: ev.rawBody,
+    });
+    expect(res.status).toBe(200);
   });
 
   it('401 on forgery, 413 over the size cap, 200 fast with async processing', async () => {

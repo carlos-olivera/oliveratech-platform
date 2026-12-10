@@ -24,13 +24,27 @@ export class PgFiscalDocumentStorage implements DocumentStorage {
     return row ? { contentType: row.content_type, body: Buffer.from(row.body) } : null;
   }
 
-  async put(doc: { contentType: StoredContentType; body: Buffer; contentCheck?: string | null }) {
+  async put(doc: {
+    contentType: StoredContentType;
+    body: Buffer;
+    contentCheck?: string | null;
+    isTest?: boolean;
+  }) {
     const sha256 = checkStorable(doc.body);
     const ref = newDocumentRef();
     await this.db.query(
-      `INSERT INTO fiscal_documents (ref, content_type, size_bytes, sha256, body, content_check, created_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-      [ref, doc.contentType, doc.body.length, sha256, doc.body, doc.contentCheck ?? null, this.now()],
+      `INSERT INTO fiscal_documents (ref, content_type, size_bytes, sha256, body, content_check, is_test, created_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+      [
+        ref,
+        doc.contentType,
+        doc.body.length,
+        sha256,
+        doc.body,
+        doc.contentCheck ?? null,
+        doc.isTest ?? false,
+        this.now(),
+      ],
     );
     return { ref, sha256 };
   }

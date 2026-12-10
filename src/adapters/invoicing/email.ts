@@ -32,7 +32,7 @@ export class EmailInvoicingProvider implements InvoicingProvider {
   ) {}
 
   private async send(
-    m: Pick<EmailMessage, 'subject' | 'text' | 'attachments'>,
+    m: Pick<EmailMessage, 'subject' | 'text' | 'attachments'> & { tag?: string },
     messageId: string,
     idempotencyKey: string,
   ): Promise<SubmitResult> {
@@ -44,7 +44,7 @@ export class EmailInvoicingProvider implements InvoicingProvider {
       replyTo: this.opts.from,
       headers: { 'Message-ID': messageId },
       idempotencyKey,
-      tag: 'invoice_request',
+      tag: m.tag ?? 'invoice_request',
     });
     if (r.ok) return { status: 'submitted', providerMessageId: messageId, outboundEmailId: r.providerId };
     // Network, rate limit, server errors and concurrent idempotent requests: retry with the same key.
@@ -60,8 +60,12 @@ export class EmailInvoicingProvider implements InvoicingProvider {
   }
 
   submit(m: ProviderRequestMessage): Promise<SubmitResult> {
-    const e = invoiceRequestEmail(m.request, { resend: m.kind === 'resend' });
-    return this.send({ subject: e.subject, text: e.text }, m.messageId, m.idempotencyKey);
+    const e = invoiceRequestEmail(m.request, { resend: m.kind === 'resend', test: m.kind === 'smoke' });
+    return this.send(
+      { subject: e.subject, text: e.text, ...(m.kind === 'smoke' ? { tag: 'invoice_smoke_request' } : {}) },
+      m.messageId,
+      m.idempotencyKey,
+    );
   }
 
   requestVoid(m: ProviderVoidMessage): Promise<SubmitResult> {

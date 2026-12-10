@@ -1,4 +1,4 @@
-import { newInvoiceJob } from '../domain/invoicing.js';
+import { isSinFactura, newInvoiceJob } from '../domain/invoicing.js';
 import type { Repos } from '../ports/repositories.js';
 import { type AppContext, createBoardTask, invoicingActive } from './context.js';
 
@@ -10,7 +10,10 @@ import { type AppContext, createBoardTask, invoicingActive } from './context.js'
  *
  * - invoicing active (`INVOICING_ENABLED`, provider and issuer configured): one `invoice_jobs` row for the
  *   charge (seq 0, idempotency key = charge id); the worker sends the request e-mail to the provider;
- * - invoicing inactive: the human path, an `invoice_due` task `payment_received_issue_tax_invoice`, opened once.
+ * - invoicing inactive: the human path, an `invoice_due` task `payment_received_issue_tax_invoice`, opened once;
+ * - the order's billing identity says "sin factura" (the customer left NIT and razón social blank): nothing —
+ *   no job, no task (`not_requested`). Only an explicit stored choice does this: an order WITHOUT any billing
+ *   identity (legacy orders, or INVOICE_REQUIRE_BILLING_IDENTITY=false) keeps the job / human task above.
  *
  * Idempotent: a second call (or a call after the payment webhook) returns the existing job/task and never
  * creates a second one. The payment transaction and `InvoiceIssuanceService.enqueueInvoice` use this same
@@ -20,6 +23,8 @@ export type EnqueueInvoiceResult =
   | { status: 'enqueued'; jobId: string; taskId: null }
   | { status: 'already_enqueued'; jobId: string; taskId: null }
   | { status: 'human_task'; jobId: null; taskId: string }
+  /** The customer chose "sin factura" (no NIT, no razón social): no invoice is requested, no task. */
+  | { status: 'not_requested'; jobId: null; taskId: null }
   /** A human already recorded the invoice of this charge (manual path): nothing to do. */
   | { status: 'already_invoiced'; jobId: null; taskId: null }
   /** The order has no verified paid charge (or the given charge is not that). */
@@ -55,6 +60,9 @@ export async function enqueueInvoiceInTx(
   if (existing) return { status: 'already_enqueued', jobId: existing.id, taskId: null };
   if (await tx.invoices.getByChargeKind(charge.id, 'invoice'))
     return { status: 'already_invoiced', jobId: null, taskId: null };
+  // The explicit "sin factura" choice only; a missing identity never skips the invoice.
+  if (isSinFactura(await tx.billingIdentities.get(input.orderId)))
+    return { status: 'not_requested', jobId: null, taskId: null };
 
   if (!invoicingActive(ctx)) {
     const open = (await tx.boardTasks.listOpen()).find(

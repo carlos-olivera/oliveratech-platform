@@ -1,5 +1,6 @@
 import { AccountService } from './account-service.js';
 import { BillingIdentityService } from './billing-identity-service.js';
+import { InvoiceSmokeService } from './invoice-smoke-service.js';
 import { InvoiceInboundService } from './invoice-inbound-service.js';
 import { InvoiceIssuanceService } from './invoice-issuance-service.js';
 import { AbandonmentSweep, AnalyticsService } from './analytics-service.js';
@@ -48,6 +49,7 @@ export interface Services {
   billing: BillingIdentityService;
   invoicing: InvoiceIssuanceService;
   invoiceInbound: InvoiceInboundService;
+  invoiceSmoke: InvoiceSmokeService;
 }
 
 export function createServices(
@@ -70,7 +72,8 @@ export function createServices(
   accounts = new AccountService(ctx, quotes, charges, handoffs, billing);
   const invoicing = new InvoiceIssuanceService(ctx, accounts, messaging, billing);
   accounts.beforeManualInvoice = (chargeId, actor) => invoicing.prepareManualRecord(chargeId, actor);
-  const invoiceInbound = new InvoiceInboundService(ctx, invoicing);
+  const invoiceSmoke = new InvoiceSmokeService(ctx);
+  const invoiceInbound = new InvoiceInboundService(ctx, invoicing, invoiceSmoke);
   invoicing.inbound = invoiceInbound;
   return {
     ctx,
@@ -99,5 +102,6 @@ export function createServices(
     billing,
     invoicing,
     invoiceInbound,
+    invoiceSmoke,
   };
 }

@@ -20,14 +20,13 @@ import {
   PROVIDER_REFERENCE_RE,
   providerProductCode,
   referencesIn,
+  smokeRequest,
   voidRequestEmail,
 } from '../../src/domain/invoice-request.js';
 import {
-  ANONYMOUS_LEGAL_NAME,
   type BillingIdentity,
   canVoid,
   fiscalBillingSnapshot,
-  NOMINATIVE_THRESHOLD_MINOR,
   normalizeBillingIdentity,
   voidDeadlineDay,
 } from '../../src/domain/invoicing.js';
@@ -61,9 +60,7 @@ const openTasks = async (h: Harness, kind = 'invoice_due') =>
 
 // ---------------------------------------------------------------- pure rules
 
-describe('billing identity (SIN nominativity rules)', () => {
-  const small = { totalMinor: NOMINATIVE_THRESHOLD_MINOR, currency: 'BOB' };
-  const large = { totalMinor: NOMINATIVE_THRESHOLD_MINOR + 1, currency: 'BOB' };
+describe('billing identity (complete, or the explicit "sin factura" choice)', () => {
   const code = (f: () => unknown) => {
     try {
       f();
@@ -75,90 +72,134 @@ describe('billing identity (SIN nominativity rules)', () => {
 
   it('normalizes CI with complement and NIT digits', () => {
     expect(
-      normalizeBillingIdentity(
-        { documentType: 'CI', documentNumber: ' 0000000 ', complement: '1a', legalName: '  Juan   Perez ' },
-        small,
-      ),
+      normalizeBillingIdentity({
+        documentType: 'CI',
+        documentNumber: ' 1234567 ',
+        complement: '1a',
+        legalName: '  Juan   Perez ',
+      }),
     ).toMatchObject({
       documentType: 1,
-      documentNumber: '0000000',
+      documentNumber: '1234567',
       complement: '1A',
       legalName: 'Juan Perez',
     });
     expect(
-      normalizeBillingIdentity(
-        {
-          documentType: 'NIT',
-          documentNumber: '1000-0000-10',
-          legalName: 'Empresa',
-          invoiceEmail: 'CLIENTE@Example.com',
-        },
-        large,
-      ),
+      normalizeBillingIdentity({
+        documentType: 'NIT',
+        documentNumber: '1000-0000-10',
+        legalName: 'Empresa',
+        invoiceEmail: 'CLIENTE@Example.com',
+      }),
     ).toMatchObject({ documentType: 5, documentNumber: '1000000010', invoiceEmail: 'cliente@example.com' });
   });
 
-  it('S/N + 0 only when explicitly anonymous and the total is ≤ Bs 1.000', () => {
-    expect(normalizeBillingIdentity({ anonymous: true }, small)).toMatchObject({
-      anonymous: true,
-      legalName: ANONYMOUS_LEGAL_NAME,
-      documentNumber: '0',
-      documentType: 1,
+  it('both blank + explicit invoiceRequested=false → "sin factura" (nothing fiscal kept)', () => {
+    expect(normalizeBillingIdentity({ invoiceRequested: false, invoiceEmail: '  ' })).toEqual({
+      invoiceRequested: false,
+      documentType: null,
+      documentNumber: null,
+      complement: null,
+      legalName: null,
+      invoiceEmail: null,
     });
-    expect(code(() => normalizeBillingIdentity({ anonymous: true }, large))).toBe(
-      'datos_facturacion_invalidos',
+    // Blank strings count as blank; a document type alone is not data.
+    expect(
+      normalizeBillingIdentity({
+        documentType: 'NIT',
+        documentNumber: '  ',
+        legalName: '',
+        invoiceRequested: false,
+      }),
+    ).toMatchObject({ invoiceRequested: false });
+  });
+
+  it('never "sin factura" by accident: blank without the explicit choice is "missing"', () => {
+    expect(code(() => normalizeBillingIdentity({}))).toBe('datos_facturacion_faltantes');
+    expect(code(() => normalizeBillingIdentity({ invoiceEmail: 'cliente@example.com' }))).toBe(
+      'datos_facturacion_faltantes',
     );
+    expect(code(() => normalizeBillingIdentity({ invoiceRequested: true }))).toBe(
+      'datos_facturacion_faltantes',
+    );
+    expect(code(() => normalizeBillingIdentity({ invoiceRequested: null }))).toBe(
+      'datos_facturacion_faltantes',
+    );
+  });
+
+  it('only one of NIT/CI and razón social → datos_facturacion_incompletos', () => {
+    expect(code(() => normalizeBillingIdentity({ documentType: 'NIT', documentNumber: '1000000010' }))).toBe(
+      'datos_facturacion_incompletos',
+    );
+    expect(code(() => normalizeBillingIdentity({ legalName: 'Empresa' }))).toBe(
+      'datos_facturacion_incompletos',
+    );
+    expect(code(() => normalizeBillingIdentity({ legalName: 'Empresa', invoiceRequested: false }))).toBe(
+      'datos_facturacion_incompletos',
+    );
+    expect(code(() => normalizeBillingIdentity({ complement: '1A', invoiceRequested: false }))).toBe(
+      'datos_facturacion_incompletos',
+    );
+    // An invoice e-mail means the customer wants an invoice: never "sin factura" with it.
     expect(
-      code(() => normalizeBillingIdentity({ anonymous: true }, { totalMinor: 10, currency: 'USD' })),
-    ).toBe('datos_facturacion_invalidos');
-    // Typing S/N or 0 by hand is not the anonymous choice.
+      code(() => normalizeBillingIdentity({ invoiceEmail: 'cliente@example.com', invoiceRequested: false })),
+    ).toBe('datos_facturacion_incompletos');
+  });
+
+  it('a complete identity contradicting invoiceRequested=false is refused', () => {
     expect(
       code(() =>
-        normalizeBillingIdentity({ documentType: 'CI', documentNumber: '0', legalName: 'X' }, small),
+        normalizeBillingIdentity({
+          documentType: 'NIT',
+          documentNumber: '1000000010',
+          legalName: 'Empresa',
+          invoiceRequested: false,
+        }),
       ),
     ).toBe('datos_facturacion_invalidos');
-    expect(
-      code(() =>
-        normalizeBillingIdentity({ documentType: 'CI', documentNumber: '1234567', legalName: 's/n' }, small),
-      ),
-    ).toBe('datos_facturacion_invalidos');
+  });
+
+  it('the S/N + 0 path is gone: typing 0 (or zeros) or S/N is refused', () => {
+    for (const n of ['0', '0000'])
+      expect(
+        code(() => normalizeBillingIdentity({ documentType: 'CI', documentNumber: n, legalName: 'X' })),
+      ).toBe('datos_facturacion_invalidos');
+    for (const name of ['S/N', 's/n', 'SN'])
+      expect(
+        code(() =>
+          normalizeBillingIdentity({ documentType: 'CI', documentNumber: '1234567', legalName: name }),
+        ),
+      ).toBe('datos_facturacion_invalidos');
   });
 
   it('99001 for unregistered foreign entities (with OD); 99002/99003 never', () => {
     expect(
-      normalizeBillingIdentity(
-        { documentType: 'OD', documentNumber: '99001', legalName: 'Foreign Co Ltd' },
-        large,
-      ),
+      normalizeBillingIdentity({ documentType: 'OD', documentNumber: '99001', legalName: 'Foreign Co Ltd' }),
     ).toMatchObject({ documentType: 4, documentNumber: '99001' });
     expect(
-      code(() =>
-        normalizeBillingIdentity({ documentType: 'NIT', documentNumber: '99001', legalName: 'X' }, large),
-      ),
+      code(() => normalizeBillingIdentity({ documentType: 'NIT', documentNumber: '99001', legalName: 'X' })),
     ).toBe('datos_facturacion_invalidos');
     for (const n of ['99002', '99003'])
       expect(
-        code(() =>
-          normalizeBillingIdentity({ documentType: 'OD', documentNumber: n, legalName: 'X' }, large),
-        ),
+        code(() => normalizeBillingIdentity({ documentType: 'OD', documentNumber: n, legalName: 'X' })),
       ).toBe('datos_facturacion_invalidos');
   });
 
   it('rejects malformed input: complement on NIT, bad NIT, missing name, bad e-mail', () => {
     const base = { documentType: 'NIT' as const, documentNumber: '1000000010', legalName: 'Empresa' };
-    expect(code(() => normalizeBillingIdentity({ ...base, complement: '1A' }, large))).toBe(
+    expect(code(() => normalizeBillingIdentity({ ...base, complement: '1A' }))).toBe(
       'datos_facturacion_invalidos',
     );
-    expect(code(() => normalizeBillingIdentity({ ...base, documentNumber: '12A4' }, large))).toBe(
+    expect(code(() => normalizeBillingIdentity({ ...base, documentNumber: '12A4' }))).toBe(
       'datos_facturacion_invalidos',
     );
-    expect(code(() => normalizeBillingIdentity({ ...base, legalName: '   ' }, large))).toBe(
+    expect(code(() => normalizeBillingIdentity({ ...base, legalName: '   ' }))).toBe(
+      'datos_facturacion_incompletos',
+    );
+    expect(code(() => normalizeBillingIdentity({ ...base, invoiceEmail: 'no-mail' }))).toBe(
       'datos_facturacion_invalidos',
     );
-    expect(code(() => normalizeBillingIdentity({ ...base, invoiceEmail: 'no-mail' }, large))).toBe(
-      'datos_facturacion_invalidos',
-    );
-    expect(code(() => normalizeBillingIdentity({ ...base, documentType: null }, large))).toBe(
+    expect(code(() => normalizeBillingIdentity({ ...base, documentType: null }))).toBe(
       'datos_facturacion_invalidos',
     );
   });
@@ -167,12 +208,12 @@ describe('billing identity (SIN nominativity rules)', () => {
 describe('fiscalBillingSnapshot (invoices.legal_name / invoices.nit from migration 006)', () => {
   const ident = (over: Partial<BillingIdentity> = {}): BillingIdentity => ({
     orderId: 'ord_1',
+    invoiceRequested: true,
     documentType: 5,
     documentNumber: '1000000010',
     complement: null,
     legalName: 'Empresa Cliente Ficticia',
     invoiceEmail: null,
-    anonymous: false,
     nitVerification: 'not_checked',
     exceptionCode: 0,
     exceptionApprovedBy: null,
@@ -188,15 +229,16 @@ describe('fiscalBillingSnapshot (invoices.legal_name / invoices.nit from migrati
       nit: '1000000010',
     });
   });
-  it('leaves nit null for CI, S/N and 99001 (the column only accepts a NIT)', () => {
+  it('leaves nit null for CI and 99001 (the column only accepts a NIT); "sin factura" stores nothing', () => {
     expect(
       fiscalBillingSnapshot(ident({ documentType: 1, documentNumber: '0000001', legalName: 'Persona' })),
     ).toEqual({ legalName: 'Persona', nit: null });
     expect(
       fiscalBillingSnapshot(
-        ident({ documentType: 1, documentNumber: '0', legalName: ANONYMOUS_LEGAL_NAME, anonymous: true }),
+        ident({ invoiceRequested: false, documentType: null, documentNumber: null, legalName: null }),
+        { legalName: 'De la ficha', nit: '2000000020' },
       ),
-    ).toEqual({ legalName: ANONYMOUS_LEGAL_NAME, nit: null });
+    ).toEqual({ legalName: null, nit: null });
     expect(
       fiscalBillingSnapshot(ident({ documentType: 4, documentNumber: '99001', legalName: 'Foreign Co' })),
     ).toEqual({ legalName: 'Foreign Co', nit: null });
@@ -222,7 +264,6 @@ describe('provider request e-mail: exact plain-text format (golden)', () => {
       documentNumber: '1000000010',
       complement: null,
       legalName: 'EMPRESA FICTICIA S.R.L.',
-      anonymous: false,
     },
     customerEmail: 'cliente@example.com',
     signature: 'Olivera Tech',
@@ -280,19 +321,45 @@ describe('provider request e-mail: exact plain-text format (golden)', () => {
     expect(buyerBlock({ ...base, buyer: { ...ci, complement: null } })).not.toContain('Complemento: 1A');
   });
 
-  it('S/N (anonymous ≤ Bs 1.000): CI, number 0, Razón social S/N; no e-mail line when none', () => {
-    const anon = {
-      ...base.buyer,
-      documentType: 1 as const,
-      documentNumber: '0',
-      legalName: 'S/N',
-      anonymous: true,
-    };
-    expect(buyerBlock({ ...base, buyer: anon, customerEmail: null })).toEqual([
-      'Tipo de documento: CI',
-      'Número de documento: 0',
-      'Razón social: S/N',
+  it('no e-mail line when the customer e-mail is unknown', () => {
+    expect(buyerBlock({ ...base, customerEmail: null })).toEqual([
+      'Tipo de documento: NIT',
+      'Número de documento: 1000000010',
+      'Razón social: EMPRESA FICTICIA S.R.L.',
     ]);
+  });
+
+  it('smoke test (board): PRUEBA subject prefix and first line, TEST-SMOKE 1 × Bs 1,00, buyer PRUEBA', () => {
+    const e = invoiceRequestEmail(smokeRequest('OT-FAC-7K3Q9X', 'Olivera Tech'), {
+      resend: false,
+      test: true,
+    });
+    expect(e.subject).toBe('PRUEBA - Solicitud de factura OT-FAC-7K3Q9X');
+    expect(e.text).toBe(
+      [
+        'PRUEBA: no emitir factura',
+        '',
+        'Solicitud de factura',
+        '',
+        'Referencia: OT-FAC-7K3Q9X',
+        '',
+        'Ítem 1',
+        'Código de producto: TEST-SMOKE',
+        'Cantidad: 1',
+        'Precio unitario: Bs 1,00',
+        'Subtotal: Bs 1,00',
+        '',
+        'Total factura: Bs 1,00',
+        '',
+        'Tipo de documento: CI',
+        'Número de documento: 0000000',
+        'Razón social: PRUEBA',
+        '',
+        'Gracias.',
+        'Olivera Tech',
+        '',
+      ].join('\n'),
+    );
   });
 
   it('foreign company without Bolivian registration: OD with 99001', () => {
@@ -589,7 +656,8 @@ describe('billing identity before the QR', () => {
     expect(r.charge.error.message).toContain('¿A nombre de quién emitimos la factura?');
     expect(h.provider.calls).toHaveLength(0);
     const v = await h.call('sales', 'get_billing_details', { order_id: r.orderId });
-    expect(v.data).toMatchObject({ required: true, anonymous_allowed: true, billing: null, locked: false });
+    expect(v.data).toMatchObject({ required: true, billing: null, locked: false });
+    expect(v.data.sin_factura_notice).toBe('Si no nos das NIT y razón social, no emitimos factura.');
     const set = await h.call('sales', 'set_billing_details', {
       order_id: r.orderId,
       document_type: 'CI',
@@ -607,23 +675,35 @@ describe('billing identity before the QR', () => {
     expect((await h.call('sales', 'issue_charge', { quote_id: r.quoteId })).ok).toBe(true);
   });
 
-  it('anonymous only when the customer chooses it and the total is ≤ Bs 1.000', async () => {
+  it('"sin factura" only with the explicit invoice_requested=false; any amount; then the QR is issued', async () => {
     const h = await createHarness({ invoicing: {} });
-    const small = await quoteAndCharge(h, { billing: { anonymous: true } });
-    expect(small.charge.ok).toBe(true);
     const big = await quoteAndCharge(h, {
       lead: { channel: 'whatsapp', handle: '+59100000001' },
       quantity: 11,
       termMonths: 12,
       billing: null,
     });
-    const q = await h.repos.quotes.get(big.quoteId);
-    expect(q!.amountMinor).toBeGreaterThan(NOMINATIVE_THRESHOLD_MINOR);
-    const anon = await h.call('sales', 'set_billing_details', { order_id: big.orderId, anonymous: true });
-    expect(anon.error.code).toBe('datos_facturacion_invalidos');
+    // Nothing given, no explicit choice: still "missing" (the agent must ask).
+    const blank = await h.call('sales', 'set_billing_details', { order_id: big.orderId });
+    expect(blank.error.code).toBe('datos_facturacion_faltantes');
+    const half = await h.call('sales', 'set_billing_details', {
+      order_id: big.orderId,
+      document_type: 'NIT',
+      document_number: '1000000010',
+    });
+    expect(half.error.code).toBe('datos_facturacion_incompletos');
+    const sf = await h.call('sales', 'set_billing_details', {
+      order_id: big.orderId,
+      invoice_requested: false,
+    });
+    expect(sf.data.status).toBe('saved_sin_factura');
+    expect(sf.data.billing).toMatchObject({ invoice_requested: false, sin_factura: true });
     expect(
-      (await h.call('sales', 'get_billing_details', { order_id: big.orderId })).data.anonymous_allowed,
-    ).toBe(false);
+      (await h.call('sales', 'get_billing_details', { order_id: big.orderId })).data.billing,
+    ).toMatchObject({
+      sin_factura: true,
+    });
+    expect((await h.call('sales', 'issue_charge', { quote_id: big.quoteId })).ok).toBe(true);
   });
 
   it('proposes the customer record (masked) and lets the customer confirm it', async () => {
@@ -700,9 +780,9 @@ describe('billing identity before the QR', () => {
         error?: any;
       }>;
     expect((await call('get_billing_details', { order_id: other.orderId })).error.code).toBe('not_found');
-    expect((await call('set_billing_details', { order_id: other.orderId, anonymous: true })).error.code).toBe(
-      'not_found',
-    );
+    expect(
+      (await call('set_billing_details', { order_id: other.orderId, invoice_requested: false })).error.code,
+    ).toBe('not_found');
     // Own renewal order: allowed.
     const q = await call('request_renewal_quote', { subscription_id: a.subscription!.id });
     expect(q.ok).toBe(true);

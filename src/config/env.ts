@@ -335,12 +335,12 @@ const schema = z
     INVOICE_PROVIDER_EMAIL: unsetIfEmpty(mailbox.optional()),
     /** Our sending identity for provider requests, e.g. `Facturación <facturacion@facturas.example.com>`. */
     INVOICE_PROVIDER_FROM: unsetIfEmpty(mailbox.optional()),
-    /** Issuer NIT and legal name (+ optional trade name). */
+    /** Issuer NIT and legal name (+ optional trade name); required only with INVOICING_ENABLED=true. */
     INVOICE_ISSUER_CONFIG_JSON: unsetIfEmpty(z.string().max(20_000).optional()),
     /** Optional overrides of the provider product codes (`{"workspace/ws-starter":"…"}`). */
     INVOICE_PRODUCT_CODES_JSON: unsetIfEmpty(z.string().max(20_000).optional()),
     INVOICE_ADD_USERS_PRODUCT_CODE: z.string().regex(PRODUCT_CODE_RE).default('GWS-ADD-USR'),
-    /** issue_charge refuses without a billing identity (NIT/CI + razón social, or anonymous ≤ Bs 1.000). */
+    /** issue_charge refuses until the invoice choice is recorded (NIT/CI + razón social, or "sin factura"). */
     INVOICE_REQUIRE_BILLING_IDENTITY: bool.default(true),
     /** Delivery e-mail sent without board approval (documented exception). Default: waits for approval. */
     INVOICE_EMAIL_DIRECT_SEND: bool.default(false),
@@ -406,7 +406,9 @@ const schema = z
         'INVOICING_PROVIDER',
         'the mock invoicing provider is not allowed in production',
       );
-    const issuerRequired = c.INVOICING_ENABLED || c.INVOICING_PROVIDER === 'email';
+    // The issuer data is needed only to invoice for real. The e-mail provider and the inbound webhook work
+    // without it (board smoke test before go-live, docs/siat-invoicing.md §16).
+    const issuerRequired = c.INVOICING_ENABLED;
     if (c.INVOICING_ENABLED)
       req(
         c.INVOICING_PROVIDER !== 'none',
@@ -417,11 +419,7 @@ const schema = z
       const r = issuerConfigFromJson(c.INVOICE_ISSUER_CONFIG_JSON);
       if (!r.ok) for (const i of r.issues) req(false, 'INVOICE_ISSUER_CONFIG_JSON', i);
     } else if (issuerRequired)
-      req(
-        false,
-        'INVOICE_ISSUER_CONFIG_JSON',
-        'required when INVOICING_ENABLED=true or INVOICING_PROVIDER=email',
-      );
+      req(false, 'INVOICE_ISSUER_CONFIG_JSON', 'required when INVOICING_ENABLED=true');
     const codes = productCodesFromJson(c.INVOICE_PRODUCT_CODES_JSON);
     if (!codes.ok) for (const i of codes.issues) req(false, 'INVOICE_PRODUCT_CODES_JSON', i);
     for (const [k, m] of providerScheduleIssues(c)) req(false, k, m);

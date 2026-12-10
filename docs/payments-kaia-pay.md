@@ -204,7 +204,8 @@ One `payment_received` entry with the **GROSS** amount only — no commission, n
 transaction writes an `invoice_jobs` row and the invoice is requested automatically from the invoicing
 provider by e-mail
 ([siat-invoicing.md](siat-invoicing.md)); otherwise an `invoice_due` board task reminds humans to issue it.
-`issue_charge` refuses without the buyer's billing identity (`datos_facturacion_faltantes`).
+`issue_charge` refuses until the buyer's billing identity or the "sin factura" choice is recorded
+(`datos_facturacion_faltantes`); a "sin factura" order requests no invoice.
 
 ## 12. Settlement (dispersión)
 
