@@ -59,7 +59,7 @@ export interface Subscription {
   termMonths: number;
   startsAt: Date;
   expiresAt: Date;
-  /** Wholesaler (ResellerClub) order id, when known. */
+  /** Wholesaler (reseller provider) order id, when known. */
   vendorOrderRef: string | null;
   autoRenew: false;
   status: SubscriptionStatus;

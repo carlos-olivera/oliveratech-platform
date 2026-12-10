@@ -87,7 +87,7 @@ export class PrivacyService {
    * Board-only erasure (CLI). Returns what was done.
    *
    * A customer with any subscription that is not `cancelled` is not erased (owner decision, 6 Dec 2026):
-   * the service must first be cancelled at the vendor (ResellerClub) by a human. The erasure case and
+   * the service must first be cancelled at the vendor (reseller provider) by a human. The erasure case and
    * board task are opened (or the open one reused) and a `deferred` result is returned with nothing
    * deleted. After the human cancelled at the vendor and ran `subscription-cancel`, running this again
    * completes the erasure.

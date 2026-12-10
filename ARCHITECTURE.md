@@ -32,9 +32,9 @@ src/
                              reminder milestones, OTP/session/CSRF hashing helpers
     time.ts                  America/La_Paz display, calendar days/months, business hours (voice)
     business-calendar.ts     wholesaler activation calendar: isOpen, nextOpening, addBusinessHours
-    rc-balance.ts            ResellerClub gate rules: cost/margin, USD caps, webhook payload + HMAC signing
-    rc-limits.ts             DB-backed RC caps (USD) and USD→account-currency FX rate: exact parsing, audit shape
-    customer-copy.ts         Spanish customer-facing copy: state/policy labels, reminders, RC notices and e-mails
+    rc-balance.ts            Reseller provider gate rules: cost/margin, USD caps, webhook payload + HMAC signing
+    rc-limits.ts             DB-backed reseller provider caps (USD) and USD→account-currency FX rate: exact parsing, audit shape
+    customer-copy.ts         Spanish customer-facing copy: state/policy labels, reminders, reseller provider notices and e-mails
     rate-limit.ts            token bucket (per agent / per IP)
     ledger.ts                hash-chain function
     invoicing.ts             SIAT billing identity (nominativity), invoice draft (v2/v3 VAT), amount in
@@ -45,14 +45,14 @@ src/
                    WhatsAppClient + WhatsAppWebhookVerifier, PostCallWebhookVerifier + ElevenLabsAccount,
                    EmailSender, DocumentStorage, GoogleOidcClient (accounts.ts), InvoicingProvider +
                    InboundEmailSource + EmailWebhookVerifier (invoicing.ts), AnalyticsSink (analytics.ts),
-                   ResellerClubClient, FinanceWebhookSender, LicenseActiveWhatsAppHook (resellerclub.ts)
+                   ResellerProviderClient, FinanceWebhookSender, LicenseActiveWhatsAppHook (reseller-provider.ts)
   application/     Use cases: quote, charge, payment events, fulfillment, messaging, CRM, KB, KB sync,
                    privacy, finance, board, channel gateway (WhatsApp inbound) + WhatsApp outbound,
                    analytics (metrics, KB gaps, abandonment sweep), WhatsApp → web handoff,
                    web conversations (post-call webhook, public status), channel usage,
                    customer accounts (account, customer auth, renewal reminders),
                    SIAT invoicing (billing identity, invoice request worker, provider replies, smoke test),
-                   ResellerClub balance gate (rc-balance-service, rc-release-service, rc-alerts,
+                   Reseller provider balance gate (rc-balance-service, rc-release-service, rc-alerts,
                    rc-limits-service)
   adapters/        postgres/ (pg + pgvector), memory/, payments/fake-provider.ts,
                    payments/kaia-pay/{rest-provider,webhook-verifier}.ts, embeddings/, file price table,
@@ -61,7 +61,7 @@ src/
                    email/ (Resend sender, Resend Inbound client, Svix webhook verifier, fakes), storage/
                    (not configured + memory), postgres/fiscal-documents.ts, invoicing/ (not-configured, e-mail
                    provider, mock, no-op WhatsApp licence hook), google/oidc.ts,
-                   resellerclub/{http-client,fake-client,workspace-wholesaler,finance-webhook}.ts
+                   reseller-provider/{http-client,fake-client,workspace-wholesaler,finance-webhook}.ts
   products/        workspace plugin + stub plugins (virtual-card, mobile-topup, software-subscription)
   mcp/             tools.ts (catalogue), roles.ts (deny-by-default allow-lists per role: attention,
                    web_attention, sales, support, marketing, finance_supervisor, ceo, qa, channel_gateway),
@@ -74,7 +74,7 @@ src/
                    /cuenta/* ("Mi cuenta" portal, server-rendered, portal.ts + portal-views.ts; GET / on the
                    portal host redirects to /cuenta),
                    POST /admin/rc/release-pending (finance release, Bearer token; 404 when disabled),
-                   GET+POST /admin/rc/limits and /admin/rc/fx-rate (RC caps / FX admin, a Bearer token of
+                   GET+POST /admin/rc/limits and /admin/rc/fx-rate (reseller provider caps / FX admin, a Bearer token of
                    its own; 404 when disabled)
   cli/             board, migrate, kb-sync, kb-lint, privacy-purge, stdio (dev MCP),
                    rc-release, rc-sla-check, rc-reconcile, rc-limits, rc-fx (`pnpm rc:*`)
@@ -83,7 +83,7 @@ src/
   app.ts           composition root (wires adapters to ports from config)
   main.ts          HTTP entry point
 migrations/        append-only SQL, 001_init … 009_rc_limits (WhatsApp, analytics, handoff/voice, customer
-                   accounts, billing identity, SIAT invoicing, RC balance gate, RC caps/FX), checksums.json
+                   accounts, billing identity, SIAT invoicing, reseller provider balance gate, reseller provider caps/FX), checksums.json
 ```
 
 Dependencies point inwards: `domain` imports nothing outside itself; `application` depends on `domain`
@@ -202,10 +202,10 @@ stateDiagram-v2
   charge_issued --> awaiting_human
   paid --> data_confirmed
   paid --> awaiting_human
-  paid --> awaiting_balance: RC gate, pending_balance sale
+  paid --> awaiting_balance: reseller provider gate, pending_balance sale
   data_confirmed --> provisioning
   data_confirmed --> awaiting_human
-  data_confirmed --> awaiting_balance: RC gate, balance re-check fails
+  data_confirmed --> awaiting_balance: reseller provider gate, balance re-check fails
   awaiting_balance --> provisioning: finance release
   awaiting_balance --> awaiting_human
   awaiting_balance --> cancelled: board cancel
@@ -378,20 +378,20 @@ web agent with a customer-scoped single-use link whose tools act on that custome
 cases for humans. Renewal reminders (30/15/7/1 days) are outbox items waiting for board approval by default.
 Details: [docs/customer-accounts.md](docs/customer-accounts.md).
 
-### Wholesaler balance gate (ResellerClub)
+### Wholesaler balance gate (reseller provider)
 
 Inert unless `OT_RC_ENABLED=true`. At quote time code compares the order's wholesale cost (+ margin) with the live
-ResellerClub balance minus active reservations: covered → a reservation (serialized on a locked DB row) and
+reseller provider balance minus active reservations: covered → a reservation (serialized on a locked DB row) and
 automatic activation after payment; not covered (or balance unreadable) → `pending_balance`, the agent must read a
 fixed notice and record the customer's acceptance before the QR. Paid pending orders wait in `awaiting_balance`
 (finance e-mail + signed webhook, SLA of 2 business hours) until finance releases them (`pnpm rc:release` or
 `POST /admin/rc/release-pending`); `pnpm rc:sla-check` (also run by the server every 5 minutes) handles SLA
 breaches and `pnpm rc:reconcile` is a read-only reconciliation view. USD caps per order and per day (DB-backed and
 audited, adjustable with `pnpm rc:limits` or `/admin/rc/limits`; the USD→account-currency rate with `pnpm rc:fx` or
-`/admin/rc/fx-rate`) send everything else to humans; an `rc_order_attempt` entry in the append-only RC ledger
-(`rc_ledger`, unique per order) is written before every RC call, so nothing is bought twice. Nothing moves money
+`/admin/rc/fx-rate`) send everything else to humans; an `rc_order_attempt` entry in the append-only reseller provider ledger
+(`rc_ledger`, unique per order) is written before every reseller provider call, so nothing is bought twice. Nothing moves money
 (no top-ups, no refunds). Tax invoicing is not a gate step: the verified payment transaction enqueues it once per
-charge in both paths (SIAT invoicing below). Details: [docs/resellerclub-balance.md](docs/resellerclub-balance.md).
+charge in both paths (SIAT invoicing below). Details: [docs/reseller-provider-balance.md](docs/reseller-provider-balance.md).
 
 ### SIAT invoicing
 
@@ -434,4 +434,4 @@ commit, fire-and-forget — analytics can never affect the money path. Details a
 ## 14. Stack
 
 Node.js ≥ 20.19, TypeScript (strict), `@modelcontextprotocol/sdk`, `zod`, `pg`, PostgreSQL with `pgvector`,
-`jose` (JWT mode), `yaml` (KB front-matter), `undici` (ResellerClub proxy agent), Vitest 4, ESLint + Prettier, pnpm.
+`jose` (JWT mode), `yaml` (KB front-matter), `undici` (reseller provider proxy agent), Vitest 4, ESLint + Prettier, pnpm.

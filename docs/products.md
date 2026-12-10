@@ -76,8 +76,8 @@ Never let a plugin accept amounts: quantities and SKUs come from the agent, mone
 - Required policy: `workspace-terms`. KB docs: `product.workspace.sheet`, `policy.workspace.terms`.
 - Provisioning through the generic `WorkspaceWholesaler` port (`createSubscription` with domain, admin
   e-mail, SKU, seats, term, idempotency key). Funding or topping up the wholesaler balance is deliberately
-  absent. Adapters: `ResellerClubWorkspaceWholesaler` (wired in `app.ts` only with `OT_RC_ENABLED=true`, behind
-  the balance gate: see [resellerclub-balance.md](resellerclub-balance.md)), `UnconfiguredWorkspaceWholesaler`
+  absent. Adapters: `ResellerProviderWorkspaceWholesaler` (wired in `app.ts` only with `OT_RC_ENABLED=true`, behind
+  the balance gate: see [reseller-provider-balance.md](reseller-provider-balance.md)), `UnconfiguredWorkspaceWholesaler`
   (default otherwise, always fails with `wholesaler_not_configured` so orders escalate) and `FakeWholesaler`
   (tests, idempotent by key).
 

@@ -1,14 +1,14 @@
 import type { AddressInfo } from 'node:net';
 import { describe, expect, it } from 'vitest';
-import { HttpFinanceWebhookSender } from '../../src/adapters/resellerclub/finance-webhook.js';
+import { HttpFinanceWebhookSender } from '../../src/adapters/reseller-provider/finance-webhook.js';
 import {
-  HttpResellerClubClient,
+  HttpResellerProviderClient,
   parseRcAddOrder,
   parseRcBalance,
   rcAutoRenewOf,
   rcDecimalToMicros,
   rcDecimalToMinorFloor,
-} from '../../src/adapters/resellerclub/http-client.js';
+} from '../../src/adapters/reseller-provider/http-client.js';
 import { buildRcSettings } from '../../src/app.js';
 import { loadConfig } from '../../src/config/env.js';
 import { convertCaps } from '../../src/domain/rc-limits.js';
@@ -27,8 +27,8 @@ import {
 } from '../../src/http/server.js';
 import { AgentTokenAuthenticator } from '../../src/mcp/auth.js';
 import { createLogger, redact, redactString } from '../../src/observability/logger.js';
-import { RcUnavailableError } from '../../src/ports/resellerclub.js';
-import { createHarness } from '../helpers/harness.js';
+import { RcUnavailableError } from '../../src/ports/reseller-provider.js';
+import { createHarness, TEST_RC_POLICY_ENV } from '../helpers/harness.js';
 
 /** Fixture credentials — not real secrets of any system. */
 const RC_KEY = 'rc-api-key-fixture-not-real-000';
@@ -62,9 +62,9 @@ const BOB_BALANCE = {
   sellingcurrencylockedbalance: 0.0,
 };
 
-describe('ResellerClub HTTP client (fake fetch; never the real API)', () => {
+describe('Reseller provider HTTP client (fake fetch; never the real API)', () => {
   const client = (impl: typeof fetch, logger = recordingLogger().logger, resellerId?: string) =>
-    new HttpResellerClubClient({
+    new HttpResellerProviderClient({
       baseUrl: 'https://rc-proxy.example.bo/',
       authUserId: RC_USER,
       apiKey: RC_KEY,
@@ -74,7 +74,7 @@ describe('ResellerClub HTTP client (fake fetch; never the real API)', () => {
       fetchImpl: impl,
     });
 
-  it('parses RC decimals exactly and rounds the balance DOWN to the centavo', () => {
+  it('parses reseller provider decimals exactly and rounds the balance DOWN to the centavo', () => {
     expect(rcDecimalToMinorFloor('123.456')).toBe(12345);
     expect(rcDecimalToMinorFloor(10)).toBe(1000);
     expect(rcDecimalToMinorFloor('-12.6')).toBe(-1260);
@@ -154,7 +154,7 @@ describe('ResellerClub HTTP client (fake fetch; never the real API)', () => {
     expect(`${u.origin}${u.pathname}`).toBe('https://rc-proxy.example.bo/api/billing/reseller-balance.json');
     expect(u.searchParams.get('auth-userid')).toBe(RC_USER);
     expect(u.searchParams.get('api-key')).toBe(RC_KEY);
-    // Required by RC; defaults to the auth user id, overridable (OT_RC_RESELLER_ID).
+    // Required by the reseller provider; defaults to the auth user id, overridable (OT_RC_RESELLER_ID).
     expect(u.searchParams.get('reseller-id')).toBe(RC_USER);
     expect(ok.calls[0]?.init.method).toBe('GET');
     const other = fakeFetch([() => jsonRes(200, BOB_BALANCE)]);
@@ -193,7 +193,7 @@ describe('ResellerClub HTTP client (fake fetch; never the real API)', () => {
       expect(all).not.toContain(secret);
   });
 
-  it('order: POST form with the RC parameters and auto-renew=false (credentials in the body, not the URL)', async () => {
+  it('order: POST form with the reseller provider parameters and auto-renew=false (credentials in the body, not the URL)', async () => {
     const { lines, logger } = recordingLogger();
     const f = fakeFetch([() => jsonRes(200, { entityid: '777', actionstatus: 'Success' })]);
     const r = await client(f.impl, logger).addWorkspaceOrder({
@@ -201,7 +201,7 @@ describe('ResellerClub HTTP client (fake fetch; never the real API)', () => {
       domain: 'example.bo',
       seats: 3,
       months: 12,
-      planId: '1658',
+      planId: '9001',
       customerId: '1000001',
     });
     expect(r).toEqual({ ok: true, rcOrderId: '777' });
@@ -211,7 +211,8 @@ describe('ResellerClub HTTP client (fake fetch; never the real API)', () => {
     expect(call.url).not.toContain('auto-renew');
     expect(call.init.method).toBe('POST');
     const form = new URLSearchParams(String(call.init.body));
-    // Owner safety rule: RC auto-renews by default (drawing on the wallet before expiry) — never.
+    // Owner safety rule: the reseller provider auto-renews by default (drawing on the wallet before expiry) —
+    // never.
     expect(form.getAll('auto-renew')).toEqual(['false']);
     expect(Object.fromEntries(form)).toEqual({
       'auth-userid': RC_USER,
@@ -220,7 +221,7 @@ describe('ResellerClub HTTP client (fake fetch; never the real API)', () => {
       months: '12',
       'no-of-accounts': '3',
       'customer-id': '1000001',
-      'plan-id': '1658',
+      'plan-id': '9001',
       'invoice-option': 'NoInvoice',
       'auto-renew': 'false',
     });
@@ -352,7 +353,7 @@ describe('finance webhook (HMAC-SHA256, one retry max)', () => {
   });
 });
 
-describe('RC configuration', () => {
+describe('Reseller provider configuration', () => {
   const prod = {
     NODE_ENV: 'production',
     STORAGE: 'postgres',
@@ -369,19 +370,19 @@ describe('RC configuration', () => {
     expect(c.OT_RC_ENABLED).toBe(false);
     expect(c.OT_RC_API_BASE_URL).toBe('https://httpapi.com');
     expect(c.OT_RC_REGION).toBe('gbl');
-    expect(c.OT_RC_BALANCE_MARGIN_PCT).toBe(5);
+    expect(c.OT_RC_BALANCE_MARGIN_PCT).toBe(10);
     expect(c.OT_RC_ACCOUNT_CURRENCY).toBe('BOB');
     expect(c.OT_RC_RESELLER_ID).toBeUndefined();
-    expect(c.OT_RC_MAX_ORDER_USD).toBe(300);
-    expect(c.OT_RC_MAX_DAY_USD).toBe(1000);
-    expect(c.OT_RC_LIMITS_CEILING_ORDER_USD).toBe(2000);
-    expect(c.OT_RC_LIMITS_CEILING_DAY_USD).toBe(5000);
-    expect(c.OT_RC_FX_USD_BOB_FALLBACK).toBe('12.05');
+    expect(c.OT_RC_MAX_ORDER_USD).toBe(100);
+    expect(c.OT_RC_MAX_DAY_USD).toBe(400);
+    expect(c.OT_RC_LIMITS_CEILING_ORDER_USD).toBe(900);
+    expect(c.OT_RC_LIMITS_CEILING_DAY_USD).toBe(1900);
+    expect(c.OT_RC_FX_USD_BOB_FALLBACK).toBe('10.00');
     expect(c.OT_RC_FX_MIN).toBe('3');
     expect(c.OT_RC_FX_MAX).toBe('20');
     expect(c.OT_RC_LIMITS_ADMIN_TOKEN).toBeUndefined();
     expect(c.OT_RC_LIMITS_RATE_PER_MINUTE).toBe(10);
-    expect(c.OT_RC_LOW_BALANCE).toBeUndefined();
+    expect(c.OT_RC_LOW_BALANCE).toBe('1500');
     expect(c.OT_BUSINESS_HOURS_WEEKDAY).toBe('08:00-18:00');
     expect(c.OT_BUSINESS_HOURS_SATURDAY).toBe('08:00-16:00');
     expect(c.OT_FINANCE_RELEASE_TOKEN).toBeUndefined();
@@ -396,6 +397,7 @@ describe('RC configuration', () => {
     );
     const c = loadConfig({
       ...prod,
+      ...TEST_RC_POLICY_ENV,
       OT_RC_ENABLED: 'true',
       OT_RC_AUTH_USERID: RC_USER,
       OT_RC_API_KEY: RC_KEY,
@@ -403,6 +405,32 @@ describe('RC configuration', () => {
       OT_RC_PLAN_MAP_JSON: '{"ws-starter":"plan-fx-1"}',
     });
     expect(c.OT_RC_PLAN_MAP_JSON).toEqual({ 'ws-starter': 'plan-fx-1' });
+  });
+
+  it('production with OT_RC_ENABLED=true has no business-policy defaults: each one is required by name', () => {
+    const creds = {
+      ...prod,
+      OT_RC_ENABLED: 'true',
+      OT_RC_AUTH_USERID: RC_USER,
+      OT_RC_API_KEY: RC_KEY,
+      OT_RC_CUSTOMER_ID: '1000001',
+      OT_RC_PLAN_MAP_JSON: '{"ws-starter":"plan-fx-1"}',
+    };
+    for (const k of Object.keys(TEST_RC_POLICY_ENV) as Array<keyof typeof TEST_RC_POLICY_ENV>) {
+      const env: Record<string, string> = { ...creds, ...TEST_RC_POLICY_ENV };
+      delete env[k];
+      expect(() => loadConfig(env)).toThrow(
+        new RegExp(`${k}: required in production when OT_RC_ENABLED=true`),
+      );
+      // Empty counts as unset (except the margin, which keeps its numeric parsing).
+      if (k !== 'OT_RC_BALANCE_MARGIN_PCT') expect(() => loadConfig({ ...env, [k]: '' })).toThrow(k);
+    }
+    // The FX fallback is needed only when the account currency is not USD.
+    const usd: Record<string, string> = { ...creds, ...TEST_RC_POLICY_ENV, OT_RC_ACCOUNT_CURRENCY: 'USD' };
+    delete usd.OT_RC_FX_USD_BOB_FALLBACK;
+    expect(loadConfig(usd).OT_RC_ACCOUNT_CURRENCY).toBe('USD');
+    // Feature off: nothing of it is required, even in production.
+    expect(loadConfig(prod).OT_RC_ENABLED).toBe(false);
   });
 
   it('rejects bad values without echoing them (placeholder tokens, half-configured webhook, invalid JSON)', () => {
@@ -438,29 +466,29 @@ describe('RC configuration', () => {
     );
   });
 
-  it('settings: BOB account currency, USD caps 300/1000 (= Bs 3615 / Bs 12050 at 12.05), low-balance threshold', () => {
+  it('settings: BOB account currency, example USD caps 100/400 (= Bs 1000 / Bs 4000 at 10.00), low-balance threshold', () => {
     const logger = recordingLogger().logger;
     const base = { OT_RC_ENABLED: 'true' };
     const def = buildRcSettings(loadConfig(base), logger, () => new Date());
     expect(def.accountCurrency).toBe('BOB');
-    expect(def.maxOrderUsdMinor).toBe(30_000);
-    expect(def.maxDayUsdMinor).toBe(100_000);
+    expect(def.maxOrderUsdMinor).toBe(10_000);
+    expect(def.maxDayUsdMinor).toBe(40_000);
     expect(convertCaps(def, def.fx.fallbackRateMicros)).toEqual({
-      maxOrderMinor: 361_500,
-      maxDayMinor: 1_205_000,
+      maxOrderMinor: 100_000,
+      maxDayMinor: 400_000,
     });
-    expect(def.ceilingOrderUsdMinor).toBe(200_000);
-    expect(def.ceilingDayUsdMinor).toBe(500_000);
+    expect(def.ceilingOrderUsdMinor).toBe(90_000);
+    expect(def.ceilingDayUsdMinor).toBe(190_000);
     expect(def.fx).toMatchObject({
-      fallbackRateMicros: 12_050_000n,
+      fallbackRateMicros: 10_000_000n,
       minRateMicros: 3_000_000n,
       maxRateMicros: 20_000_000n,
       maxChangePct: 10,
       staleAfterMs: 72 * 3_600_000,
     });
     expect(def.limitsCacheMs).toBeLessThanOrEqual(5000);
-    // Low-balance threshold: derived (null) unless OT_RC_LOW_BALANCE is set (account currency).
-    expect(def.lowBalanceMinor).toBeNull();
+    // Low-balance threshold (account currency): the example default outside production, else as set.
+    expect(def.lowBalanceMinor).toBe(150_000);
     const explicit = buildRcSettings(
       loadConfig({ ...base, OT_RC_LOW_BALANCE: '750.50', OT_BUSINESS_HOURS_SATURDAY: 'closed' }),
       logger,
@@ -496,7 +524,7 @@ describe('RC configuration', () => {
     for (const v of ['1e3', '-5', '0', '12.345', 'abc'])
       fails({ OT_RC_MAX_ORDER_USD: v }, /OT_RC_MAX_ORDER_USD/);
     fails({ OT_RC_FX_USD_BOB_FALLBACK: '25' }, /OT_RC_FX_USD_BOB_FALLBACK: must be within/);
-    fails({ OT_RC_FX_USD_BOB_FALLBACK: '12.0500001' }, /OT_RC_FX_USD_BOB_FALLBACK/);
+    fails({ OT_RC_FX_USD_BOB_FALLBACK: '10.0000001' }, /OT_RC_FX_USD_BOB_FALLBACK/);
     fails({ OT_RC_FX_MIN: '20', OT_RC_FX_MAX: '3' }, /OT_RC_FX_MIN: must be lower than OT_RC_FX_MAX/);
     fails({ OT_RC_ACCOUNT_CURRENCY: 'bob' }, /OT_RC_ACCOUNT_CURRENCY/);
     fails({ OT_RC_COST_TABLE_JSON: '{"ws-starter":{"new":1}}' }, /OT_RC_COST_TABLE_JSON/);
@@ -518,7 +546,7 @@ describe('RC configuration', () => {
     );
   });
 
-  it('logger redacts RC credentials in strings and keys', () => {
+  it('logger redacts reseller provider credentials in strings and keys', () => {
     expect(redactString(`GET /api/x.json?auth-userid=${RC_USER}&api-key=${RC_KEY}`)).toBe(
       'GET /api/x.json?auth-userid=[REDACTED]&api-key=[REDACTED]',
     );
@@ -601,7 +629,7 @@ describe('POST /admin/rc/release-pending', () => {
     }
   });
 
-  it('unavailable RC balance → 503 without activating anything', async () => {
+  it('unavailable reseller provider balance → 503 without activating anything', async () => {
     const s = await start();
     try {
       if (s.h.rcClient) s.h.rcClient.unavailable = true;

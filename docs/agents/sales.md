@@ -11,7 +11,7 @@ Spanish-first prompt; English operator notes in _italics_.
 `escalate_to_human`, `send_message`, `list_abandoned_quotes`, `record_conversation_outcome`,
 `report_unanswered_question`.
 
-_Wholesaler balance gate ([docs/resellerclub-balance.md](../resellerclub-balance.md), only with
+_Wholesaler balance gate ([docs/reseller-provider-balance.md](../reseller-provider-balance.md), only with
 `OT_RC_ENABLED=true`): when the wholesaler balance does not cover an order, `create_quote` returns
 `fulfillment_mode=pending_balance` and an `activation_notice` (fixed es-BO text; it mentions the invoice only
 when one will be issued, so it is worded after the invoice choice: `null` until `set_billing_details`, which

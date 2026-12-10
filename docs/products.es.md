@@ -82,8 +82,8 @@ tabla de precios.
   `policy.workspace.terms`.
 - Aprovisionamiento a través del puerto genérico `WorkspaceWholesaler` (`createSubscription` con dominio, correo
   del administrador, SKU, licencias, plazo, clave de idempotencia). Fondear o recargar el saldo del mayorista
-  está ausente a propósito. Adaptadores: `ResellerClubWorkspaceWholesaler` (conectado en `app.ts` solo con
-  `OT_RC_ENABLED=true`, detrás de la compuerta de saldo: ver [resellerclub-balance.es.md](resellerclub-balance.es.md)),
+  está ausente a propósito. Adaptadores: `ResellerProviderWorkspaceWholesaler` (conectado en `app.ts` solo con
+  `OT_RC_ENABLED=true`, detrás de la compuerta de saldo: ver [reseller-provider-balance.es.md](reseller-provider-balance.es.md)),
   `UnconfiguredWorkspaceWholesaler` (por defecto en los demás casos; siempre falla con
   `wholesaler_not_configured` para que los pedidos se escalen) y `FakeWholesaler` (pruebas, idempotente por
   clave).

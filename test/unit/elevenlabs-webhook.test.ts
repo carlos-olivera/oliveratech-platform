@@ -370,7 +370,7 @@ describe('ElevenLabs configuration', () => {
       WEB_SUBJECT_PEPPER: TEST_SUBJECT_PEPPER,
     });
     expect(c.ELEVENLABS_AGENT_IDS).toEqual(['agent_a', 'agent_b']);
-    expect(c.VOICE_MONTHLY_CAP_MINUTES).toBe(400);
+    expect(c.VOICE_MONTHLY_CAP_MINUTES).toBe(120);
     expect(c.VOICE_MAX_CALL_SECONDS).toBe(480);
     expect(c.VOICE_WARN_AT_SECONDS).toBe(420);
     expect(c.CHAT_MAX_SESSION_SECONDS).toBe(1200);
@@ -379,7 +379,7 @@ describe('ElevenLabs configuration', () => {
     expect(c.VOICE_CALLS_PER_SUBJECT_PER_DAY).toBe(3);
     expect(c.VOICE_FORCE_OFF).toBe(false);
     expect(c.HANDOFF_TTL_HOURS).toBe(24);
-    expect(c.PUBLIC_WEB_BASE_URL).toBe('https://www.oliveratech.com');
+    expect(c.PUBLIC_WEB_BASE_URL).toBe('https://www.example.com');
   });
 
   it('PUBLIC_WEB_BASE_URL must be https without a trailing slash; origins must be bare https origins', () => {
@@ -399,5 +399,59 @@ describe('ElevenLabs configuration', () => {
       /WEB_ALLOWED_ORIGIN_PATTERN/,
     );
     expect(() => loadConfig({ VOICE_WARN_AT_SECONDS: '500' })).toThrow(/VOICE_WARN_AT_SECONDS/);
+  });
+
+  it('production has no host or voice-cap defaults: required by name when the feature is enabled', () => {
+    const prod = {
+      NODE_ENV: 'production',
+      STORAGE: 'postgres',
+      DATABASE_URL: 'postgres://u:p@db/x',
+      PAYMENT_PROVIDER: 'kaia-pay',
+      KAIA_PAY_BASE_URL: 'https://sandbox.pay.kaialatam.com',
+      KAIA_PAY_API_KEY: 'pbk_test_REPLACE_ME_FIXTURE',
+      KAIA_PAY_WEBHOOK_SECRET: 'whsec_REPLACE_ME_FIXTURE',
+      PRICE_SOURCE: 'db',
+    };
+    const el = {
+      ...prod,
+      ELEVENLABS_ENABLED: 'true',
+      ELEVENLABS_WEBHOOK_SECRET: 'wsec_REPLACE_ME_FIXTURE_0',
+      ELEVENLABS_AGENT_IDS: 'agent_a',
+      WEB_SUBJECT_PEPPER: TEST_SUBJECT_PEPPER,
+    };
+    const web = {
+      PUBLIC_WEB_BASE_URL: 'https://www.example.test',
+      WEB_ALLOWED_ORIGINS: 'https://www.example.test',
+      WEB_ALLOWED_ORIGIN_PATTERN: '^https://[a-z0-9-]+\\.example\\.test$',
+      VOICE_MONTHLY_CAP_MINUTES: '60',
+    };
+    for (const k of Object.keys(web) as Array<keyof typeof web>) {
+      const env: Record<string, string> = { ...el, ...web };
+      delete env[k];
+      expect(() => loadConfig(env)).toThrow(new RegExp(`${k}: required in production`));
+    }
+    const c = loadConfig({ ...el, ...web });
+    expect(c.VOICE_MONTHLY_CAP_MINUTES).toBe(60);
+    expect(c.WEB_ALLOWED_ORIGINS).toEqual(['https://www.example.test']);
+    // WhatsApp → web handoff links need the public website too.
+    expect(() =>
+      loadConfig({
+        ...prod,
+        WHATSAPP_ENABLED: 'true',
+        WHATSAPP_VERIFY_TOKEN: 'verify-token-fixture-0',
+        WHATSAPP_APP_SECRET: 'app-secret-fixture-000',
+        WHATSAPP_ACCESS_TOKEN: 'access-token-fixture-0000000000000',
+        WHATSAPP_PHONE_NUMBER_ID: '100000000000001',
+        WHATSAPP_WABA_ID: '100000000000002',
+      }),
+    ).toThrow(/PUBLIC_WEB_BASE_URL: required in production/);
+    // Analytics relay origins: only while the relay is active.
+    const ph = { POSTHOG_API_KEY: 'phc_fixture', POSTHOG_HOST: 'https://eu.i.posthog.com' };
+    expect(() => loadConfig({ ...prod, ...ph })).toThrow(/ANALYTICS_RELAY_ORIGINS: required in production/);
+    expect(loadConfig({ ...prod, ...ph, ANALYTICS_RELAY_ENABLED: 'false' }).ANALYTICS_RELAY_ENABLED).toBe(
+      false,
+    );
+    // Features off: production boots without any of them.
+    expect(loadConfig(prod).PUBLIC_WEB_BASE_URL).toBe('https://www.example.com');
   });
 });

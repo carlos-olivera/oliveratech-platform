@@ -107,9 +107,9 @@ facturación (pedidos antiguos pagados antes de 007, o `INVOICE_REQUIRE_BILLING_
 comportamiento anterior: un trabajo (que va a una persona con `billing_identity_missing`) o, con la facturación
 apagada, la tarea humana. La factura nunca se omite por falta de datos.
 
-Integración con el flujo de saldo del mayorista ([resellerclub-balance.es.md](resellerclub-balance.es.md) §7):
+Integración con el flujo de saldo del mayorista ([reseller-provider-balance.es.md](reseller-provider-balance.es.md) §7):
 ambas rutas de la compuerta (reservada y con saldo pendiente) se apoyan en la única llamada a `enqueueInvoiceInTx`
-de la transacción de pago; la activación, `awaiting_balance`, la liberación de finanzas o un pedido de RC fallido
+de la transacción de pago; la activación, `awaiting_balance`, la liberación de finanzas o un pedido fallido en el proveedor reseller
 nunca crean ni omiten una factura. `services.invoicing.enqueueInvoice(orderId)` puede llamarse en cualquier momento
 después del pago; es idempotente y seguro de llamar repetida o concurrentemente (índice único `(charge, seq)`; una
 carrera perdida devuelve el trabajo del ganador). No espera ni depende de la activación, y nada más crea trabajos

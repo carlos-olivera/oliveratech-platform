@@ -1,4 +1,4 @@
-# Runbook: USD/BOB FX rate and ResellerClub purchase caps
+# Runbook: USD/BOB FX rate and reseller provider purchase caps
 
 [English](cambiar-limites-rc.en.md) · [Español](cambiar-limites-rc.md)
 
@@ -7,11 +7,11 @@ For the **OliveraTech CEO agent**. Two procedures, with different authorization 
 - **(A) Daily update of the official USD/BOB rate** of the Banco Central de Bolivia (BCB).
 - **(B) Change of the caps** on automatic purchases (USD per order / USD per day).
 
-Full design: [docs/resellerclub-balance.md §13](../resellerclub-balance.md#13-caps-and-fx-administration-db-backed-audited).
+Full design: [docs/reseller-provider-balance.md §13](../reseller-provider-balance.md#13-caps-and-fx-administration-db-backed-audited).
 
 ## What this controls (read first)
 
-- The **ResellerClub account currency is BOB**: balance, costs and reservations are in bolivianos.
+- The **reseller provider account currency is BOB**: balance, costs and reservations are in bolivianos.
 - The **caps are defined in USD** (business policy) and the system **converts them to BOB with the stored FX
   rate**. Example: `<order-cap-usd>` × `<rate>` = `<order-cap-bob>` per order; `<day-cap-usd>` × `<rate>` =
   `<day-cap-bob>` per day.
@@ -148,8 +148,8 @@ rm -f /tmp/limites.json
 ## Ceilings and hard limits
 
 - Highest caps accepted: `OT_RC_LIMITS_CEILING_ORDER_USD` (per-order ceiling) and
-  `OT_RC_LIMITS_CEILING_DAY_USD` (per-day ceiling), with defaults in the code and set in the deployment
-  configuration. In addition, the per-order cap cannot exceed the daily one.
+  `OT_RC_LIMITS_CEILING_DAY_USD` (per-day ceiling), required in production (no default) and set in the
+  deployment configuration. In addition, the per-order cap cannot exceed the daily one.
 - If the system answers `above_ceiling`: **there is no way to bypass it from the API**. Explain to the owner that
   the ceiling has to be raised in the deployment configuration (environment variables) and redeployed; the owner
   does that.

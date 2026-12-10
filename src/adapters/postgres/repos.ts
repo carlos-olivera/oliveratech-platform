@@ -550,7 +550,10 @@ const toAdminAudit = (r: Row): RcAdminAuditEntry => ({
   createdAt: d(r.created_at),
 });
 
-/** `SET a = $2, b = $3` for an allow-listed RC patch (unknown keys skipped); params start after `offset`. */
+/**
+ * `SET a = $2, b = $3` for an allow-listed reseller provider patch (unknown keys skipped); params start after
+ * `offset`.
+ */
 function rcSetClause(patch: Record<string, unknown>, columns: Record<string, string>, offset: number) {
   const sets: string[] = [];
   const params: unknown[] = [];
@@ -3099,7 +3102,7 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
       },
       appendLedger: async (e, at) => {
         if (!Number.isSafeInteger(e.amountMinor))
-          throw new DomainError('invalid_input', 'RC ledger amount must be integer');
+          throw new DomainError('invalid_input', 'Reseller provider ledger amount must be integer');
         const r = await q(
           `INSERT INTO rc_ledger (id, order_id, kind, currency, amount_minor, rc_order_id, balance_before_minor,
              balance_after_minor, detail, created_by, created_at)

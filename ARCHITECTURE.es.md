@@ -35,12 +35,12 @@ src/
                              La Paz, hitos de recordatorio, helpers de hash de OTP/sesión/CSRF
     time.ts                  visualización en America/La_Paz, días/meses calendario, horario laboral (voz)
     business-calendar.ts     calendario de activación del mayorista: isOpen, nextOpening, addBusinessHours
-    rc-balance.ts            reglas del control de ResellerClub: costo/margen, topes en USD, payload del webhook
+    rc-balance.ts            reglas del control del proveedor reseller: costo/margen, topes en USD, payload del webhook
                              + firma HMAC
-    rc-limits.ts             topes de RC (USD) en la BD y tipo de cambio USD→moneda de la cuenta: parseo
+    rc-limits.ts             topes del proveedor reseller (USD) en la BD y tipo de cambio USD→moneda de la cuenta: parseo
                              exacto, forma de la auditoría
     customer-copy.ts         textos en español para el cliente: etiquetas de estado/política, recordatorios,
-                             avisos y correos de RC
+                             avisos y correos del proveedor reseller
     rate-limit.ts            token bucket (por agente / por IP)
     ledger.ts                función de la cadena de hashes
     invoicing.ts             identidad de facturación SIAT (nominatividad), borrador de factura (IVA v2/v3),
@@ -51,14 +51,14 @@ src/
                    WhatsAppClient + WhatsAppWebhookVerifier, PostCallWebhookVerifier + ElevenLabsAccount,
                    EmailSender, DocumentStorage, GoogleOidcClient (accounts.ts), InvoicingProvider +
                    InboundEmailSource + EmailWebhookVerifier (invoicing.ts), AnalyticsSink (analytics.ts),
-                   ResellerClubClient, FinanceWebhookSender, LicenseActiveWhatsAppHook (resellerclub.ts)
+                   ResellerProviderClient, FinanceWebhookSender, LicenseActiveWhatsAppHook (reseller-provider.ts)
   application/     Casos de uso: cotización, cobro, eventos de pago, aprovisionamiento, mensajería, CRM, KB,
                    sincronización de la KB, privacidad, finanzas, directorio, pasarela de canal (WhatsApp
                    entrante) + WhatsApp saliente, analítica (métricas, vacíos de la KB, barrido de abandono),
                    traspaso de WhatsApp a la web, conversaciones web (webhook post-llamada, estado público),
                    uso de canales, cuentas de clientes (cuenta, autenticación del cliente, recordatorios de
                    renovación), facturación SIAT (identidad de facturación, worker de solicitudes de factura,
-                   respuestas del proveedor, prueba de humo), control de saldo de ResellerClub
+                   respuestas del proveedor, prueba de humo), control de saldo del proveedor reseller
                    (rc-balance-service, rc-release-service, rc-alerts, rc-limits-service)
   adapters/        postgres/ (pg + pgvector), memory/, payments/fake-provider.ts,
                    payments/kaia-pay/{rest-provider,webhook-verifier}.ts, embeddings/, tabla de precios en
@@ -67,7 +67,7 @@ src/
                    email/ (remitente Resend, cliente de Resend Inbound, verificador de webhooks Svix, fakes),
                    storage/ (no configurado + memoria), postgres/fiscal-documents.ts, invoicing/ (no
                    configurado, proveedor por correo, mock, hook no-op de licencia por WhatsApp),
-                   google/oidc.ts, resellerclub/{http-client,fake-client,workspace-wholesaler,finance-webhook}.ts
+                   google/oidc.ts, reseller-provider/{http-client,fake-client,workspace-wholesaler,finance-webhook}.ts
   products/        plugin de workspace + plugins stub (virtual-card, mobile-topup, software-subscription)
   mcp/             tools.ts (catálogo), roles.ts (listas de permitidos por rol, denegar por defecto: attention,
                    web_attention, sales, support, marketing, finance_supervisor, ceo, qa, channel_gateway),
@@ -81,8 +81,8 @@ src/
                    GET / en el host del portal redirige a /cuenta),
                    POST /admin/rc/release-pending (liberación por finanzas, token Bearer; 404 si está
                    desactivado),
-                   GET+POST /admin/rc/limits y /admin/rc/fx-rate (administración de topes / tipo de cambio de
-                   RC, con su propio token Bearer; 404 si está desactivado)
+                   GET+POST /admin/rc/limits y /admin/rc/fx-rate (administración de topes / tipo de cambio
+                   del proveedor reseller, con su propio token Bearer; 404 si está desactivado)
   cli/             board, migrate, kb-sync, kb-lint, privacy-purge, stdio (MCP de desarrollo),
                    rc-release, rc-sla-check, rc-reconcile, rc-limits, rc-fx (`pnpm rc:*`)
   config/env.ts    entorno validado con zod, reglas de arranque
@@ -90,8 +90,8 @@ src/
   app.ts           raíz de composición (conecta adaptadores a puertos según la configuración)
   main.ts          punto de entrada HTTP
 migrations/        SQL de solo anexado, 001_init … 009_rc_limits (WhatsApp, analítica, traspaso/voz, cuentas de
-                   clientes, identidad de facturación, facturación SIAT, control de saldo de RC, topes/tipo de
-                   cambio de RC), checksums.json
+                   clientes, identidad de facturación, facturación SIAT, control de saldo del proveedor reseller, topes/tipo de
+                   cambio del proveedor reseller), checksums.json
 ```
 
 Las dependencias apuntan hacia adentro: `domain` no importa nada fuera de sí mismo; `application` depende de
@@ -210,10 +210,10 @@ stateDiagram-v2
   charge_issued --> awaiting_human
   paid --> data_confirmed
   paid --> awaiting_human
-  paid --> awaiting_balance: RC gate, pending_balance sale
+  paid --> awaiting_balance: reseller provider gate, pending_balance sale
   data_confirmed --> provisioning
   data_confirmed --> awaiting_human
-  data_confirmed --> awaiting_balance: RC gate, balance re-check fails
+  data_confirmed --> awaiting_balance: reseller provider gate, balance re-check fails
   awaiting_balance --> provisioning: finance release
   awaiting_balance --> awaiting_human
   awaiting_balance --> cancelled: board cancel
@@ -395,10 +395,10 @@ herramientas actúan solo sobre ese cliente. Los cambios sensibles son casos par
 renovación (30/15/7/1 días) son elementos del outbox que, por defecto, esperan la aprobación del directorio.
 Detalles: [docs/customer-accounts.es.md](docs/customer-accounts.es.md).
 
-### Control de saldo del mayorista (ResellerClub)
+### Control de saldo del mayorista (proveedor reseller)
 
 Inactivo salvo que `OT_RC_ENABLED=true`. Al cotizar, el código compara el costo mayorista del pedido (+ margen)
-con el saldo en vivo de ResellerClub menos las reservas activas: si alcanza → una reserva (serializada sobre una
+con el saldo en vivo del proveedor reseller menos las reservas activas: si alcanza → una reserva (serializada sobre una
 fila bloqueada de la BD) y activación automática después del pago; si no alcanza (o el saldo es ilegible) →
 `pending_balance`, el agente debe leer un aviso fijo y registrar la aceptación del cliente antes del QR. Los
 pedidos pendientes pagados esperan en `awaiting_balance` (correo a finanzas + webhook firmado, SLA de 2 horas
@@ -407,10 +407,10 @@ hábiles) hasta que finanzas los libera (`pnpm rc:release` o `POST /admin/rc/rel
 `pnpm rc:reconcile` es una vista de conciliación de solo lectura. Los topes en USD por pedido y por día
 (guardados en la BD y auditados, ajustables con `pnpm rc:limits` o `/admin/rc/limits`; el tipo de cambio
 USD→moneda de la cuenta con `pnpm rc:fx` o `/admin/rc/fx-rate`) envían todo lo demás a personas; antes de cada
-llamada a RC se escribe un asiento `rc_order_attempt` en el libro mayor de RC de solo anexado (`rc_ledger`, único
+llamada al proveedor reseller se escribe un asiento `rc_order_attempt` en el libro mayor de solo anexado del proveedor (`rc_ledger`, único
 por pedido), así que nada se compra dos veces. Nada mueve dinero (ni recargas ni reembolsos). La facturación
 tributaria no es un paso del control: la transacción del pago verificado la encola una vez por cobro en ambas
-rutas (ver Facturación SIAT más abajo). Detalles: [docs/resellerclub-balance.es.md](docs/resellerclub-balance.es.md).
+rutas (ver Facturación SIAT más abajo). Detalles: [docs/reseller-provider-balance.es.md](docs/reseller-provider-balance.es.md).
 
 ### Facturación SIAT
 
@@ -456,5 +456,5 @@ analítica nunca puede afectar la ruta del dinero. Detalles y la tabla de roles:
 ## 14. Stack
 
 Node.js ≥ 20.19, TypeScript (strict), `@modelcontextprotocol/sdk`, `zod`, `pg`, PostgreSQL con `pgvector`,
-`jose` (modo JWT), `yaml` (front-matter de la KB), `undici` (agente proxy de ResellerClub), Vitest 4,
+`jose` (modo JWT), `yaml` (front-matter de la KB), `undici` (agente proxy del proveedor reseller), Vitest 4,
 ESLint + Prettier, pnpm.

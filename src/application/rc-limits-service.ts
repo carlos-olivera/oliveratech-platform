@@ -136,9 +136,9 @@ function boundedText(v: unknown, max: number, code: string, what: string): strin
 }
 
 /**
- * DB-backed, audited RC purchase caps (USD) and the USD→account-currency FX rate that converts them
- * (docs/resellerclub-balance.md §13). Reads are cached ≤ 5 s and invalidated by every change in this
- * process; changes run under the balance-state lock in one transaction with their append-only audit row,
+ * DB-backed, audited reseller provider purchase caps (USD) and the USD→account-currency FX rate that converts
+ * them (docs/reseller-provider-balance.md §13). Reads are cached ≤ 5 s and invalidated by every change in
+ * this process; changes run under the balance-state lock in one transaction with their append-only audit row,
  * are idempotent by request id, and notify finance (e-mail + webhook) detached, after commit.
  */
 export class RcLimitsService {
@@ -456,7 +456,8 @@ export class RcLimitsService {
 
   /** GET /admin/rc/fx-rate (404 when the account currency is USD). */
   async fxRateView() {
-    if (!this.fxApplies) throw new RcAdminError('fx_not_applicable', 404, 'The RC account currency is USD');
+    if (!this.fxApplies)
+      throw new RcAdminError('fx_not_applicable', 404, 'The reseller provider account currency is USD');
     const e = await this.effective({ fresh: true });
     const audit = await this.ctx.repos.rc.listAdminAudit(['fx_rate'], AUDIT_VIEW_LIMIT);
     return {
@@ -695,9 +696,10 @@ export class RcLimitsService {
   // ---------------------------------------------------------------- FX rate
 
   async setFx(input: SetFxInput): Promise<SetFxResult> {
-    if (!this.fxApplies) throw new RcAdminError('fx_not_applicable', 404, 'The RC account currency is USD');
+    if (!this.fxApplies)
+      throw new RcAdminError('fx_not_applicable', 404, 'The reseller provider account currency is USD');
     if (input.currencyPair !== this.pair)
-      throw bad('invalid_pair', `Only ${this.pair} is supported (the RC account currency)`);
+      throw bad('invalid_pair', `Only ${this.pair} is supported (the reseller provider account currency)`);
     const rate = parseRateMicros6(input.rate);
     if (rate === null) throw bad('invalid_rate', 'rate must be a positive decimal with at most 6 decimals');
     const sourceUrl = typeof input.sourceUrl === 'string' ? input.sourceUrl.trim() : '';

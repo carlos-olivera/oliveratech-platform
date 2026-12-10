@@ -89,9 +89,9 @@ export function renewalReminderCopy(r: {
   };
 }
 
-// ---------------------------------------------------------------- wholesaler balance gate (ResellerClub)
+// ---------------------------------------------------------------- wholesaler balance gate (reseller provider)
 
-/** ETA phrases of the pending-balance notice (business calendar of docs/resellerclub-balance.md). */
+/** ETA phrases of the pending-balance notice (business calendar of docs/reseller-provider-balance.md). */
 export const ACTIVATION_ETA_ES = {
   within_business_hours: 'dentro de las 2 horas hábiles siguientes al pago',
   next_business_day: 'el próximo día hábil antes de las 10:00',

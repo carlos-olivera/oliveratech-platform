@@ -1,18 +1,18 @@
-import type { ResellerClubClient } from '../../ports/resellerclub.js';
+import type { ResellerProviderClient } from '../../ports/reseller-provider.js';
 import type { WorkspaceSubscriptionRequest, WorkspaceWholesaler } from '../../products/workspace/index.js';
 
 /**
- * `WorkspaceWholesaler` on top of ResellerClub (OT_RC_ENABLED=true): the workspace provisioner places the
- * order at RC. The balance gate, the double-buy guard and the RC ledger live in the application layer
- * (RcBalanceService); this adapter only maps the request.
+ * `WorkspaceWholesaler` on top of the reseller provider (OT_RC_ENABLED=true): the workspace provisioner places the
+ * order at the reseller provider. The balance gate, the double-buy guard and the reseller provider ledger
+ * live in the application layer (RcBalanceService); this adapter only maps the request.
  */
-export class ResellerClubWorkspaceWholesaler implements WorkspaceWholesaler {
+export class ResellerProviderWorkspaceWholesaler implements WorkspaceWholesaler {
   constructor(
     private readonly opts: {
-      client: ResellerClubClient;
-      /** RC customer id the orders are placed under (OT_RC_CUSTOMER_ID). */
+      client: ResellerProviderClient;
+      /** Reseller provider customer id the orders are placed under (OT_RC_CUSTOMER_ID). */
       customerId: string;
-      /** SKU → RC plan id (OT_RC_PLAN_MAP_JSON). */
+      /** SKU → reseller provider plan id (OT_RC_PLAN_MAP_JSON). */
       planMap: Readonly<Record<string, string>>;
     },
   ) {}

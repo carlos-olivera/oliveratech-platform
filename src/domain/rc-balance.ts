@@ -3,11 +3,12 @@ import { BPS_SCALE, ceilDiv, minorToDecimalString, toSafeNumber } from './money.
 import type { Quote } from './model.js';
 
 /**
- * ResellerClub ("RC") wholesaler balance gate: pure rules (no I/O). Every RC-side amount (balance,
+ * Reseller provider wholesaler balance gate: pure rules (no I/O). Every provider-side amount (balance,
  * reservations, ledger, cost, required, caps once converted, thresholds) is an integer number of minor
- * units of the RC ACCOUNT CURRENCY (`OT_RC_ACCOUNT_CURRENCY`, default BOB — the currency RC bills the
- * wallet in). Caps are business policy defined in USD and converted with the USD→account FX rate at each
- * check. FX rates are fixed-point integers scaled by 1e6 ("micros"). Nothing here moves money.
+ * units of the reseller provider ACCOUNT CURRENCY (`OT_RC_ACCOUNT_CURRENCY`, default BOB — the currency the
+ * reseller provider bills the wallet in). Caps are business policy defined in USD and converted with the
+ * USD→account FX rate at each check. FX rates are fixed-point integers scaled by 1e6 ("micros"). Nothing here
+ * moves money.
  */
 
 // ---------------------------------------------------------------- entities
@@ -19,7 +20,10 @@ export type CostSource = 'cost_table' | 'fallback_quote';
 /** Which ETA the customer was shown with a pending_balance notice. */
 export type ActivationEta = 'within_business_hours' | 'next_business_day';
 
-/** One row per gated order (`rc_order_gates`). Amounts in `currency` (the RC account currency) minor units. */
+/**
+ * One row per gated order (`rc_order_gates`). Amounts in `currency` (the reseller provider account currency)
+ * minor units.
+ */
 export interface RcOrderGate {
   orderId: string;
   mode: FulfillmentMode;
@@ -47,7 +51,9 @@ export interface RcOrderGate {
 export const RESERVATION_STATUSES = ['active', 'consumed', 'released', 'expired'] as const;
 export type ReservationStatus = (typeof RESERVATION_STATUSES)[number];
 
-/** Part of the RC balance held for an order between quote and activation (`rc_reservations`). */
+/**
+ * Part of the reseller provider balance held for an order between quote and activation (`rc_reservations`).
+ */
 export interface RcReservation {
   id: string;
   orderId: string;
@@ -63,7 +69,7 @@ export interface RcReservation {
 export const RC_LEDGER_KINDS = [
   'reservation',
   'reservation_release',
-  /** Intent row written BEFORE calling RC; unique per order (double-buy guard). */
+  /** Intent row written BEFORE calling the reseller provider; unique per order (double-buy guard). */
   'rc_order_attempt',
   'rc_debit',
   'rc_debit_failed',
@@ -119,8 +125,8 @@ export function accountToUsdMinorFloor(minor: number, rateMicros: bigint): numbe
 // ---------------------------------------------------------------- cost, margin, caps
 
 /**
- * Account-currency minor units per seat per month, by SKU (OT_RC_COST_TABLE_JSON, taken from RC's
- * `reseller-price.json`): one number for every operation, or separate `new` / `renewal` prices.
+ * Account-currency minor units per seat per month, by SKU (OT_RC_COST_TABLE_JSON, taken from the reseller
+ * provider's `reseller-price.json`): one number for every operation, or separate `new` / `renewal` prices.
  */
 export type RcCostEntry = number | { readonly new: number; readonly renewal: number };
 export type RcCostTable = Readonly<Record<string, RcCostEntry>>;
@@ -181,14 +187,21 @@ export function requiredWithMargin(costMinor: number, marginPct: number): number
 }
 
 /**
- * Low-balance threshold default (account currency): 2 × the 12-month cost of one `ws-standard` seat (new
- * price) from the cost table, else the account-currency equivalent of USD 100 at the effective rate.
+ * USD fallback of the derived low-balance threshold (development/tests only: production sets
+ * OT_RC_LOW_BALANCE). Fictitious figure, consistent with the example threshold at the example FX rate.
+ */
+export const LOW_BALANCE_FALLBACK_USD_MINOR = 150_00;
+
+/**
+ * Derived low-balance threshold (account currency), used only when no threshold is configured: 2 × the
+ * 12-month cost of one `ws-standard` seat (new price) from the cost table, else the account-currency
+ * equivalent of LOW_BALANCE_FALLBACK_USD_MINOR at the effective rate.
  */
 export function defaultLowBalanceMinor(table: RcCostTable, usdRateMicros: bigint): number {
   const std = Object.hasOwn(table, 'ws-standard') ? table['ws-standard'] : undefined;
   return std !== undefined
     ? 2 * 12 * costPerSeatMonth(std, 'new')
-    : usdToAccountMinorFloor(100_00, usdRateMicros);
+    : usdToAccountMinorFloor(LOW_BALANCE_FALLBACK_USD_MINOR, usdRateMicros);
 }
 
 export type CapDecision =
@@ -210,7 +223,7 @@ export function checkCaps(requiredMinor: number, usedTodayMinor: number, caps: A
 /** `12.50`-style decimal string of minor units (webhook payloads, responses, e-mails). */
 export const dec = (minor: number): string => minorToDecimalString(minor);
 
-/** A 2-decimal amount from configuration (e.g. `300`, `12.5`) in minor units, exactly. */
+/** A 2-decimal amount from configuration (e.g. `100`, `12.5`) in minor units, exactly. */
 export function amountToMinor(value: number): number {
   return toSafeNumber(BigInt(Math.round(value * 100)));
 }
@@ -222,9 +235,14 @@ export const FINANCE_WEBHOOK_EVENTS = [
   'rc.order.sla_breached',
   'rc.balance.low',
   'rc.release.completed',
-  /** Production RC calls refused: OT_RC_PROXY_URL not configured (no direct call is ever made). */
+  /**
+   * Production reseller provider calls refused: OT_RC_PROXY_URL not configured (no direct call is ever made).
+   */
   'rc.proxy.missing',
-  /** RC reported auto-renew ON for an order we placed with auto-renew=false (anomaly; board task). */
+  /**
+   * The reseller provider reported auto-renew ON for an order we placed with auto-renew=false (anomaly; board
+   * task).
+   */
   'rc.order.autorenew_on',
   /** USD caps changed through the admin endpoint / CLI. */
   'rc.limits.changed',
@@ -275,7 +293,7 @@ export interface FinanceWebhookPayload {
   delivery_id: string;
   /** ISO 8601 UTC. */
   occurred_at: string;
-  /** Currency of every amount in `order` and `balance` (the RC account currency, e.g. BOB). */
+  /** Currency of every amount in `order` and `balance` (the reseller provider account currency, e.g. BOB). */
   currency: string;
   order: {
     ref: string;

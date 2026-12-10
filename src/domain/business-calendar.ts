@@ -6,7 +6,7 @@ import { boliviaParts, BOLIVIA_UTC_OFFSET_MINUTES } from './time.js';
  *
  * Opening hours are given in minutes since local midnight, per weekday (0 = Sunday … 6 = Saturday); a
  * day without an entry is closed. Public holidays are not modelled (open gap, see
- * docs/resellerclub-balance.md).
+ * docs/reseller-provider-balance.md).
  */
 export interface OpeningWindow {
   /** Minutes since local midnight, inclusive. */

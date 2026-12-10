@@ -8,7 +8,7 @@ import { DomainError } from '../errors.js';
  *                                                                        ↘ failed
  *   any non-terminal state may move to awaiting_human (caps, mismatches, escalations).
  *
- *   Wholesaler balance gate (docs/resellerclub-balance.md, only with OT_RC_ENABLED=true):
+ *   Wholesaler balance gate (docs/reseller-provider-balance.md, only with OT_RC_ENABLED=true):
  *   paid | data_confirmed → awaiting_balance → provisioning (release) | awaiting_human | cancelled
  */
 export const ORDER_STATES = [
@@ -21,7 +21,7 @@ export const ORDER_STATES = [
   'active',
   'failed',
   'awaiting_human',
-  /** Paid, waiting for the wholesaler (ResellerClub) balance to cover the activation. */
+  /** Paid, waiting for the wholesaler (reseller provider) balance to cover the activation. */
   'awaiting_balance',
   'expired',
   'cancelled',

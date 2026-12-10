@@ -48,7 +48,7 @@ export interface Services {
   accounts: AccountService;
   customerAuth: CustomerAuthService;
   renewalReminders: RenewalReminderService;
-  /** Wholesaler (ResellerClub) balance gate and its release/SLA/reconcile service; null when OT_RC_ENABLED=false. */
+  /** Wholesaler (reseller provider) balance gate and its release/SLA/reconcile service; null when OT_RC_ENABLED=false. */
   rc: RcBalanceService | null;
   rcRelease: RcReleaseService | null;
   billing: BillingIdentityService;

@@ -1,4 +1,4 @@
-# Runbook: tipo de cambio USD/BOB y topes de compra en ResellerClub
+# Runbook: tipo de cambio USD/BOB y topes de compra en el proveedor reseller
 
 [English](cambiar-limites-rc.en.md) · [Español](cambiar-limites-rc.md)
 
@@ -7,11 +7,11 @@ Para el **agente CEO de OliveraTech**. Dos procedimientos, con reglas de autoriz
 - **(A) Actualización diaria del tipo de cambio oficial USD/BOB** del Banco Central de Bolivia (BCB).
 - **(B) Cambio de topes** de compra automática (USD por pedido / USD por día).
 
-Diseño completo: [docs/resellerclub-balance.es.md §13](../resellerclub-balance.es.md#13-administración-de-topes-y-tipo-de-cambio-en-base-de-datos-auditada).
+Diseño completo: [docs/reseller-provider-balance.es.md §13](../reseller-provider-balance.es.md#13-administración-de-topes-y-tipo-de-cambio-en-base-de-datos-auditada).
 
 ## Qué controla esto (leer antes)
 
-- La **moneda de la cuenta de ResellerClub es BOB**: el saldo, los costos y las reservas están en bolivianos.
+- La **moneda de la cuenta del proveedor reseller es BOB**: el saldo, los costos y las reservas están en bolivianos.
 - Los **topes se definen en USD** (política del negocio) y el sistema los **convierte a BOB con el tipo de
   cambio guardado**. Ejemplo: `<tope-pedido-usd>` × `<tipo-de-cambio>` = `<tope-pedido-bob>` por pedido; `<tope-dia-usd>` ×
   `<tipo-de-cambio>` = `<tope-dia-bob>` por día.
@@ -145,8 +145,8 @@ rm -f /tmp/limites.json
 ## Techos (ceilings) y límites duros
 
 - Topes máximos aceptados: `OT_RC_LIMITS_CEILING_ORDER_USD` (techo por pedido) y
-  `OT_RC_LIMITS_CEILING_DAY_USD` (techo por día), con valores por defecto en el código y fijados en la
-  configuración del despliegue. Además, el tope por pedido no puede superar el diario.
+  `OT_RC_LIMITS_CEILING_DAY_USD` (techo por día), obligatorios en producción (sin valor por defecto) y
+  fijados en la configuración del despliegue. Además, el tope por pedido no puede superar el diario.
 - Si el sistema responde `above_ceiling`: **no hay forma de saltarlo desde la API**. Explicarle al propietario que hay
   que subir el techo en la configuración del despliegue (variables de entorno) y redesplegar; eso lo hace el
   propietario.

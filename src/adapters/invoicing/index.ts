@@ -1,4 +1,4 @@
-import type { LicenseActiveWhatsAppHook } from '../../ports/resellerclub.js';
+import type { LicenseActiveWhatsAppHook } from '../../ports/reseller-provider.js';
 
 /**
  * TODO(whatsapp-license-active-template): WhatsApp "licence active" notice after a released activation.

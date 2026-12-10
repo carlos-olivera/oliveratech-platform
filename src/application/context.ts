@@ -14,8 +14,8 @@ import type { PaymentProvider } from '../ports/payments.js';
 import type {
   FinanceWebhookSender,
   LicenseActiveWhatsAppHook,
-  ResellerClubClient,
-} from '../ports/resellerclub.js';
+  ResellerProviderClient,
+} from '../ports/reseller-provider.js';
 import type { BusinessCalendar } from '../domain/business-calendar.js';
 import type { RcCostTable } from '../domain/rc-balance.js';
 import type { Repos, TransactionRunner } from '../ports/repositories.js';
@@ -54,7 +54,7 @@ export interface WebAgentSettings {
 }
 
 export const DEFAULT_WEB_SETTINGS: WebAgentSettings = {
-  publicWebBaseUrl: 'https://www.oliveratech.com',
+  publicWebBaseUrl: 'https://www.example.com',
   handoffTtlHours: 24,
   resumeFailuresPerMinute: 10,
   voice: DEFAULT_VOICE_LIMITS,
@@ -101,7 +101,7 @@ export interface AccountSettings {
 
 export const DEFAULT_ACCOUNT_SETTINGS: AccountSettings = {
   portalEnabled: false,
-  portalOrigin: 'https://www.oliveratech.com',
+  portalOrigin: 'https://www.example.com',
   pepper: null,
   otp: {
     directSend: true,
@@ -125,16 +125,16 @@ export const DEFAULT_ACCOUNT_SETTINGS: AccountSettings = {
 };
 
 /**
- * Wholesaler (ResellerClub) balance gate (docs/resellerclub-balance.md). Present only when
+ * Wholesaler (reseller provider) balance gate (docs/reseller-provider-balance.md). Present only when
  * OT_RC_ENABLED=true; absent/null keeps the previous behaviour exactly.
  */
 export interface RcSettings {
-  client: ResellerClubClient;
-  /** Product type whose orders are gated (the RC-fulfilled product). */
+  client: ResellerProviderClient;
+  /** Product type whose orders are gated (the product fulfilled by the reseller provider). */
   productType: string;
   /**
-   * RC account currency (OT_RC_ACCOUNT_CURRENCY, default BOB): every RC-side amount (balance, reservations,
-   * ledger, cost, required, converted caps, thresholds) is in its minor units.
+   * Reseller provider account currency (OT_RC_ACCOUNT_CURRENCY, default BOB): every provider-side amount
+   * (balance, reservations, ledger, cost, required, converted caps, thresholds) is in its minor units.
    */
   accountCurrency: string;
   /** SKU → account-currency minor per seat per month, one number or `{ new, renewal }` (OT_RC_COST_TABLE_JSON). */
@@ -146,7 +146,7 @@ export interface RcSettings {
   /** Hard ceilings (USD minor) for DB caps: changes above are refused, stored values above are clamped. */
   ceilingOrderUsdMinor: number;
   ceilingDayUsdMinor: number;
-  /** OT_RC_LOW_BALANCE in account-currency minor; null = derived (2 × 12 months ws-standard, else USD 100). */
+  /** OT_RC_LOW_BALANCE in account-currency minor; null = derived (defaultLowBalanceMinor). */
   lowBalanceMinor: number | null;
   /** Minimum time between two throttled alerts of one kind (12 h): low balance, proxy missing, stale FX. */
   lowBalanceAlertIntervalMs: number;

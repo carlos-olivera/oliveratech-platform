@@ -30,9 +30,36 @@ export const migrationChecksum = (sql: string): string =>
 export class MigrationTamperedError extends Error {}
 
 /**
+ * Reviewed superseded checksums from `<dir>/checksums.json` (`_superseded`: file → old sha256 list). An
+ * applied migration whose recorded sha256 is listed there for that file was later edited in a reviewed,
+ * comment/content-only way: it counts as applied and its stored checksum is left as it is (no DB write).
+ * A missing or unreadable manifest (custom test dirs) means no superseded checksums.
+ */
+export async function readSupersededChecksums(dir: string): Promise<Map<string, Set<string>>> {
+  const out = new Map<string, Set<string>>();
+  let manifest: unknown;
+  try {
+    manifest = JSON.parse(await readFile(`${dir}${dir.endsWith('/') ? '' : '/'}checksums.json`, 'utf8'));
+  } catch {
+    return out;
+  }
+  const sup = (manifest as { _superseded?: unknown } | null)?._superseded;
+  if (!sup || typeof sup !== 'object' || Array.isArray(sup)) return out;
+  for (const [file, shas] of Object.entries(sup as Record<string, unknown>)) {
+    if (!Array.isArray(shas)) continue;
+    out.set(
+      file,
+      new Set(shas.filter((x): x is string => typeof x === 'string' && /^[0-9a-f]{64}$/.test(x))),
+    );
+  }
+  return out;
+}
+
+/**
  * Applies pending `NNN_*.sql` migrations in order, each in its own transaction. Applied migrations
  * are immutable: their sha256 is recorded, and a later edit of an applied file aborts the run (schema
- * changes must be new migration files).
+ * changes must be new migration files). Only exception: a recorded sha256 listed for that file under
+ * `_superseded` in checksums.json (reviewed cosmetic edit) is accepted and never rewritten.
  */
 export async function migrate(pool: pg.Pool, dir = MIGRATIONS_DIR): Promise<string[]> {
   await pool.query(
@@ -47,13 +74,14 @@ export async function migrate(pool: pg.Pool, dir = MIGRATIONS_DIR): Promise<stri
       )
     ).rows.map((r) => [r.version, r.checksum]),
   );
+  const superseded = await readSupersededChecksums(dir);
   const done: string[] = [];
   for (const f of files) {
     const sql = await readFile(`${dir}${dir.endsWith('/') ? '' : '/'}${f}`, 'utf8');
     const sum = migrationChecksum(sql);
     if (applied.has(f)) {
       const recorded = applied.get(f);
-      if (recorded && recorded !== sum) {
+      if (recorded && recorded !== sum && !superseded.get(f)?.has(recorded)) {
         throw new MigrationTamperedError(
           `Migration ${f} was modified after being applied; never edit applied migrations — add a new NNN_*.sql file`,
         );

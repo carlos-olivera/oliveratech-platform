@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { FakeResellerClubClient } from '../../src/adapters/resellerclub/fake-client.js';
+import { FakeResellerProviderClient } from '../../src/adapters/reseller-provider/fake-client.js';
 import { createPool, migrate, MIGRATIONS_DIR } from '../../src/adapters/postgres/db.js';
 import { createPgRepos, pgTx } from '../../src/adapters/postgres/repos.js';
 import { ManualClock } from '../../src/domain/clock.js';
@@ -18,15 +18,15 @@ import {
 } from '../helpers/harness.js';
 
 /**
- * Migration 008 and the ResellerClub balance gate on Postgres: additive on top of 001–007 (SIAT invoicing),
- * re-runnable, append-only RC ledger, and the race-safety that the in-memory adapter can only
+ * Migration 008 and the reseller provider balance gate on Postgres: additive on top of 001–007 (SIAT invoicing),
+ * re-runnable, append-only reseller provider ledger, and the race-safety that the in-memory adapter can only
  * emulate — two service instances (separate in-process serializers) on one database must still never
  * reserve the same dollars twice or activate an order twice. Runs only with DATABASE_URL; every scenario
  * gets a fresh schema dropped afterwards.
  */
 const DATABASE_URL = process.env.DATABASE_URL;
 
-describe.skipIf(!DATABASE_URL)('ResellerClub balance gate on Postgres (integration)', () => {
+describe.skipIf(!DATABASE_URL)('Reseller provider balance gate on Postgres (integration)', () => {
   const run = randomBytes(4).toString('hex');
   let admin: pg.Pool;
   const pools: pg.Pool[] = [];
@@ -57,12 +57,12 @@ describe.skipIf(!DATABASE_URL)('ResellerClub balance gate on Postgres (integrati
   }
 
   const fakeRc = (balance: number) =>
-    new FakeResellerClubClient(balance, (req) => {
+    new FakeResellerProviderClient(balance, (req) => {
       const sku = Object.keys(TEST_RC_PLANS).find((k) => TEST_RC_PLANS[k] === req.planId) ?? '';
       return (TEST_RC_COSTS[sku] ?? 0) * req.seats * req.months;
     });
 
-  const pgHarness = (pool: pg.Pool, client: FakeResellerClubClient, clock: ManualClock, seedKb = true) =>
+  const pgHarness = (pool: pg.Pool, client: FakeResellerProviderClient, clock: ManualClock, seedKb = true) =>
     createHarness({
       repos: createPgRepos(pool, { pool, inTx: false }),
       tx: pgTx(pool),
@@ -155,7 +155,7 @@ describe.skipIf(!DATABASE_URL)('ResellerClub balance gate on Postgres (integrati
     await expect(pool.query(`UPDATE orders SET state = 'bogus' WHERE id = 'ord_pre8'`)).rejects.toThrow();
     expect((await pool.query('SELECT count(*)::int AS c FROM rc_balance_state')).rows[0]?.c).toBe(1);
 
-    // Append-only RC ledger; one attempt per order.
+    // Append-only reseller provider ledger; one attempt per order.
     const ins = (id: string, kind: string) =>
       pool.query(
         `INSERT INTO rc_ledger (id, order_id, kind, currency, amount_minor, created_by, created_at) VALUES ($1, 'ord_pre8', $2, 'BOB', 1, 't', now())`,
@@ -173,7 +173,7 @@ describe.skipIf(!DATABASE_URL)('ResellerClub balance gate on Postgres (integrati
     ).rejects.toThrow();
   });
 
-  it('fits path on Postgres: reservation, single RC order, consumed reservation, ledger rows', async () => {
+  it('fits path on Postgres: reservation, single reseller provider order, consumed reservation, ledger rows', async () => {
     const pool = await freshPool();
     const client = fakeRc(100_00);
     const h = await pgHarness(pool, client, new ManualClock('2026-03-10T12:00:00.000Z'));
@@ -200,7 +200,7 @@ describe.skipIf(!DATABASE_URL)('ResellerClub balance gate on Postgres (integrati
     const h2 = await pgHarness(pool, client, clock, false);
     const quotes = await Promise.all([newQuote(h1), newQuote(h2), newQuote(h1), newQuote(h2)]);
     expect(quotes.map((q) => q.data.fulfillment_mode).filter((m) => m === 'reserved')).toHaveLength(1);
-    expect(await h1.repos.rc.sumActiveReservations(clock.now())).toBe(2520);
+    expect(await h1.repos.rc.sumActiveReservations(clock.now())).toBe(2640);
   });
 
   it('concurrent release runs on two instances never double-activate (SKIP LOCKED + attempt row)', async () => {

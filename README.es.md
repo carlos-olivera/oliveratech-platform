@@ -42,7 +42,7 @@ flowchart LR
     APP[application services]
     DOM[domain rules]
     WH[POST webhook paths<br/>HMAC verify + dedupe]
-    W[in-process workers<br/>payment events, invoicing, RC sweep]
+    W[in-process workers<br/>payment events, invoicing, reseller provider sweep]
     PORTAL["/cuenta portal<br/>OTP + Google OIDC"]
     ADMIN["/admin/rc/*<br/>finance release, caps, FX"]
   end
@@ -50,13 +50,13 @@ flowchart LR
   KP[Kaia Pay REST]
   RS[Resend<br/>e-mail + Inbound]
   INV[Invoicing provider<br/>by e-mail]
-  RC[ResellerClub API<br/>via forward proxy]
+  PROV[Reseller provider API<br/>via forward proxy]
   BOARD[board + rc CLIs - humans]
 
   WA & WC & EL --> MCP --> APP --> DOM
   APP --> PG
   APP --> KP
-  APP --> RC
+  APP --> PROV
   APP -- OTP, notices, invoice requests --> RS --> INV
   INV -- PDF reply --> RS -- signed inbound events --> WH
   KP -- signed events --> WH --> PG
@@ -183,7 +183,7 @@ con comentarios está en `.env.example`. Resumen:
 | Handoff y agente web ElevenLabs    | `PUBLIC_WEB_BASE_URL`, `HANDOFF_TTL_HOURS`, `ELEVENLABS_ENABLED`, `ELEVENLABS_WEBHOOK_SECRET`, `ELEVENLABS_AGENT_IDS`, `ELEVENLABS_API_KEY`, `WEB_SUBJECT_PEPPER`, `WEB_ALLOWED_ORIGINS`, `TRUST_PROXY`, `VOICE_*`, `CHAT_*`                                                                     | desactivado por defecto. Ver [docs/channels/elevenlabs.es.md](docs/channels/elevenlabs.es.md)                                                                                        |
 | Cuentas de clientes / "Mi cuenta"  | `ACCOUNT_PORTAL_ENABLED`, `ACCOUNT_PORTAL_ORIGIN`, `AUTH_CODE_PEPPER`, `AUTH_OTP_*`, `SESSION_*`, `RESEND_API_KEY`, `AUTH_EMAIL_FROM`, `NOTICES_EMAIL_FROM`, `AUTH_GOOGLE_ENABLED`, `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET`, `AUTH_GOOGLE_REDIRECT_URL`, `ACCOUNT_*`, `RENEWAL_*` | desactivado por defecto; código OTP por correo e inicio de sesión con Google opcional. Ver [docs/customer-accounts.es.md](docs/customer-accounts.es.md)                              |
 | Facturación SIAT (correo / Resend) | `INVOICING_ENABLED`, `INVOICING_PROVIDER`, `INVOICE_PROVIDER_EMAIL`, `INVOICE_PROVIDER_FROM`, `INVOICE_ISSUER_CONFIG_JSON`, `INVOICE_REQUIRE_BILLING_IDENTITY`, `INVOICE_EMAIL_DIRECT_SEND`, `INVOICE_INBOUND_ENABLED`, `RESEND_WEBHOOK_SECRET`, `INVOICE_PROVIDER_*`, `INVOICE_INBOUND_*`       | desactivada por defecto; `INVOICE_EMAIL_DIRECT_SEND` es `false` en el código y `true` en producción (entrega automática). Ver [docs/siat-invoicing.es.md](docs/siat-invoicing.es.md) |
-| Saldo de ResellerClub              | `OT_RC_ENABLED`, `OT_RC_*`, `OT_BUSINESS_HOURS_*`, `OT_FINANCE_ALERT_EMAIL`, `OT_GROKBOT_FINANCE_WEBHOOK_URL`, `OT_GROKBOT_FINANCE_WEBHOOK_SECRET`, `OT_FINANCE_RELEASE_TOKEN`                                                                                                                   | inerte por defecto; costos, topes e ids reales sólo en la configuración del despliegue. Ver [docs/resellerclub-balance.es.md](docs/resellerclub-balance.es.md)                       |
+| Saldo del proveedor reseller       | `OT_RC_ENABLED`, `OT_RC_*`, `OT_BUSINESS_HOURS_*`, `OT_FINANCE_ALERT_EMAIL`, `OT_GROKBOT_FINANCE_WEBHOOK_URL`, `OT_GROKBOT_FINANCE_WEBHOOK_SECRET`, `OT_FINANCE_RELEASE_TOKEN`                                                                                                                   | inerte por defecto; costos, topes e ids reales sólo en la configuración del despliegue. Ver [docs/reseller-provider-balance.es.md](docs/reseller-provider-balance.es.md)             |
 | Analítica                          | `POSTHOG_API_KEY`, `POSTHOG_HOST`, `ANALYTICS_PSEUDONYM_KEY`, `ANALYTICS_SWEEP_SECONDS`, `ANALYTICS_RELAY_*`                                                                                                                                                                                     | opcional (PostHog UE). Ver [docs/analytics.es.md](docs/analytics.es.md)                                                                                                              |
 | CLI del directorio                 | `BOARD_TOKEN`, `BOARD_TOKEN_SHA256`, `BOARD_ACTOR`                                                                                                                                                                                                                                               | sólo para `pnpm board`                                                                                                                                                               |
 
@@ -280,10 +280,10 @@ de la KB y exportación opcional a PostHog: [docs/analytics.es.md](docs/analytic
 más `resume_handoff` para canjear enlaces de continuidad WhatsApp → web de un solo uso. Conversaciones web,
 límites y webhook posterior a la llamada: [docs/channels/elevenlabs.es.md](docs/channels/elevenlabs.es.md).
 
-⁴ Solo para una cotización de `workspace` con `fulfillment_mode=pending_balance` (compuerta de saldo de
-ResellerClub): registra la aceptación explícita del cliente del aviso de activación; hasta entonces
+⁴ Solo para una cotización de `workspace` con `fulfillment_mode=pending_balance` (compuerta de saldo del
+proveedor reseller): registra la aceptación explícita del cliente del aviso de activación; hasta entonces
 `issue_charge` se niega. Las herramientas de facturación registran a nombre de quién se emite la factura SIAT
-(o "sin factura") antes del QR: [docs/resellerclub-balance.es.md](docs/resellerclub-balance.es.md),
+(o "sin factura") antes del QR: [docs/reseller-provider-balance.es.md](docs/reseller-provider-balance.es.md),
 [docs/siat-invoicing.es.md](docs/siat-invoicing.es.md).
 
 ⁵ Las herramientas de cuenta del cliente solo funcionan en una conversación web vinculada a un cliente mediante
@@ -318,15 +318,15 @@ Comandos por área (detalle en cada documento):
 - **Cuentas de clientes** ([docs/customer-accounts.es.md](docs/customer-accounts.es.md)): `renewal-reminders`,
   `accounts-sync`, `record-invoice`, `customer-set-billing`, `customer-contact-add` / `customer-contact-remove`,
   `subscription-apply-order` / `subscription-activate` / `subscription-cancel`. El borrado de un cliente
-  (`erase-subject`) espera a que cada suscripción esté cancelada en ResellerClub.
+  (`erase-subject`) espera a que cada suscripción esté cancelada en el proveedor reseller.
 - **Facturación SIAT** ([docs/siat-invoicing.es.md](docs/siat-invoicing.es.md)): `invoice-jobs`, `invoice-run`,
   `invoice-retry`, `invoice-resend`, `invoice-void` / `invoice-void-confirm`, `invoice-reissue`,
   `invoice-request-late`, `invoice-add-users`, `invoice-inbound` / `invoice-accept-inbound`,
   `invoice-nit-exception`, `invoice-health`, `invoice-smoke-test` / `invoice-smoke-status`.
 
 Otras CLI: `pnpm migrate`, `pnpm kb:lint`, `pnpm kb:sync`, `pnpm privacy:purge` (ver
-[docs/knowledge-base.es.md](docs/knowledge-base.es.md) y [docs/deployment.es.md](docs/deployment.es.md)) y las de
-ResellerClub ([docs/resellerclub-balance.es.md](docs/resellerclub-balance.es.md)): `pnpm rc:release` (liberación
+[docs/knowledge-base.es.md](docs/knowledge-base.es.md) y [docs/deployment.es.md](docs/deployment.es.md)) y las del
+proveedor reseller ([docs/reseller-provider-balance.es.md](docs/reseller-provider-balance.es.md)): `pnpm rc:release` (liberación
 de pedidos en espera de saldo; credencial del directorio), `pnpm rc:sla-check` y `pnpm rc:reconcile` (sin credencial
 del directorio; requieren el entorno del despliegue con Postgres y `OT_RC_ENABLED=true`), `pnpm rc:limits` y `pnpm rc:fx` (topes y tipo de cambio, auditados; credencial del
 directorio).
@@ -350,32 +350,32 @@ Más: [SECURITY.es.md](SECURITY.es.md), [PRIVACY.es.md](PRIVACY.es.md), [docs/th
 
 Disponibilidad: **ES + EN** = archivo en inglés `X.md` y su versión en español `X.es.md`.
 
-| Documento                                                                  | Contenido                                                                                   | Idiomas                                                |
-| -------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
-| [ARCHITECTURE.es.md](ARCHITECTURE.es.md)                                   | Arquitectura hexagonal, ruta del dinero, MCP, módulos y flujos                              | ES + EN                                                |
-| [SECURITY.es.md](SECURITY.es.md)                                           | Política de seguridad y cómo reportar vulnerabilidades                                      | ES + EN                                                |
-| [PRIVACY.es.md](PRIVACY.es.md)                                             | Datos personales, retención, derechos del titular                                           | ES + EN                                                |
-| [CONTRIBUTING.es.md](CONTRIBUTING.es.md)                                   | Cómo contribuir                                                                             | ES + EN                                                |
-| [CODE_OF_CONDUCT.es.md](CODE_OF_CONDUCT.es.md)                             | Código de conducta                                                                          | ES + EN                                                |
-| [CHANGELOG.md](CHANGELOG.md)                                               | Historial de cambios                                                                        | EN                                                     |
-| [docs/deployment.es.md](docs/deployment.es.md)                             | Despliegue, variables de entorno, base de datos, exposición de red                          | ES + EN                                                |
-| [docs/products.es.md](docs/products.es.md)                                 | Plugins de tipo de producto                                                                 | ES + EN                                                |
-| [docs/knowledge-base.es.md](docs/knowledge-base.es.md)                     | Formato, sincronización y reglas de la KB                                                   | ES + EN                                                |
-| [docs/payments-kaia-pay.es.md](docs/payments-kaia-pay.es.md)               | Integración con Kaia Pay (contrato provisional)                                             | ES + EN                                                |
-| [docs/whatsapp.es.md](docs/whatsapp.es.md)                                 | Canal WhatsApp Cloud API                                                                    | ES + EN                                                |
-| [docs/channels/elevenlabs.es.md](docs/channels/elevenlabs.es.md)           | Agente web de ElevenLabs (chat + voz), handoff WhatsApp → web, límites                      | ES + EN                                                |
-| [docs/customer-accounts.es.md](docs/customer-accounts.es.md)               | Cuentas de clientes, portal "Mi cuenta", OTP y Google, renovaciones                         | ES + EN                                                |
-| [docs/siat-invoicing.es.md](docs/siat-invoicing.es.md)                     | Facturación SIAT por correo al confirmarse el pago, Resend Inbound, "sin factura"           | ES + EN                                                |
-| [docs/resellerclub-balance.es.md](docs/resellerclub-balance.es.md)         | Compuerta de saldo de ResellerClub, liberación de finanzas, alertas, topes y tipo de cambio | ES + EN                                                |
-| [docs/runbooks/cambiar-limites-rc.md](docs/runbooks/cambiar-limites-rc.md) | Runbook del agente CEO: tipo de cambio USD/BOB y topes de ResellerClub                      | ES + EN ([en](docs/runbooks/cambiar-limites-rc.en.md)) |
-| [docs/analytics.es.md](docs/analytics.es.md)                               | Métricas, brechas de la KB, exportación opcional a PostHog y relay de la landing            | ES + EN                                                |
-| [docs/threat-model.es.md](docs/threat-model.es.md)                         | Modelo de amenazas y riesgos residuales                                                     | ES + EN                                                |
-| [docs/agents/](docs/agents/)                                               | Plantillas de prompts de agentes (en español, con notas en inglés para operadores)          | ES (+ notas EN)                                        |
-| [docs/reviews/](docs/reviews/)                                             | Registro histórico de revisiones independientes                                             | EN                                                     |
-| [kb/examples/](kb/examples/)                                               | Contenido de ejemplo de la KB (no es documentación)                                         | ES / EN                                                |
+| Documento                                                                    | Contenido                                                                                          | Idiomas                                                |
+| ---------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
+| [ARCHITECTURE.es.md](ARCHITECTURE.es.md)                                     | Arquitectura hexagonal, ruta del dinero, MCP, módulos y flujos                                     | ES + EN                                                |
+| [SECURITY.es.md](SECURITY.es.md)                                             | Política de seguridad y cómo reportar vulnerabilidades                                             | ES + EN                                                |
+| [PRIVACY.es.md](PRIVACY.es.md)                                               | Datos personales, retención, derechos del titular                                                  | ES + EN                                                |
+| [CONTRIBUTING.es.md](CONTRIBUTING.es.md)                                     | Cómo contribuir                                                                                    | ES + EN                                                |
+| [CODE_OF_CONDUCT.es.md](CODE_OF_CONDUCT.es.md)                               | Código de conducta                                                                                 | ES + EN                                                |
+| [CHANGELOG.md](CHANGELOG.md)                                                 | Historial de cambios                                                                               | EN                                                     |
+| [docs/deployment.es.md](docs/deployment.es.md)                               | Despliegue, variables de entorno, base de datos, exposición de red                                 | ES + EN                                                |
+| [docs/products.es.md](docs/products.es.md)                                   | Plugins de tipo de producto                                                                        | ES + EN                                                |
+| [docs/knowledge-base.es.md](docs/knowledge-base.es.md)                       | Formato, sincronización y reglas de la KB                                                          | ES + EN                                                |
+| [docs/payments-kaia-pay.es.md](docs/payments-kaia-pay.es.md)                 | Integración con Kaia Pay (contrato provisional)                                                    | ES + EN                                                |
+| [docs/whatsapp.es.md](docs/whatsapp.es.md)                                   | Canal WhatsApp Cloud API                                                                           | ES + EN                                                |
+| [docs/channels/elevenlabs.es.md](docs/channels/elevenlabs.es.md)             | Agente web de ElevenLabs (chat + voz), handoff WhatsApp → web, límites                             | ES + EN                                                |
+| [docs/customer-accounts.es.md](docs/customer-accounts.es.md)                 | Cuentas de clientes, portal "Mi cuenta", OTP y Google, renovaciones                                | ES + EN                                                |
+| [docs/siat-invoicing.es.md](docs/siat-invoicing.es.md)                       | Facturación SIAT por correo al confirmarse el pago, Resend Inbound, "sin factura"                  | ES + EN                                                |
+| [docs/reseller-provider-balance.es.md](docs/reseller-provider-balance.es.md) | Compuerta de saldo del proveedor reseller, liberación de finanzas, alertas, topes y tipo de cambio | ES + EN                                                |
+| [docs/runbooks/cambiar-limites-rc.md](docs/runbooks/cambiar-limites-rc.md)   | Runbook del agente CEO: tipo de cambio USD/BOB y topes del proveedor reseller                      | ES + EN ([en](docs/runbooks/cambiar-limites-rc.en.md)) |
+| [docs/analytics.es.md](docs/analytics.es.md)                                 | Métricas, brechas de la KB, exportación opcional a PostHog y relay de la landing                   | ES + EN                                                |
+| [docs/threat-model.es.md](docs/threat-model.es.md)                           | Modelo de amenazas y riesgos residuales                                                            | ES + EN                                                |
+| [docs/agents/](docs/agents/)                                                 | Plantillas de prompts de agentes (en español, con notas en inglés para operadores)                 | ES (+ notas EN)                                        |
+| [docs/reviews/](docs/reviews/)                                               | Registro histórico de revisiones independientes                                                    | EN                                                     |
+| [kb/examples/](kb/examples/)                                                 | Contenido de ejemplo de la KB (no es documentación)                                                | ES / EN                                                |
 
 ---
 
 ## Licencia
 
-MIT © 2026 Carlos Olivera Terrazas. Ver `LICENSE`.
+MIT © 2026 Olivera Tech. Ver `LICENSE`.

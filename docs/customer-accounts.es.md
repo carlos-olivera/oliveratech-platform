@@ -37,7 +37,7 @@
     del dominio (`hd`) no da acceso.
   - **Correo de administración confirmado en la compra:** queda verificado (recibe los recordatorios aunque nunca
     haya ingresado).
-  - **Baja y borrado:** pedirlo abre un caso humano; primero se cancela el servicio en ResellerClub y recién después
+  - **Baja y borrado:** pedirlo abre un caso humano; primero se cancela el servicio en el proveedor reseller y recién después
     se borran los datos (`erase-subject` no avanza mientras haya una suscripción sin cancelar).
   - **Fusión de clientes:** manual.
 
@@ -49,7 +49,7 @@
 | Cuándo se crea el cliente              | En el primer pago verificado **registrado** de un lead (también cuando ese pago queda retenido para revisión). Se aplica **después** de que se confirma la transacción del pago (hook posterior al commit en el worker de pagos) más un barrido idempotente (`AccountService.sync`, cada 5 min y al arrancar, `pnpm board accounts-sync`): un error de cuentas nunca puede bloquear ni revertir un pago verificado. `customer_order_links` (PK = id del pedido) garantiza que ocurra exactamente una vez.                                                                                                                                                                                                                    |
 | NIT / razón social                     | Ni los pedidos ni las cotizaciones los capturan (los datos de workspace son solo `{ domain }`). El cliente se crea con valores nulos y una tarea `account_review` (`customer_billing_data_missing`); el directorio los completa con `pnpm board customer-set-billing`. Cada fila de factura/comprobante guarda su propia copia (`legal_name`, `nit`, migración 006): tomada al crearse de la identidad de facturación del pedido cuando existe (emisión SIAT automática, migración 007) o del registro del cliente, completada cuando el directorio registra los datos más tarde (solo donde sigue nula), nunca sobrescrita (salvo una reemisión del directorio tras una anulación, que escribe un nuevo documento vigente). |
 | Pagos retenidos                        | Un pago retenido para revisión (cotización tardía / vencida) crea el cliente y un comprobante pero **ninguna** suscripción (`effect = held_for_review`). Tras la revisión: `pnpm board subscription-apply-order <orderId>`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| Inicio / vencimiento de la suscripción | Nueva: empieza en el pago, vence a `+ term` meses calendario (hora local de La Paz, ajustada a fin de mes). Renovación: `max(vencimiento actual, pago) + term` (sin cobertura retroactiva). Estado `pending` hasta que el pedido está `active` (aprovisionado); aprovisionamiento manual: `pnpm board subscription-activate <sub> --vendor-ref <ResellerClub id>`.                                                                                                                                                                                                                                                                                                                                                           |
+| Inicio / vencimiento de la suscripción | Nueva: empieza en el pago, vence a `+ term` meses calendario (hora local de La Paz, ajustada a fin de mes). Renovación: `max(vencimiento actual, pago) + term` (sin cobertura retroactiva). Estado `pending` hasta que el pedido está `active` (aprovisionado); aprovisionamiento manual: `pnpm board subscription-activate <sub> --vendor-ref <id del proveedor reseller>`.                                                                                                                                                                                                                                                                                                                                                 |
 | "Sumar usuarios"                       | Una cotización de renovación con más asientos (nuevo total desde el siguiente período). Las altas a mitad de período requieren prorrateo, que las tablas de precios no expresan, así que son un caso para una persona (`seats_now`). Reducir asientos tampoco es autoservicio. **Regla aprobada** (propietario, 6 dic 2026).                                                                                                                                                                                                                                                                                                                                                                                                 |
 | Renovación de nuestro propio tenant    | El plugin de workspace retiene los dominios cuyo MX ya apunta a la suite (flujo de transferencia). Solo mediante `AccountService.createRenewalQuote` (portal / agente con alcance de cliente, `renewalOf` interno) y solo para la suscripción **activa** del cliente con el **mismo SKU y dominio y no menos asientos** se omite ese único motivo (`renewal_of_own_subscription`); los topes, otras retenciones y las políticas siguen aplicando. El `create_quote` genérico nunca lo obtiene. Una renovación pagada que cambia el SKU o reduce asientos queda **retenida** (`renewal_changes_plan_or_reduces_seats`, el directorio la aplica con `subscription-apply-order`).                                               |
 | Ruta del portal                        | `/cuenta`, servido por este servicio en `ACCOUNT_PORTAL_ORIGIN`, que debe ser su **propio origen** (el arranque falla si coincide con el sitio web público o con un origen del widget).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
@@ -267,19 +267,19 @@ renovó, se canceló o ya venció, o si el contacto se eliminó. El correo sale 
 `accounts-sync`, `record-invoice <orderId> <siat> <cuf> [--pdf-ref]`, `customer-set-billing <cus> [--legal-name]
 [--nit]`, `customer-contact-add <cus> email|phone <value> admin|billing`, `customer-contact-remove <cct>`,
 `subscription-apply-order <orderId>`, `subscription-activate <sub> [--vendor-ref]`, `subscription-cancel <sub>`
-(registra una cancelación ya hecha en ResellerClub; sin llamada a la API del proveedor), `renewal-reminders`.
+(registra una cancelación ya hecha en el proveedor reseller; sin llamada a la API del proveedor), `renewal-reminders`.
 Todas auditadas.
 
 ## 9. Privacidad y conservación
 
 - La exportación (`export-subject`) incluye la cuenta (sesiones sin hashes de token).
-- El borrado es un **caso humano que primero cancela en ResellerClub** (decisión del propietario, 6 dic 2026):
+- El borrado es un **caso humano que primero cancela en el proveedor reseller** (decisión del propietario, 6 dic 2026):
   1. El cliente (Mi cuenta → "Dar de baja la cuenta y borrar mis datos") o el agente web
      (`request_account_change` con `erasure`) lo **solicita**: un caso `account_change` (de dinero/legal, así que
      los mensajes salientes al titular necesitan aprobación mientras esté abierto) y una tarea `account_review`
      `account_change:erasure` con los ids de las suscripciones y las referencias de pedido del proveedor. No se
      cancela ni se borra nada. Si el cliente ya tiene un caso de borrado abierto, se reutiliza.
-  2. Una persona cancela el servicio en ResellerClub y luego ejecuta `pnpm board subscription-cancel <sub>` para
+  2. Una persona cancela el servicio en el proveedor reseller y luego ejecuta `pnpm board subscription-cancel <sub>` para
      cada suscripción (solo estado `cancelled`, auditado).
   3. `pnpm board erase-subject <leadId>`. Mientras alguna suscripción no esté `cancelled` **no hace nada** y
      devuelve `{ deferred: true, reason: 'vendor_subscription_active', caseId, subscriptionIds, vendorOrderRefs }`
@@ -354,7 +354,7 @@ Las preguntas que quedaron abiertas en la primera versión de este documento las
    de los valores de aprovisionamiento confirmados del pedido se guardan como verificados (un contacto existente
    no verificado con esa dirección se marca como verificado), en el primer pedido pagado y cuando el pedido pasa a
    `active`. El correo/teléfono propio del lead no queda verificado solo porque el lead exista.
-6. **Una solicitud de borrado abre un caso humano que cancela en ResellerClub** (§9): solicitud → caso + tarea del
+6. **Una solicitud de borrado abre un caso humano que cancela en el proveedor reseller** (§9): solicitud → caso + tarea del
    directorio con las referencias del proveedor; la persona cancela en el proveedor y ejecuta
    `subscription-cancel`; `erase-subject` se aplaza mientras alguna suscripción no esté cancelada y se completa
    después, conservando las facturas con su copia de NIT/razón social.

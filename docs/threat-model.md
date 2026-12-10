@@ -43,7 +43,7 @@ flowchart LR
   CORE --> PH[PostHog EU - optional, pseudonymous events]
   FIN[Finance agent + OT_FINANCE_RELEASE_TOKEN] -- Bearer --> REL[/POST /admin/rc/release-pending/]
   REL --> CORE
-  CORE -- RC adapter only, via forward proxy - fixed IP --> RCP[Egress proxy] --> RC[ResellerClub HTTP API - optional]
+  CORE -- reseller provider adapter only, via forward proxy - fixed IP --> RCP[Egress proxy] --> RESP[Reseller provider HTTP API - optional]
   CORE -- HMAC-signed JSON --> FWH[Finance webhook - optional]
   CORE --> INV[Invoicing provider - e-mail via Resend, fixed address]
   RIN[Resend Inbound - provider replies] -- Svix-signed webhook --> EIW[/webhooks/email/resend/]
@@ -119,7 +119,7 @@ _Customer text tries to make an agent grant discounts, declare payment, skip ter
 - `pnpm-lock.yaml` committed; installs should be frozen (`pnpm install --frozen-lockfile`).
 - `pnpm audit`, Dependabot updates and CodeQL analysis in CI; GitHub Actions pinned to major versions.
 - Small dependency set (`@modelcontextprotocol/sdk`, `zod`, `pg`, `jose`, `yaml`, and `undici` only for the
-  ResellerClub proxy dispatcher); no web framework or ORM.
+  reseller provider proxy dispatcher); no web framework or ORM.
 - `pnpm.onlyBuiltDependencies` limits install scripts.
 
 ### 8. Provider amount mismatch (T)
@@ -299,7 +299,7 @@ _New public surface `/cuenta` and passwordless sign-in. Details: [customer-accou
 - **E-mail account takeover:** whoever controls a contact mailbox controls the portal for that customer, but can
   only renew (paying) or read; changing admin e-mail, contacts, roles, legal data or domain, and closing the
   account / erasing data, only opens a case for a human who verifies out of band. Erasure itself never runs
-  while a subscription is not cancelled (the human cancels at ResellerClub first), so a takeover cannot cut a
+  while a subscription is not cancelled (the human cancels at the reseller provider first), so a takeover cannot cut a
   running service. The admin e-mail confirmed in writing at purchase (double confirmation) counts as verified;
   the lead's own handle does not.
 - **Money path:** renewals use the same quote/terms/charge services; no amount, price or state is accepted from
@@ -307,7 +307,7 @@ _New public surface `/cuenta` and passwordless sign-in. Details: [customer-accou
 - **Outbound:** sign-in codes are sent directly (user-initiated, security-only, no marketing; approved by the
   owner on 6 Dec 2026 as a documented exception, `AUTH_OTP_DIRECT_SEND`); the other direct sends are fixed,
   code-rendered e-mails described in §20 (invoice requests to the provider and, with
-  `INVOICE_EMAIL_DIRECT_SEND=true`, invoice delivery) and §21 (ResellerClub licence-active and activation-delay
+  `INVOICE_EMAIL_DIRECT_SEND=true`, invoice delivery) and §21 (reseller provider licence-active and activation-delay
   notices); reminders are outbox items approved by the board by default and re-checked as stale at delivery.
 
 ### 20. SIAT invoicing by e-mail: double issuance, wrong customer, amounts, webhooks, SSRF, PDFs (S, T, R, I, E, D)
@@ -321,7 +321,7 @@ fiscal documents delivered by e-mail and in "Mi cuenta"._ Details: [siat-invoici
   per line, control characters stripped), and only for a verified paid charge. No agent can send to it or change
   it. Customer-facing e-mails keep the approval rule, except the invoice delivery (the code default
   `INVOICE_EMAIL_DIRECT_SEND=false` waits for approval; production sets `true`, owner decision: automatic delivery)
-  and the ResellerClub notices of §21.
+  and the reseller provider notices of §21.
 - **Double issuance:** one job per charge and sequence, at most one live job per charge (unique indexes), one
   reference per job; the reference and our Message-ID are stored before the first send and reused, with the same
   Resend idempotency key, on every retry and after a crashed worker (`SKIP LOCKED` lease) — the provider receives
@@ -370,11 +370,11 @@ fiscal documents delivered by e-mail and in "Mi cuenta"._ Details: [siat-invoici
 - **Availability:** Resend or provider outages → retries and SLA tasks in the provider's business hours; bounces
   → task; nothing is lost silently (the job and the inbound row are durable).
 
-### 21. Wholesaler balance gate: ResellerClub key, release endpoint, double-buy, races, alerts (S, T, I, E, D)
+### 21. Wholesaler balance gate: reseller provider key, release endpoint, double-buy, races, alerts (S, T, I, E, D)
 
-Only with `OT_RC_ENABLED=true` (details: [resellerclub-balance.md](resellerclub-balance.md)).
+Only with `OT_RC_ENABLED=true` (details: [reseller-provider-balance.md](reseller-provider-balance.md)).
 
-- **Money moved by agents**: impossible by construction. No tool takes amounts or balances; the RC cost comes
+- **Money moved by agents**: impossible by construction. No tool takes amounts or balances; the reseller provider cost comes
   from deployment config (`OT_RC_COST_TABLE_JSON`) or the quote; buying happens only in code after a verified
   payment, inside caps per order/day (USD policy converted to the BOB wallet currency with the stored FX rate);
   there is no top-up or refund code path. The new MCP tools are
@@ -382,28 +382,28 @@ Only with `OT_RC_ENABLED=true` (details: [resellerclub-balance.md](resellerclub-
   `get_wholesaler_reconciliation` (finance_supervisor/ceo); the forbidden-name list still holds.
 - **Double buy** (redelivered webhook, repeated advance, concurrent release runs, replicas): order transitions
   are guarded (`data_confirmed`/`awaiting_balance → provisioning` succeeds once) and an `rc_order_attempt` ledger
-  row with a unique index per order is written in the same transaction BEFORE calling RC. An order that already
-  has an attempt is never bought again automatically (held for humans). An RC timeout is treated as "may exist"
+  row with a unique index per order is written in the same transaction BEFORE calling the reseller provider. An order that already
+  has an attempt is never bought again automatically (held for humans). A reseller provider timeout is treated as "may exist"
   (board task), never retried.
 - **Reservation races**: every reservation, activation claim and release run locks the single
   `rc_balance_state` row (`SELECT … FOR UPDATE`) and computes `available = balance − active reservations` under
   it; awaiting orders are additionally locked `FOR UPDATE SKIP LOCKED`. Tested with two service instances on one
-  database. The balance itself is read before the lock (an RC call is never made while holding it); a stale read
+  database. The balance itself is read before the lock (a reseller provider call is never made while holding it); a stale read
   can only make the gate more conservative relative to newer reservations, and the real balance is re-read right
-  before every RC order.
+  before every reseller provider order.
 - **Release endpoint** (S, E, D): disabled (404) without `OT_FINANCE_RELEASE_TOKEN` (≥ 32 chars) or with the gate
   off; constant-time comparison of sha256 digests; per-IP rate limit before authentication; 1 KiB strict body.
   A stolen token can only trigger what finance may do anyway — activate paid orders that the real balance and the
   caps cover; it cannot choose orders, amounts or recipients. Responses contain order ids and account-currency
   figures only. It does not open the caps/FX endpoints (separate token, below).
-- **RC API key** (I): secret, redacted by key name and by the `api-key=`/`auth-userid=` value pattern; never
-  in error messages; the balance URL carries it as RC documents, so it is never logged by us; through the
+- **Reseller provider API key** (I): secret, redacted by key name and by the `api-key=`/`auth-userid=` value pattern; never
+  in error messages; the balance URL carries it as the reseller provider documents, so it is never logged by us; through the
   forward proxy HTTPS is tunnelled (CONNECT), so the proxy sees only `host:443`. The base URL is https-only.
 - **Forward proxy** (S, I, D): `OT_RC_PROXY_URL` (with credentials) is a secret: validated at boot without
   echo, redacted by key and URL-credential pattern, never logged (proxy errors are reduced to their name). Only
-  the RC adapter has the proxy dispatcher — no global dispatcher or `HTTP(S)_PROXY`, so a compromised or
+  the reseller provider adapter has the proxy dispatcher — no global dispatcher or `HTTP(S)_PROXY`, so a compromised or
   logging proxy cannot observe any other provider's traffic (tested). Production without the proxy never falls
-  back to a direct call (which RC would reject from a non-allow-listed IP, and which could leak the key over an
+  back to a direct call (which the reseller provider would reject from a non-allow-listed IP, and which could leak the key over an
   unexpected path): calls fail closed (`rc_proxy_not_configured`), orders stay pending/awaiting, and
   `rc.proxy.missing` alerts (e-mail, webhook, board task) are throttled to once per 12 h.
 - **Finance webhook** (S, T, I): HMAC-SHA256 over `"<t>.<raw body>"` with a ≥ 32-char secret; payload limited to
@@ -417,10 +417,10 @@ Only with `OT_RC_ENABLED=true` (details: [resellerclub-balance.md](resellerclub-
   timestamp before any QR; agents are told to read it verbatim. The licence-active and activation-delay e-mails to
   the customer are also fixed code-rendered texts, triggered only by code (activation, SLA breach) and sent directly
   to the customer's e-mail on file, without board approval.
-- **Currency confusion** (T): the RC wallet is in BOB. Every RC amount carries or implies the account currency;
+- **Currency confusion** (T): the reseller provider wallet is in BOB. Every provider amount carries or implies the account currency;
   a balance reported in another currency is never compared (fails closed as unreadable,
   `rc_currency_mismatch`); gates and ledger rows store their currency; caps (USD) are converted with exact
-  integer math. Real RC costs stay in deployment configuration, never in the repository.
+  integer math. Real reseller provider costs stay in deployment configuration, never in the repository.
 - **Caps / FX admin surface** (S, T, E, R, D): `GET/POST /admin/rc/limits` and `/admin/rc/fx-rate` exist only
   with the gate on and `OT_RC_LIMITS_ADMIN_TOKEN` (≥ 32 chars) set — a **separate** token: the release token is
   refused there and this token is refused by the release endpoint (config rejects equal values). Constant-time
@@ -437,11 +437,12 @@ Only with `OT_RC_ENABLED=true` (details: [resellerclub-balance.md](resellerclub-
   the CEO agent changes caps only on the owner's explicit request and updates the FX rate once per business day
   from the BCB's official page only.
 - **Stale FX** (T, D): a rate older than 72 h still applies (blocking sales would be worse) and raises a
-  throttled `rc.fx_rate.stale` alert; the migration seeds the BCB rate so the system never starts without one.
-- **RC auto-renew** (T): RC auto-renews by default and would debit the wallet before expiry without a paid
+  throttled `rc.fx_rate.stale` alert; without a stored rate the env fallback applies, and production refuses to
+  boot without it (`OT_RC_FX_USD_BOB_FALLBACK`), so the system never starts without one.
+- **Reseller provider auto-renew** (T): the reseller provider auto-renews by default and would debit the wallet before expiry without a paid
   order. Every order call sends `auto-renew=false`; an answer reporting it ON creates an `escalation` task per
-  order and a throttled finance alert. No unverified RC endpoint is called to change it (gap: switched off by
-  hand in the RC panel).
+  order and a throttled finance alert. No unverified reseller provider endpoint is called to change it (gap: switched off by
+  hand in the reseller provider panel).
 
 ## Residual risks and open items
 
@@ -465,6 +466,6 @@ Only with `OT_RC_ENABLED=true` (details: [resellerclub-balance.md](resellerclub-
 | The invoicing provider is reached by e-mail (no API): no provider-side idempotency key; replies are matched by request reference and Message-ID                                                       | Mitigated: one job per charge, retries reuse the same Message-ID, never an automatic resend; unmatched or invalid replies go to a human (docs/siat-invoicing.md §5, §11); validate with the smoke test (§16) before `INVOICING_ENABLED=true`                                                                                                                               |
 | Billing tools in an unbound attention/web conversation accept any order id (like the other order tools): a manipulated agent that knows another order's id could set its invoice e-mail before the QR | Accepted (order ids are random UUIDs; only before the QR; approval mode shows the recipient to the board). Option: restrict to the conversation's lead                                                                                                                                                                                                                     |
 | Invoice e-mail sent directly (`INVOICE_EMAIL_DIRECT_SEND=true`) is another exception to outbound approval                                                                                             | Accepted: the owner decided invoice delivery is automatic in production (`true`); the code default `false` keeps board approval. Fixed template, the customer's own fiscal document, no marketing                                                                                                                                                                          |
-| ResellerClub customer notices (licence active, activation delay) are sent directly without board approval                                                                                             | Fixed code-rendered text, only to the customer's e-mail on file, triggered only by code (activation, SLA breach once per order), no marketing; only with `OT_RC_ENABLED=true`                                                                                                                                                                                              |
-| ResellerClub response formats are unverified; the balance read carries the API key in its URL (as documented by RC)                                                                                   | Verify with a first call from the allow-listed IP before enabling; the forward proxy tunnels HTTPS (CONNECT) and must not log request lines (docs/resellerclub-balance.md §9a, §10)                                                                                                                                                                                        |
+| Reseller provider customer notices (licence active, activation delay) are sent directly without board approval                                                                                        | Fixed code-rendered text, only to the customer's e-mail on file, triggered only by code (activation, SLA breach once per order), no marketing; only with `OT_RC_ENABLED=true`                                                                                                                                                                                              |
+| Reseller provider response formats are unverified; the balance read carries the API key in its URL (as documented by the reseller provider)                                                           | Verify with a first call from the allow-listed IP before enabling; the forward proxy tunnels HTTPS (CONNECT) and must not log request lines (docs/reseller-provider-balance.md §9a, §10)                                                                                                                                                                                   |
 | Finance release token is a static bearer secret                                                                                                                                                       | Rotate via config; endpoint rate-limited and limited to what the real balance and caps allow                                                                                                                                                                                                                                                                               |

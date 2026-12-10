@@ -6,26 +6,27 @@ import {
   type RcOrderResult,
   RcUnavailableError,
   type RcWorkspaceOrderRequest,
-  type ResellerClubClient,
-} from '../../ports/resellerclub.js';
+  type ResellerProviderClient,
+} from '../../ports/reseller-provider.js';
 
 /**
- * ResellerClub HTTP API adapter (`https://httpapi.com` by default). Used only with OT_RC_ENABLED=true and
- * credentials set. Calls must leave from the IP allow-listed at RC: with `proxyUrl` (OT_RC_PROXY_URL) every
- * request of THIS adapter goes through an HTTP(S) forward proxy via its own undici `ProxyAgent` dispatcher —
- * never a global dispatcher or HTTP(S)_PROXY, so no other outbound call of the app uses the proxy. With
- * `requireProxy` (production) and no proxy, nothing is sent: calls fail closed with `rc_proxy_not_configured`.
+ * Reseller provider HTTP API adapter (`https://httpapi.com` by default). Used only with OT_RC_ENABLED=true and
+ * credentials set. Calls must leave from the IP allow-listed at the reseller provider: with `proxyUrl`
+ * (OT_RC_PROXY_URL) every request of THIS adapter goes through an HTTP(S) forward proxy via its own undici
+ * `ProxyAgent` dispatcher — never a global dispatcher or HTTP(S)_PROXY, so no other outbound call of the app
+ * uses the proxy. With `requireProxy` (production) and no proxy, nothing is sent: calls fail closed with
+ * `rc_proxy_not_configured`.
  *
- * Credentials: RC authenticates with `auth-userid` + `api-key` parameters (query string for the GET balance
- * read, which also needs `reseller-id`; form body for the POST order). Neither URLs, query strings nor
- * response bodies are ever logged or put in an error: logs carry an operation label, the HTTP status and a
- * reason code only.
+ * Credentials: the reseller provider authenticates with `auth-userid` + `api-key` parameters (query string
+ * for the GET balance read, which also needs `reseller-id`; form body for the POST order). Neither URLs,
+ * query strings nor response bodies are ever logged or put in an error: logs carry an operation label, the
+ * HTTP status and a reason code only.
  *
- * The balance shape was confirmed by a live read-only call (docs/resellerclub-balance.md §10):
+ * The balance shape was confirmed by a live read-only call (docs/reseller-provider-balance.md §10):
  * `{"sellingcurrencysymbol":"BOB","sellingcurrencybalance":123.45,"sellingcurrencylockedbalance":0.0}`.
  * Anything unexpected fails closed.
  */
-export interface HttpResellerClubOptions {
+export interface HttpResellerProviderOptions {
   baseUrl: string;
   authUserId: string;
   apiKey: string;
@@ -62,7 +63,10 @@ export function createRcProxyAgent(proxyUrl: string): ProxyAgent {
   });
 }
 
-/** An RC decimal (JSON number or string, ≤ 6 decimals) as an exact integer of 1e-6 units; null if invalid. */
+/**
+ * A reseller provider decimal (JSON number or string, ≤ 6 decimals) as an exact integer of 1e-6 units; null
+ * if invalid.
+ */
 export function rcDecimalToMicros(v: unknown): bigint | null {
   const s =
     typeof v === 'number' ? (Number.isFinite(v) ? v.toFixed(6) : '') : typeof v === 'string' ? v.trim() : '';
@@ -72,7 +76,7 @@ export function rcDecimalToMicros(v: unknown): bigint | null {
   return m[1] === '-' ? -micros : micros;
 }
 
-/** RC decimal amounts truncated to the minor unit (balances are never overstated). */
+/** Reseller provider decimal amounts truncated to the minor unit (balances are never overstated). */
 export function rcDecimalToMinorFloor(v: unknown): number | null {
   const micros = rcDecimalToMicros(v);
   if (micros === null) return null;
@@ -108,9 +112,9 @@ export function parseRcBalance(body: unknown): RcBalance {
 const AUTO_RENEW_KEYS = ['autorenew', 'auto-renew', 'isautorenew', 'auto_renew'];
 
 /**
- * Auto-renew state in an RC response, if present (any of the known spellings, case-insensitive):
- * true/"true"/"yes"/"on"/1 → true; false/"false"/"no"/"off"/0 → false; anything else present → true
- * (unverifiable is treated as ON: the anomaly path); absent → undefined.
+ * Auto-renew state in a reseller provider response, if present (any of the known spellings,
+ * case-insensitive): true/"true"/"yes"/"on"/1 → true; false/"false"/"no"/"off"/0 → false; anything else
+ * present → true (unverifiable is treated as ON: the anomaly path); absent → undefined.
  */
 export function rcAutoRenewOf(o: Record<string, unknown>): boolean | undefined {
   for (const [k, v] of Object.entries(o)) {
@@ -122,7 +126,7 @@ export function rcAutoRenewOf(o: Record<string, unknown>): boolean | undefined {
   return undefined;
 }
 
-/** Result of `POST /api/gapps/{region}/add.json`: an entity/order id, or an RC error object. */
+/** Result of `POST /api/gapps/{region}/add.json`: an entity/order id, or a reseller provider error object. */
 export function parseRcAddOrder(body: unknown): RcOrderResult {
   if (!body || typeof body !== 'object' || Array.isArray(body))
     return { ok: false, reason: 'rc_unavailable' };
@@ -144,10 +148,10 @@ export function parseRcAddOrder(body: unknown): RcOrderResult {
   };
 }
 
-export class HttpResellerClubClient implements ResellerClubClient {
+export class HttpResellerProviderClient implements ResellerProviderClient {
   private readonly base: string;
   private readonly dispatcher: Dispatcher | null;
-  constructor(private readonly opts: HttpResellerClubOptions) {
+  constructor(private readonly opts: HttpResellerProviderOptions) {
     this.base = opts.baseUrl.replace(/\/+$/, '');
     this.dispatcher = opts.proxyUrl ? createRcProxyAgent(opts.proxyUrl) : null;
   }
@@ -197,9 +201,9 @@ export class HttpResellerClubClient implements ResellerClubClient {
       const body = (await res.json().catch(() => null)) as unknown;
       return { status: res.status, body };
     } catch (err) {
-      // Deliberately not the error object or message: fetch/proxy errors can echo the request URL (RC
-      // credentials) or the proxy address.
-      this.opts.logger.warn('resellerclub request failed', {
+      // Deliberately not the error object or message: fetch/proxy errors can echo the request URL (reseller
+      // provider credentials) or the proxy address.
+      this.opts.logger.warn('reseller provider request failed', {
         op,
         errorName: err instanceof Error ? err.name : 'unknown',
       });
@@ -208,28 +212,29 @@ export class HttpResellerClubClient implements ResellerClubClient {
   }
 
   async getBalance(): Promise<RcBalance> {
-    // Documented by RC as GET with query parameters: this URL carries the credentials, so it is never
-    // logged here, and an egress proxy in front must tunnel HTTPS (CONNECT) without logging URLs.
+    // Documented by the reseller provider as GET with query parameters: this URL carries the credentials, so
+    // it is never logged here, and an egress proxy in front must tunnel HTTPS (CONNECT) without logging URLs.
     if (this.proxyMissing) throw new RcUnavailableError(RC_PROXY_NOT_CONFIGURED);
     const params = this.auth();
-    // Required by RC (confirmed live): the reseller's own id, same value as auth-userid by default.
+    // Required by the reseller provider (confirmed live): the reseller's own id, same value as auth-userid by
+    // default.
     params.set('reseller-id', this.opts.resellerId || this.opts.authUserId);
     const r = await this.call('balance', 'GET', '/api/billing/reseller-balance.json', params);
     if (!r) throw new RcUnavailableError('network');
     if (r.status < 200 || r.status >= 300) {
-      this.opts.logger.warn('resellerclub balance read failed', { op: 'balance', httpStatus: r.status });
+      this.opts.logger.warn('reseller provider balance read failed', { op: 'balance', httpStatus: r.status });
       throw new RcUnavailableError(`http_${r.status}`);
     }
     try {
       const b = parseRcBalance(r.body);
-      this.opts.logger.info('resellerclub balance read', {
+      this.opts.logger.info('reseller provider balance read', {
         op: 'balance',
         httpStatus: r.status,
         outcome: 'ok',
       });
       return b;
     } catch (e) {
-      this.opts.logger.warn('resellerclub balance unparseable', {
+      this.opts.logger.warn('reseller provider balance unparseable', {
         op: 'balance',
         httpStatus: r.status,
         outcome: e instanceof RcUnavailableError ? e.reason : 'unknown',
@@ -239,7 +244,7 @@ export class HttpResellerClubClient implements ResellerClubClient {
   }
 
   async addWorkspaceOrder(req: RcWorkspaceOrderRequest): Promise<RcOrderResult> {
-    // Definitive refusal: nothing was sent, so the order certainly does not exist at RC.
+    // Definitive refusal: nothing was sent, so the order certainly does not exist at the reseller provider.
     if (this.proxyMissing) return { ok: false, reason: RC_PROXY_NOT_CONFIGURED };
     const params = this.auth();
     params.set('domain-name', req.domain);
@@ -248,7 +253,8 @@ export class HttpResellerClubClient implements ResellerClubClient {
     params.set('customer-id', req.customerId);
     params.set('plan-id', req.planId);
     params.set('invoice-option', 'NoInvoice');
-    // RC auto-renews by default, drawing on the wallet before expiry: never let it (owner safety rule).
+    // The reseller provider auto-renews by default, drawing on the wallet before expiry: never let it (owner
+    // safety rule).
     params.set('auto-renew', 'false');
     const r = await this.call(
       'add_order',
@@ -256,11 +262,12 @@ export class HttpResellerClubClient implements ResellerClubClient {
       `/api/gapps/${encodeURIComponent(this.opts.region)}/add.json`,
       params,
     );
-    // No answer: the order may or may not exist at RC. Fail closed; humans check RC before any retry.
+    // No answer: the order may or may not exist at the reseller provider. Fail closed; humans check the
+    // reseller provider before any retry.
     if (!r) return { ok: false, reason: 'rc_unavailable' };
     const parsed = parseRcAddOrder(r.body);
     if (parsed.ok && (r.status < 200 || r.status >= 300)) return { ok: false, reason: 'rc_unavailable' };
-    this.opts.logger.info('resellerclub order call', {
+    this.opts.logger.info('reseller provider order call', {
       orderId: req.orderId,
       httpStatus: r.status,
       outcome: parsed.ok ? 'ok' : parsed.reason,

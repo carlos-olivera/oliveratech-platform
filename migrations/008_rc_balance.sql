@@ -1,9 +1,9 @@
 -- 008_rc_balance.sql — ADDITIVE ONLY (001–006 are frozen; 007 is reserved by another branch and this file
--- does not depend on it). Wholesaler (ResellerClub) balance gate: reservations, pending-balance orders,
--- SLA, alert throttling and an append-only RC ledger. Inert while OT_RC_ENABLED=false (no rows are
--- written). Re-runnable (IF NOT EXISTS / DROP … IF EXISTS / CREATE OR REPLACE).
--- Amounts are minor units of the RC ACCOUNT currency (OT_RC_ACCOUNT_CURRENCY, e.g. BOB), recorded per row in
--- `currency` as they were at the time (never restated).
+-- does not depend on it). Wholesaler (reseller provider) balance gate: reservations, pending-balance orders,
+-- SLA, alert throttling and an append-only reseller provider ledger. Inert while OT_RC_ENABLED=false (no rows
+-- are written). Re-runnable (IF NOT EXISTS / DROP … IF EXISTS / CREATE OR REPLACE).
+-- Amounts are minor units of the reseller provider ACCOUNT currency (OT_RC_ACCOUNT_CURRENCY, e.g. BOB),
+-- recorded per row in `currency` as they were at the time (never restated).
 
 -- ---------------------------------------------------------------- order state `awaiting_balance`
 -- Paid order waiting for the wholesaler balance (paid | data_confirmed → awaiting_balance → provisioning).
@@ -45,7 +45,7 @@ CREATE INDEX IF NOT EXISTS rc_order_gates_day_idx ON rc_order_gates (created_at)
 CREATE INDEX IF NOT EXISTS rc_order_gates_sla_idx ON rc_order_gates (sla_due_at)
   WHERE sla_breached_at IS NULL AND sla_due_at IS NOT NULL;
 
--- ---------------------------------------------------------------- reservations of the RC balance
+-- ---------------------------------------------- reservations of the reseller provider balance
 CREATE TABLE IF NOT EXISTS rc_reservations (
   id                text PRIMARY KEY,
   order_id          text NOT NULL UNIQUE REFERENCES orders(id),
@@ -64,8 +64,9 @@ CREATE TABLE IF NOT EXISTS rc_alert_state (
   last_sent_at  timestamptz NOT NULL
 );
 
--- ---------------------------------------------------------------- RC ledger (append-only, reconciliation)
--- Amounts in `currency` minor units. `detail` holds a reason code / source tag only (no PII, no RC payload).
+-- ---------------------------------------- reseller provider ledger (append-only, reconciliation)
+-- Amounts in `currency` minor units. `detail` holds a reason code / source tag only (no PII, no reseller
+-- provider payload).
 CREATE TABLE IF NOT EXISTS rc_ledger (
   id                        text PRIMARY KEY,
   -- Insertion order (entries of one activation share a timestamp).
@@ -83,7 +84,7 @@ CREATE TABLE IF NOT EXISTS rc_ledger (
   created_by                text NOT NULL,
   created_at                timestamptz NOT NULL
 );
--- Double-buy guard: the intent row is written BEFORE calling RC, at most once per order.
+-- Double-buy guard: the intent row is written BEFORE calling the reseller provider, at most once per order.
 CREATE UNIQUE INDEX IF NOT EXISTS rc_ledger_attempt_once_uidx ON rc_ledger (order_id) WHERE kind = 'rc_order_attempt';
 CREATE UNIQUE INDEX IF NOT EXISTS rc_ledger_debit_once_uidx ON rc_ledger (order_id) WHERE kind = 'rc_debit';
 CREATE INDEX IF NOT EXISTS rc_ledger_order_idx ON rc_ledger (order_id);

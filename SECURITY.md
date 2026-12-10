@@ -78,9 +78,9 @@ body with a timestamp tolerance and deduplicate by `X-OT-Delivery`. The finance 
 Bearer token is compared in constant time and the route is rate-limited per IP. The caps/FX admin endpoints
 `GET/POST /admin/rc/limits` and `GET/POST /admin/rc/fx-rate` exist only with `OT_RC_ENABLED=true` and their own
 `OT_RC_LIMITS_ADMIN_TOKEN` (never the release token, and vice versa); same constant-time check and per-IP rate
-limit before authentication, strict bodies, audited changes bounded by env ceilings. ResellerClub credentials are never
-logged (the RC balance read carries them in the query string: put only a CONNECT-tunnelling egress proxy in
-front). See [docs/resellerclub-balance.md](docs/resellerclub-balance.md).
+limit before authentication, strict bodies, audited changes bounded by env ceilings. Reseller provider credentials are never
+logged (the reseller provider balance read carries them in the query string: put only a CONNECT-tunnelling egress proxy in
+front). See [docs/reseller-provider-balance.md](docs/reseller-provider-balance.md).
 
 ## Customer portal ("Mi cuenta")
 
@@ -140,7 +140,7 @@ front). See [docs/resellerclub-balance.md](docs/resellerclub-balance.md).
 - **Agents:** per-role tool allow-lists, deny by default; the tool list itself is filtered per role; every
   call is re-authorized, rate-limited per agent and audited (no arguments or results stored).
 - **Humans:** privileged operations exist only in the board CLI behind the board credential, plus the
-  token-protected `/admin/rc/*` endpoints of the ResellerClub balance gate (only with `OT_RC_ENABLED=true`).
+  token-protected `/admin/rc/*` endpoints of the reseller provider balance gate (only with `OT_RC_ENABLED=true`).
 - **Database:** run the application with a role that has only `SELECT, INSERT` on `ledger_entries`, and
   run migrations with a separate role ([docs/deployment.md](docs/deployment.md)). The ledger also rejects
   `UPDATE`/`DELETE`/`TRUNCATE` with triggers.

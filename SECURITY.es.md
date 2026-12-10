@@ -83,9 +83,9 @@ tasa por IP. Los endpoints de administración de topes/tipo de cambio `GET/POST 
 `GET/POST /admin/rc/fx-rate` existen solo con `OT_RC_ENABLED=true` y su propio `OT_RC_LIMITS_ADMIN_TOKEN` (nunca
 el token de liberación, y viceversa); misma verificación en tiempo constante y límite de tasa por IP antes de la
 autenticación, cuerpos estrictos, cambios auditados y acotados por techos definidos en el entorno. Las
-credenciales de ResellerClub nunca se registran en logs (la lectura del saldo de RC las lleva en la query
+credenciales del proveedor reseller nunca se registran en logs (la lectura del saldo las lleva en la query
 string: pon delante solo un proxy de salida con túnel CONNECT). Consulta
-[docs/resellerclub-balance.es.md](docs/resellerclub-balance.es.md).
+[docs/reseller-provider-balance.es.md](docs/reseller-provider-balance.es.md).
 
 ## Portal de clientes ("Mi cuenta")
 
@@ -156,7 +156,7 @@ string: pon delante solo un proxy de salida con túnel CONNECT). Consulta
   herramientas se filtra por rol; cada llamada se vuelve a autorizar, tiene límite de tasa por agente y se
   audita (no se guardan argumentos ni resultados).
 - **Personas:** las operaciones privilegiadas existen solo en la CLI del directorio, detrás de la credencial del
-  directorio, más los endpoints `/admin/rc/*` protegidos por token de la compuerta de saldo de ResellerClub
+  directorio, más los endpoints `/admin/rc/*` protegidos por token de la compuerta de saldo del proveedor reseller
   (solo con `OT_RC_ENABLED=true`).
 - **Base de datos:** ejecuta la aplicación con un rol que solo tenga `SELECT, INSERT` sobre `ledger_entries`, y
   ejecuta las migraciones con un rol separado ([docs/deployment.es.md](docs/deployment.es.md)). El libro mayor

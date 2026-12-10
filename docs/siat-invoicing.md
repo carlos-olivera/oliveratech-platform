@@ -105,9 +105,9 @@ Result `{ status, jobId, taskId }`:
 (which goes to a human with `billing_identity_missing`) or, with invoicing off, the human task. The invoice is
 never skipped because data is missing.
 
-Integration with the wholesaler-balance flow ([resellerclub-balance.md](resellerclub-balance.md) §7): both gate
+Integration with the wholesaler-balance flow ([reseller-provider-balance.md](reseller-provider-balance.md) §7): both gate
 paths (reserved and pending-balance) rely on the single `enqueueInvoiceInTx` call in the payment transaction;
-activation, `awaiting_balance`, the finance release or a failed RC order never create or skip an invoice.
+activation, `awaiting_balance`, the finance release or a failed reseller provider order never create or skip an invoice.
 `services.invoicing.enqueueInvoice(orderId)` may be called at any time after the payment; it is idempotent and
 safe to call repeatedly or concurrently (unique `(charge, seq)` index; a lost race returns the winner's job). It
 does not wait for or depend on activation, and nothing else creates invoice jobs. Normally the job already exists

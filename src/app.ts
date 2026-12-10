@@ -36,14 +36,14 @@ import type {
   WebAgentSettings,
 } from './application/context.js';
 import { NoopLicenseActiveWhatsAppHook } from './adapters/invoicing/index.js';
-import { FakeResellerClubClient } from './adapters/resellerclub/fake-client.js';
-import { HttpFinanceWebhookSender } from './adapters/resellerclub/finance-webhook.js';
-import { HttpResellerClubClient } from './adapters/resellerclub/http-client.js';
-import { ResellerClubWorkspaceWholesaler } from './adapters/resellerclub/workspace-wholesaler.js';
+import { FakeResellerProviderClient } from './adapters/reseller-provider/fake-client.js';
+import { HttpFinanceWebhookSender } from './adapters/reseller-provider/finance-webhook.js';
+import { HttpResellerProviderClient } from './adapters/reseller-provider/http-client.js';
+import { ResellerProviderWorkspaceWholesaler } from './adapters/reseller-provider/workspace-wholesaler.js';
 import { parseOpeningWindow, weeklyCalendar } from './domain/business-calendar.js';
 import { amountToMinor } from './domain/rc-balance.js';
 import { parseRateMicros6 } from './domain/rc-limits.js';
-import type { ResellerClubClient } from './ports/resellerclub.js';
+import type { ResellerProviderClient } from './ports/reseller-provider.js';
 import { KbService } from './application/kb-service.js';
 import { createServices, type Services } from './application/services.js';
 import { analyticsMode, type Config, issuerConfigFromJson, productCodesFromJson } from './config/env.js';
@@ -76,16 +76,17 @@ export interface App {
 }
 
 /**
- * ResellerClub settings from validated config. Without credentials (non-production only — production
+ * Reseller provider settings from validated config. Without credentials (non-production only — production
  * config requires them) the in-memory fake client is used, with a warning: nothing is ever bought.
  */
 export function buildRcSettings(config: Config, logger: Logger, now: () => Date): RcSettings {
-  let client: ResellerClubClient;
+  let client: ResellerProviderClient;
   if (config.OT_RC_AUTH_USERID && config.OT_RC_API_KEY) {
-    // RC calls (and only those) go through the forward proxy with the fixed egress IP. Production without it
-    // boots, but every RC call fails closed (rc_proxy_not_configured) and raises an alert.
+    // Reseller provider calls (and only those) go through the forward proxy with the fixed egress IP.
+    // Production without it boots, but every reseller provider call fails closed (rc_proxy_not_configured)
+    // and raises an alert.
     const requireProxy = config.NODE_ENV === 'production';
-    client = new HttpResellerClubClient({
+    client = new HttpResellerProviderClient({
       baseUrl: config.OT_RC_API_BASE_URL,
       authUserId: config.OT_RC_AUTH_USERID,
       apiKey: config.OT_RC_API_KEY,
@@ -98,13 +99,15 @@ export function buildRcSettings(config: Config, logger: Logger, now: () => Date)
     if (!config.OT_RC_PROXY_URL)
       logger[requireProxy ? 'error' : 'warn'](
         requireProxy
-          ? 'OT_RC_PROXY_URL not set: ResellerClub calls are refused (rc_proxy_not_configured)'
-          : 'OT_RC_PROXY_URL not set: ResellerClub calls go direct (non-production only)',
+          ? 'OT_RC_PROXY_URL not set: reseller provider calls are refused (rc_proxy_not_configured)'
+          : 'OT_RC_PROXY_URL not set: reseller provider calls go direct (non-production only)',
         { errorCode: 'rc_proxy_not_configured' },
       );
   } else {
-    logger.warn('OT_RC_ENABLED without ResellerClub credentials: using the fake client (development only)');
-    client = new FakeResellerClubClient(0);
+    logger.warn(
+      'OT_RC_ENABLED without reseller provider credentials: using the fake client (development only)',
+    );
+    client = new FakeResellerProviderClient(0);
   }
   const costTable = config.OT_RC_COST_TABLE_JSON ?? {};
   const rate = (v: string) => {
@@ -122,8 +125,7 @@ export function buildRcSettings(config: Config, logger: Logger, now: () => Date)
     maxDayUsdMinor: amountToMinor(config.OT_RC_MAX_DAY_USD),
     ceilingOrderUsdMinor: amountToMinor(config.OT_RC_LIMITS_CEILING_ORDER_USD),
     ceilingDayUsdMinor: amountToMinor(config.OT_RC_LIMITS_CEILING_DAY_USD),
-    lowBalanceMinor:
-      config.OT_RC_LOW_BALANCE !== undefined ? amountToMinor(Number(config.OT_RC_LOW_BALANCE)) : null,
+    lowBalanceMinor: amountToMinor(Number(config.OT_RC_LOW_BALANCE)),
     lowBalanceAlertIntervalMs: 12 * 3_600_000,
     fx: {
       fallbackRateMicros: rate(config.OT_RC_FX_USD_BOB_FALLBACK),
@@ -207,7 +209,7 @@ export async function buildApp(config: Config, opts: { logger?: Logger } = {}): 
     toleranceSeconds: config.KAIA_PAY_WEBHOOK_TOLERANCE_SECONDS,
   });
 
-  // Wholesaler (ResellerClub) balance gate: wired only with OT_RC_ENABLED=true (inert otherwise).
+  // Wholesaler (reseller provider) balance gate: wired only with OT_RC_ENABLED=true (inert otherwise).
   const rc = config.OT_RC_ENABLED ? buildRcSettings(config, logger, () => clock.now()) : null;
 
   const dns = config.DNS_RESOLVER === 'offline' ? new OfflineDevDnsResolver() : await createNodeDnsResolver();
@@ -216,7 +218,7 @@ export async function buildApp(config: Config, opts: { logger?: Logger } = {}): 
       createWorkspacePlugin({
         dns,
         wholesaler: rc
-          ? new ResellerClubWorkspaceWholesaler({
+          ? new ResellerProviderWorkspaceWholesaler({
               client: rc.client,
               customerId: config.OT_RC_CUSTOMER_ID ?? '',
               planMap: config.OT_RC_PLAN_MAP_JSON ?? {},

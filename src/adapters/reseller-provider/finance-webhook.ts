@@ -7,7 +7,7 @@ import {
   financeSignatureHeader,
 } from '../../domain/rc-balance.js';
 import type { Logger } from '../../observability/logger.js';
-import type { FinanceWebhookSender } from '../../ports/resellerclub.js';
+import type { FinanceWebhookSender } from '../../ports/reseller-provider.js';
 
 /**
  * POSTs signed JSON to the finance agent (OT_GROKBOT_FINANCE_WEBHOOK_URL). Signature:

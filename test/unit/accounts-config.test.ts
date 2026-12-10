@@ -65,11 +65,11 @@ describe('account configuration (fail fast, no default secrets)', () => {
 
   it('the portal must have its own origin (never the public website or a widget origin)', () => {
     const base = { ACCOUNT_PORTAL_ENABLED: 'true', AUTH_CODE_PEPPER: PEPPER, AUTH_OTP_DIRECT_SEND: 'false' };
-    expect(() => loadConfig({ ...base, ACCOUNT_PORTAL_ORIGIN: 'https://www.oliveratech.com' })).toThrow(
+    expect(() => loadConfig({ ...base, ACCOUNT_PORTAL_ORIGIN: 'https://www.example.com' })).toThrow(
       /own origin/,
     );
     expect(() =>
-      loadConfig({ ...base, ACCOUNT_PORTAL_ORIGIN: 'https://preview-1.oliveratech.pages.dev' }),
+      loadConfig({ ...base, ACCOUNT_PORTAL_ORIGIN: 'https://preview-1.example.pages.dev' }),
     ).toThrow(/own origin/);
     expect(
       loadConfig({ ...base, ACCOUNT_PORTAL_ORIGIN: 'https://cuenta.example.bo' }).ACCOUNT_PORTAL_ORIGIN,

@@ -3,22 +3,22 @@ import {
   type RcOrderResult,
   RcUnavailableError,
   type RcWorkspaceOrderRequest,
-  type ResellerClubClient,
-} from '../../ports/resellerclub.js';
+  type ResellerProviderClient,
+} from '../../ports/reseller-provider.js';
 
 /**
- * In-memory ResellerClub for tests and development: settable balance (account-currency minor units,
+ * In-memory reseller provider for tests and development: settable balance (account-currency minor units,
  * BOB by default), debits on order, idempotent by our order id (a repeated call returns the first result
  * and debits nothing).
  */
-export class FakeResellerClubClient implements ResellerClubClient {
+export class FakeResellerProviderClient implements ResellerProviderClient {
   readonly calls: RcWorkspaceOrderRequest[] = [];
   balanceReads = 0;
-  /** Balance reads throw (RC unreachable). */
+  /** Balance reads throw (reseller provider unreachable). */
   unavailable = false;
   /** Orders are refused with this reason (balance untouched). */
   failOrdersWith: string | null = null;
-  /** Currency RC reports with the balance (`sellingcurrencysymbol`). */
+  /** Currency the reseller provider reports with the balance (`sellingcurrencysymbol`). */
   currency = 'BOB';
   /** Auto-renew state reported with each new order (undefined = not reported). */
   reportAutoRenew: boolean | undefined = undefined;
@@ -27,7 +27,7 @@ export class FakeResellerClubClient implements ResellerClubClient {
 
   constructor(
     private balanceMinor = 0,
-    /** What RC debits for an order (account-currency minor units). Default: nothing. */
+    /** What the reseller provider debits for an order (account-currency minor units). Default: nothing. */
     private readonly debitFor: (req: RcWorkspaceOrderRequest) => number = () => 0,
   ) {}
 

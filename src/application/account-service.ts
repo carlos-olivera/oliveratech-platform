@@ -660,7 +660,7 @@ export class AccountService {
   /**
    * Opens an `account_change` case and a board task; nothing changes automatically. `erasure` (close the
    * account and delete the data) cancels nothing either: the human first cancels the service at the
-   * vendor (ResellerClub), marks the subscriptions cancelled and then runs `erase-subject`. An already
+   * vendor (reseller provider), marks the subscriptions cancelled and then runs `erase-subject`. An already
    * open erasure case of the customer is reused.
    */
   async requestChange(input: {
@@ -734,7 +734,7 @@ export class AccountService {
         (s) => s.status !== 'cancelled',
       );
       const vendorRefs = vendorOrderRefs(subs);
-      refs.action = 'cancel_at_vendor_resellerclub_then_subscription_cancel_then_erase_subject';
+      refs.action = 'cancel_at_vendor_reseller_provider_then_subscription_cancel_then_erase_subject';
       if (subs.length) refs.subscriptionIds = subs.map((s) => s.id).join(',');
       if (vendorRefs.length) refs.vendorOrderRefs = vendorRefs.join(',');
     }
@@ -973,7 +973,7 @@ export class AccountService {
   }
 
   /**
-   * Board: records that a human already cancelled the subscription at the vendor (ResellerClub). Only the
+   * Board: records that a human already cancelled the subscription at the vendor (reseller provider). Only the
    * platform status changes (`cancelled`); there is no vendor API call. Needed before `erase-subject`.
    */
   async cancelSubscription(subscriptionId: string, boardActor: string) {
@@ -999,7 +999,7 @@ export class AccountService {
   }
 }
 
-/** Distinct vendor (ResellerClub) order references of the subscriptions. */
+/** Distinct vendor (reseller provider) order references of the subscriptions. */
 export function vendorOrderRefs(subs: Subscription[]): string[] {
   return [...new Set(subs.map((s) => s.vendorOrderRef).filter((r): r is string => !!r))];
 }

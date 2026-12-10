@@ -12,10 +12,11 @@ import {
 import { TEST_BOB_PRICES } from '../helpers/invoicing.js';
 
 /**
- * ResellerClub balance gate × SIAT invoicing (docs/resellerclub-balance.md §7): the tax invoice is enqueued in
+ * Reseller provider balance gate × SIAT invoicing (docs/reseller-provider-balance.md §7): the tax invoice is enqueued in
  * the payment transaction, once per charge, in both gate paths (reserved → activation, pending_balance →
  * awaiting_balance), never at activation; "sin factura" enqueues nothing and the gate flow is unchanged.
- * Fixture figures are fictitious (see rc-balance.test.ts): the default quote requires Bs 25.20 at RC.
+ * Fixture figures are fictitious (see rc-balance.test.ts): the default quote requires Bs 25.20 at the
+ * reseller provider.
  */
 
 const SIN_FACTURA = { invoice_requested: false } as const;
@@ -86,7 +87,7 @@ const awaitingMails = (h: Harness) => h.email.sent.filter((m) => m.tag === 'rc_a
 const awaitingHooks = (h: Harness) =>
   (h.financeWebhook?.sent ?? []).filter((d) => d.event === 'rc.order.awaiting_balance');
 
-describe('RC gate × SIAT invoicing: one invoice job at payment, both paths', () => {
+describe('Reseller provider gate × SIAT invoicing: one invoice job at payment, both paths', () => {
   it('reserved (fits): one invoice job at payment, automatic activation, request sent by the worker', async () => {
     const h = await H(100_00);
     const o = await chargedOrder(h);
@@ -220,7 +221,7 @@ async function pendingQuote(h: Harness) {
   return { orderId, quoteId, data: q.data };
 }
 
-describe('RC pending-balance notice × invoice choice (billing identity first, then notice, then QR)', () => {
+describe('Reseller provider pending-balance notice × invoice choice (billing identity first, then notice, then QR)', () => {
   for (const [label, at, eta] of [
     ['business hours', null, ETA_HOURS],
     ['outside business hours', '2026-03-15T15:00:00.000Z', ETA_NEXT_DAY], // Sunday 11:00 La Paz

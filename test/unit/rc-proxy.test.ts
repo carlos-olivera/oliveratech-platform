@@ -5,16 +5,16 @@ import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getGlobalDispatcher, ProxyAgent } from 'undici';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { HttpFinanceWebhookSender } from '../../src/adapters/resellerclub/finance-webhook.js';
+import { HttpFinanceWebhookSender } from '../../src/adapters/reseller-provider/finance-webhook.js';
 import {
-  HttpResellerClubClient,
+  HttpResellerProviderClient,
   RC_PROXY_NOT_CONFIGURED,
-} from '../../src/adapters/resellerclub/http-client.js';
+} from '../../src/adapters/reseller-provider/http-client.js';
 import { buildApp, buildRcSettings } from '../../src/app.js';
 import { loadConfig } from '../../src/config/env.js';
 import { createLogger, redact, redactString } from '../../src/observability/logger.js';
-import { RcUnavailableError } from '../../src/ports/resellerclub.js';
-import { createHarness, payQuote } from '../helpers/harness.js';
+import { RcUnavailableError } from '../../src/ports/reseller-provider.js';
+import { createHarness, payQuote, TEST_RC_POLICY_ENV } from '../helpers/harness.js';
 
 /** Fixture credentials — not real secrets of any system. */
 const RC_KEY = 'rc-api-key-fixture-not-real-000';
@@ -31,8 +31,9 @@ const listen = (s: Server) =>
 const close = (s: Server) => new Promise<void>((r) => s.close(() => r()));
 
 /**
- * Local stand-ins: an "RC" origin answering the balance endpoint, and a forward proxy (CONNECT tunnel or
- * absolute-form request) that records what it was asked to carry and the Proxy-Authorization it got.
+ * Local stand-ins: a "reseller provider" origin answering the balance endpoint, and a forward proxy (CONNECT
+ * tunnel or absolute-form request) that records what it was asked to carry and the Proxy-Authorization it
+ * got.
  */
 let rcPort = 0;
 let proxyPort = 0;
@@ -87,8 +88,8 @@ afterAll(async () => {
 });
 
 const proxyUrl = () => `http://${PROXY_USER}:${PROXY_PASS}@127.0.0.1:${proxyPort}`;
-const client = (o: Partial<ConstructorParameters<typeof HttpResellerClubClient>[0]> = {}) =>
-  new HttpResellerClubClient({
+const client = (o: Partial<ConstructorParameters<typeof HttpResellerProviderClient>[0]> = {}) =>
+  new HttpResellerProviderClient({
     baseUrl: `http://127.0.0.1:${rcPort}`,
     authUserId: '123456',
     apiKey: RC_KEY,
@@ -97,8 +98,8 @@ const client = (o: Partial<ConstructorParameters<typeof HttpResellerClubClient>[
     ...o,
   });
 
-describe('ResellerClub forward proxy (OT_RC_PROXY_URL)', () => {
-  it('routes the RC adapter through the proxy with Basic proxy credentials', async () => {
+describe('Reseller provider forward proxy (OT_RC_PROXY_URL)', () => {
+  it('routes the reseller provider adapter through the proxy with Basic proxy credentials', async () => {
     proxied.length = 0;
     rcHits.length = 0;
     const { lines, logger } = recordingLogger();
@@ -171,7 +172,7 @@ describe('ResellerClub forward proxy (OT_RC_PROXY_URL)', () => {
     expect(inits[0]).not.toHaveProperty('dispatcher');
   });
 
-  it('only the RC adapter references undici / a dispatcher; nobody sets a global dispatcher', () => {
+  it('only the reseller provider adapter references undici / a dispatcher; nobody sets a global dispatcher', () => {
     const root = fileURLToPath(new URL('../../src/', import.meta.url));
     const walk = (d: string): string[] =>
       readdirSync(d).flatMap((n) => {
@@ -181,7 +182,7 @@ describe('ResellerClub forward proxy (OT_RC_PROXY_URL)', () => {
     const users = walk(root)
       .filter((f) => /from 'undici'|ProxyAgent|dispatcher/.test(readFileSync(f, 'utf8')))
       .map((f) => relative(root, f));
-    expect(users).toEqual([join('adapters', 'resellerclub', 'http-client.ts')]);
+    expect(users).toEqual([join('adapters', 'reseller-provider', 'http-client.ts')]);
     for (const f of walk(root))
       expect(readFileSync(f, 'utf8')).not.toMatch(/setGlobalDispatcher|HTTPS?_PROXY/);
   });
@@ -251,9 +252,9 @@ describe('ResellerClub forward proxy (OT_RC_PROXY_URL)', () => {
       err = e;
     }
     expect(err).toBeInstanceOf(RcUnavailableError);
-    expect((err as Error).message).toBe('ResellerClub unavailable: network');
+    expect((err as Error).message).toBe('Reseller provider unavailable: network');
     const all = lines.join('\n');
-    expect(all).toContain('resellerclub request failed');
+    expect(all).toContain('reseller provider request failed');
     expect(all).not.toContain(PROXY_PASS);
     expect(all).not.toContain(PROXY_USER);
   });
@@ -282,6 +283,7 @@ describe('ResellerClub forward proxy (OT_RC_PROXY_URL)', () => {
       KAIA_PAY_API_KEY: 'pbk_test_REPLACE_ME_FIXTURE',
       KAIA_PAY_WEBHOOK_SECRET: 'whsec_REPLACE_ME_FIXTURE',
       PRICE_SOURCE: 'db',
+      ...TEST_RC_POLICY_ENV,
       OT_RC_ENABLED: 'true',
       OT_RC_AUTH_USERID: '123456',
       OT_RC_API_KEY: RC_KEY,
@@ -291,7 +293,7 @@ describe('ResellerClub forward proxy (OT_RC_PROXY_URL)', () => {
     // Production boots without the proxy (the rest of the platform keeps running) …
     const { lines, logger } = recordingLogger();
     const s = buildRcSettings(loadConfig(prod), logger, () => new Date());
-    expect((s.client as HttpResellerClubClient).proxyMissing).toBe(true);
+    expect((s.client as HttpResellerProviderClient).proxyMissing).toBe(true);
     expect(lines.join('\n')).toContain('rc_proxy_not_configured');
     // … and with it, the client uses the proxy; the URL is never logged.
     const withProxy = recordingLogger();
@@ -300,20 +302,20 @@ describe('ResellerClub forward proxy (OT_RC_PROXY_URL)', () => {
       withProxy.logger,
       () => new Date(),
     );
-    expect((s2.client as HttpResellerClubClient).usesProxy).toBe(true);
+    expect((s2.client as HttpResellerProviderClient).usesProxy).toBe(true);
     expect(withProxy.lines.join('\n')).not.toMatch(new RegExp(`${PROXY_PASS}|${PROXY_USER}`));
   });
 });
 
-describe('RC gate with the proxy missing in production (fail closed + alert)', () => {
-  it('quotes go pending_balance, paid orders wait, no RC request; one alert (e-mail, webhook, board task) per window', async () => {
+describe('Reseller provider gate with the proxy missing in production (fail closed + alert)', () => {
+  it('quotes go pending_balance, paid orders wait, no reseller provider request; one alert (e-mail, webhook, board task) per window', async () => {
     let calls = 0;
     const spy = (async () => {
       calls++;
       return new Response('{}');
     }) as typeof fetch;
     const { lines, logger } = recordingLogger();
-    const port = new HttpResellerClubClient({
+    const port = new HttpResellerProviderClient({
       baseUrl: 'https://httpapi.com',
       authUserId: '123456',
       apiKey: RC_KEY,

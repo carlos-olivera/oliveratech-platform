@@ -13,8 +13,8 @@ import { createHarness, type Harness } from '../helpers/harness.js';
 
 const API_KEY = 'phc_REPLACE_ME_FIXTURE';
 const HOST = 'https://eu.i.posthog.example.test';
-const ORIGIN = 'https://oliveratech.com';
-const WWW = 'https://www.oliveratech.com';
+const ORIGIN = 'https://example.com';
+const WWW = 'https://www.example.com';
 const DID = 'anon-k3j9x0q2m7p1';
 
 interface Captured {
@@ -172,9 +172,9 @@ describe('analytics relay: rejections forward nothing', () => {
       const ok = { event: 'page_view', distinct_id: DID };
       for (const origin of [
         'https://evil.example',
-        'https://oliveratech.com.evil.example',
-        'https://preview-1.oliveratech.pages.dev',
-        'http://oliveratech.com',
+        'https://example.com.evil.example',
+        'https://preview-1.example.pages.dev',
+        'http://example.com',
         'null',
       ]) {
         const res = await send(url, ok, { origin });
@@ -324,7 +324,7 @@ describe('analytics relay: privacy of the forwarded payload', () => {
           origin: ORIGIN,
           'x-forwarded-for': '203.0.113.9',
           'user-agent': 'FixtureBrowser/1.0',
-          referer: 'https://oliveratech.com/planes?ref=fixture',
+          referer: 'https://example.com/planes?ref=fixture',
           cookie: 'ot_sid=fixture-cookie',
         },
       );
@@ -421,7 +421,7 @@ describe('analytics relay configuration', () => {
   it('has safe defaults', () => {
     const c = loadConfig({});
     expect(c.ANALYTICS_RELAY_ENABLED).toBe(true);
-    expect(c.ANALYTICS_RELAY_ORIGINS).toEqual(['https://oliveratech.com', 'https://www.oliveratech.com']);
+    expect(c.ANALYTICS_RELAY_ORIGINS).toEqual(['https://example.com', 'https://www.example.com']);
     expect(c.ANALYTICS_RELAY_RATE_PER_MINUTE).toBe(120);
     expect(c.ANALYTICS_RELAY_MAX_BODY_BYTES).toBe(4096);
   });
@@ -429,23 +429,18 @@ describe('analytics relay configuration', () => {
   it('can be switched off and tuned', () => {
     const c = loadConfig({
       ANALYTICS_RELAY_ENABLED: 'false',
-      ANALYTICS_RELAY_ORIGINS: 'https://oliveratech.com, https://staging.oliveratech.com',
+      ANALYTICS_RELAY_ORIGINS: 'https://example.com, https://staging.example.com',
       ANALYTICS_RELAY_RATE_PER_MINUTE: '10',
       ANALYTICS_RELAY_MAX_BODY_BYTES: '1024',
     });
     expect(c.ANALYTICS_RELAY_ENABLED).toBe(false);
-    expect(c.ANALYTICS_RELAY_ORIGINS).toEqual(['https://oliveratech.com', 'https://staging.oliveratech.com']);
+    expect(c.ANALYTICS_RELAY_ORIGINS).toEqual(['https://example.com', 'https://staging.example.com']);
     expect(c.ANALYTICS_RELAY_RATE_PER_MINUTE).toBe(10);
     expect(c.ANALYTICS_RELAY_MAX_BODY_BYTES).toBe(1024);
   });
 
   it('rejects non-https or non-bare origins and out-of-range limits', () => {
-    for (const origins of [
-      'http://oliveratech.com',
-      'https://oliveratech.com/',
-      'https://oliveratech.com/x',
-      '*',
-    ])
+    for (const origins of ['http://example.com', 'https://example.com/', 'https://example.com/x', '*'])
       expect(() => loadConfig({ ANALYTICS_RELAY_ORIGINS: origins })).toThrow(/ANALYTICS_RELAY_ORIGINS/);
     expect(() => loadConfig({ ANALYTICS_RELAY_RATE_PER_MINUTE: '0' })).toThrow(
       /ANALYTICS_RELAY_RATE_PER_MINUTE/,

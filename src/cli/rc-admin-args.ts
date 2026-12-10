@@ -35,7 +35,7 @@ const str = (m: Map<string, string | true>, k: string): string | undefined => {
 export const LIMITS_USAGE =
   'pnpm rc:limits get | set [--order USD] [--day USD] --reason "…" --requested-by "…" [--until ISO] [--dry-run] [--request-id ID]';
 export const FX_USAGE =
-  'pnpm rc:fx get | set --rate 12.05 --source-url https://… --rate-date YYYY-MM-DD --reason "…" --requested-by "…" [--pair USD/BOB] [--force] [--dry-run] [--request-id ID]';
+  'pnpm rc:fx get | set --rate 10.00 --source-url https://… --rate-date YYYY-MM-DD --reason "…" --requested-by "…" [--pair USD/BOB] [--force] [--dry-run] [--request-id ID]';
 
 export function limitsSetInput(args: readonly string[]): SetLimitsInput {
   const m = parseFlags(args, [

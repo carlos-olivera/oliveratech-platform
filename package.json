@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "description": "Agentic core for a small digital-reseller business: CRM + MCP server + deterministic money path + versioned knowledge base.",
   "license": "MIT",
-  "author": "Carlos Olivera Terrazas",
+  "author": "Olivera Tech",
   "repository": "github:carlos-olivera/oliveratech-platform",
   "type": "module",
   "engines": {
