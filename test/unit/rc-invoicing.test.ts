@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { InvoicingSettings } from '../../src/application/context.js';
+import { quotePage } from '../../src/http/portal-views.js';
 import {
   createHarness,
   type Harness,
@@ -182,5 +183,190 @@ describe('RC gate × SIAT invoicing: one invoice job at payment, both paths', ()
       expect(await invoiceTrail(h, o.quoteId)).toEqual({ jobs: 0, tasks: 1 });
       expect(h.invoicer.submissions).toHaveLength(0);
     }
+  });
+});
+
+const ETA_HOURS = 'Tu licencia se activa dentro de las 2 horas hábiles siguientes al pago';
+const ETA_NEXT_DAY = 'Tu licencia se activa el próximo día hábil antes de las 10:00';
+const notice = (eta: string, withInvoice: boolean) =>
+  `${eta} (lunes a viernes y sábados hasta las 16:00). ` +
+  (withInvoice
+    ? 'Tu factura está siendo emitida, te llega por correo apenas la emita nuestro proveedor. '
+    : '') +
+  '¿Querés continuar?';
+
+/** Pending-balance quote with the terms accepted; billing identity not recorded yet. */
+async function pendingQuote(h: Harness) {
+  const lead = await h.call('sales', 'upsert_lead', {
+    channel: 'email',
+    handle: `cliente+ntc${++seq}@example.com`,
+  });
+  const q = await h.call('sales', 'create_quote', {
+    lead_id: lead.data.lead_id,
+    product_type: 'workspace',
+    sku: 'ws-starter',
+    quantity: 2,
+    term_months: 12,
+    facts: { domain: 'example-customer.test' },
+  });
+  if (!q.ok) throw new Error(JSON.stringify(q.error));
+  const orderId = q.data.order_id as string;
+  const quoteId = q.data.quote.quote_id as string;
+  await h.call('sales', 'accept_quote_terms', {
+    order_id: orderId,
+    quote_id: quoteId,
+    accepted_policies: q.data.quote.policies_to_disclose,
+  });
+  return { orderId, quoteId, data: q.data };
+}
+
+describe('RC pending-balance notice × invoice choice (billing identity first, then notice, then QR)', () => {
+  for (const [label, at, eta] of [
+    ['business hours', null, ETA_HOURS],
+    ['outside business hours', '2026-03-15T15:00:00.000Z', ETA_NEXT_DAY], // Sunday 11:00 La Paz
+  ] as const) {
+    for (const [choice, billing, withInvoice] of [
+      ['NIT + razón social', NIT_BUYER, true],
+      ['"sin factura"', SIN_FACTURA, false],
+    ] as const) {
+      it(`${label}, ${choice}: exact notice from set_billing_details to the accepted text and the QR`, async () => {
+        const h = await H(50);
+        if (at) h.clock.set(at);
+        const q = await pendingQuote(h);
+        expect(q.data.fulfillment_mode).toBe('pending_balance');
+        // The identity is required and not recorded yet: the wording is not known.
+        expect(q.data.activation_notice).toBeNull();
+        expect(q.data.next_step).toMatch(/set_billing_details/);
+        const early = await h.call('sales', 'accept_activation_notice', {
+          order_id: q.orderId,
+          quote_id: q.quoteId,
+          accepted: true,
+        });
+        expect(early.error.code).toBe('datos_facturacion_faltantes');
+        expect((await h.repos.rc.getGate(q.orderId))?.noticeAcceptedAt).toBeNull();
+
+        const b = await h.call('sales', 'set_billing_details', { order_id: q.orderId, ...billing });
+        expect(b.ok).toBe(true);
+        expect(b.data.activation_notice).toBe(notice(eta, withInvoice));
+        expect(b.data.next_step).toMatch(/accept_activation_notice/);
+        const acc = await h.call('sales', 'accept_activation_notice', {
+          order_id: q.orderId,
+          quote_id: q.quoteId,
+          accepted: true,
+        });
+        expect(acc.data.activation_notice).toBe(notice(eta, withInvoice));
+        expect((await h.call('sales', 'issue_charge', { quote_id: q.quoteId })).ok).toBe(true);
+        const status = await h.call('sales', 'get_order_status', { order_id: q.orderId });
+        expect(status.data.fulfillment).toMatchObject({
+          activation_notice: notice(eta, withInvoice),
+          activation_notice_accepted: true,
+        });
+      });
+    }
+  }
+
+  it('changing the invoice choice after the acceptance changes the wording: the customer accepts again', async () => {
+    const h = await H(50);
+    const q = await pendingQuote(h);
+    await h.call('sales', 'set_billing_details', { order_id: q.orderId, ...NIT_BUYER });
+    const args = { order_id: q.orderId, quote_id: q.quoteId, accepted: true };
+    expect((await h.call('sales', 'accept_activation_notice', args)).ok).toBe(true);
+
+    // Same choice again: same wording, the acceptance stays.
+    const same = await h.call('sales', 'set_billing_details', { order_id: q.orderId, ...NIT_BUYER });
+    expect(same.data.activation_notice).toBe(notice(ETA_HOURS, true));
+    expect((await h.repos.rc.getGate(q.orderId))?.noticeAcceptedAt).not.toBeNull();
+
+    const b = await h.call('sales', 'set_billing_details', { order_id: q.orderId, ...SIN_FACTURA });
+    expect(b.data.activation_notice).toBe(notice(ETA_HOURS, false));
+    expect(b.data.next_step).toMatch(/accept_activation_notice/);
+    expect((await h.repos.rc.getGate(q.orderId))?.noticeAcceptedAt).toBeNull();
+    expect((await h.call('sales', 'issue_charge', { quote_id: q.quoteId })).error.code).toBe(
+      'balance_notice_not_accepted',
+    );
+    expect((await h.call('sales', 'accept_activation_notice', args)).data.activation_notice).toBe(
+      notice(ETA_HOURS, false),
+    );
+    expect((await h.call('sales', 'issue_charge', { quote_id: q.quoteId })).ok).toBe(true);
+  });
+
+  it('"Mi cuenta": both wordings rendered; a "sin factura" form re-shows the notice before accepting it', async () => {
+    const h = await H(100_00);
+    const first = await chargedOrder(h);
+    await pay(h, first.quoteId);
+    const order = await h.repos.orders.get(first.orderId);
+    const customer = await h.repos.customers.getByLead(order!.leadId);
+    h.rcClient?.setBalance(0);
+    const q = await h.call('sales', 'create_quote', {
+      lead_id: order!.leadId,
+      product_type: 'workspace',
+      sku: 'ws-starter',
+      quantity: 2,
+      term_months: 12,
+      facts: { domain: 'example-customer.test' },
+    });
+    expect(q.data.fulfillment_mode).toBe('pending_balance');
+    const quoteId = q.data.quote.quote_id as string;
+    const render = async () => {
+      const v = await h.services.accounts.quoteView(customer!.id, quoteId);
+      return {
+        v,
+        page: quotePage({
+          csrf: 'csrf-fixture',
+          quoteId: v.quote.id,
+          plan: v.plan,
+          domain: 'example-customer.test',
+          quantity: v.quote.quantity,
+          termMonths: v.quote.termMonths,
+          display: v.display,
+          validUntil: v.quote.validUntil,
+          expired: v.expired,
+          orderState: v.order.state,
+          held: false,
+          termsAccepted: v.termsAccepted,
+          billing: v.billing,
+          policies: v.policies.map((p) => ({
+            title: p.title,
+            version: p.ref.version,
+            content: p.content,
+            current: p.current,
+          })),
+          activationNotice: v.activationNotice,
+          charge: null,
+        }),
+      };
+    };
+    // Nothing recorded for this order yet: the invoice is still owed → the invoice sentence.
+    let r = await render();
+    expect(r.v.activationNotice).toBe(notice(ETA_HOURS, true));
+    expect(r.page).toContain(
+      'Tu factura está siendo emitida, te llega por correo apenas la emita nuestro proveedor.',
+    );
+
+    const sinFactura = {
+      documentType: null,
+      documentNumber: null,
+      complement: null,
+      legalName: null,
+      invoiceEmail: null,
+      invoiceRequested: false,
+    };
+    await expect(
+      h.services.accounts.acceptAndCharge({ customerId: customer!.id, quoteId, billing: sinFactura }),
+    ).rejects.toMatchObject({ code: 'balance_notice_not_accepted' });
+    expect((await h.repos.rc.getGate(q.data.order_id))?.noticeAcceptedAt).toBeNull();
+    expect(await h.repos.charges.getByQuote(quoteId)).toBeNull();
+
+    r = await render();
+    expect(r.v.activationNotice).toBe(notice(ETA_HOURS, false));
+    expect(r.page).toContain('16:00). ¿Querés continuar?');
+    expect(r.page).not.toContain('Tu factura está siendo emitida');
+    const done = await h.services.accounts.acceptAndCharge({
+      customerId: customer!.id,
+      quoteId,
+      billing: sinFactura,
+    });
+    expect(done.status).toBe('charge_issued');
+    expect((await h.repos.rc.getGate(q.data.order_id))?.noticeAcceptedAt).not.toBeNull();
   });
 });

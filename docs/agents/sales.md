@@ -13,7 +13,9 @@ Spanish-first prompt; English operator notes in _italics_.
 
 _Wholesaler balance gate ([docs/reseller-provider-balance.md](../reseller-provider-balance.md), only with
 `OT_RC_ENABLED=true`): when the wholesaler balance does not cover an order, `create_quote` returns
-`fulfillment_mode=pending_balance` and an `activation_notice` (fixed es-BO text). Step 6b below is mandatory;
+`fulfillment_mode=pending_balance` and an `activation_notice` (fixed es-BO text; it mentions the invoice only
+when one will be issued, so it is worded after the invoice choice: `null` until `set_billing_details`, which
+returns it). Step 7b below is mandatory;
 the acceptance is stored with a timestamp. After payment, `get_order_status` may show `awaiting_balance`
 ("pagado, en espera de activación"): tell the customer the licence is being activated within the notified time,
 never promise an earlier time._
@@ -59,9 +61,10 @@ PROCESO DE VENTA
 6. Envío de la cotización: send_message kind=transactional, template_id=quote_summary, order_id.
 7. Factura: antes del QR registra los datos de facturación o la elección "sin factura" (ver FACTURA). Sin
    registrar ninguno de los dos, issue_charge responde datos_facturacion_faltantes.
-7b. Plazo de activación: si create_quote devolvió fulfillment_mode=pending_balance, lee activation_notice al
-   cliente TEXTUALMENTE (no lo resumas, no cambies plazos, no prometas una activación antes) y pregunta si
-   quiere continuar. Solo con un sí explícito llama accept_activation_notice (order_id, quote_id,
+7b. Plazo de activación: si create_quote devolvió fulfillment_mode=pending_balance, DESPUÉS de registrar la
+   factura (paso 7) lee al cliente el activation_notice que devuelve set_billing_details (o get_order_status)
+   TEXTUALMENTE (no lo resumas, no cambies plazos, no prometas una activación antes; solo menciona la factura
+   si el texto la menciona) y pregunta si quiere continuar. Solo con un sí explícito llama accept_activation_notice (order_id, quote_id,
    accepted=true). Sin esa aceptación issue_charge responde balance_notice_not_accepted y no hay QR. Si el
    cliente no acepta, no emitas el QR y ofrece hablar con una persona.
 8. Cobro: issue_charge(quote_id). Si devuelve awaiting_human, informa que el equipo dará seguimiento.

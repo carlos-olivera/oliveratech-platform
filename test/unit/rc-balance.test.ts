@@ -27,12 +27,20 @@ import {
  * Bs 48. The harness clock starts Tuesday 2026-03-10 08:00 in La Paz (open).
  */
 
+// No invoicing configured here (INVOICE_REQUIRE_BILLING_IDENTITY off, no identity recorded): the invoice is
+// still owed, so the notice carries the invoice sentence. The "sin factura" variant: rc-invoicing.test.ts.
 const NOTICE_HOURS =
   'Tu licencia se activa dentro de las 2 horas hábiles siguientes al pago (lunes a viernes y sábados hasta las ' +
-  '16:00). Tu factura te llega hoy. ¿Querés continuar?';
+  '16:00). Tu factura está siendo emitida, te llega por correo apenas la emita nuestro proveedor. ¿Querés continuar?';
 const NOTICE_NEXT_DAY =
   'Tu licencia se activa el próximo día hábil antes de las 10:00 (lunes a viernes y sábados hasta las 16:00). ' +
-  'Tu factura te llega hoy. ¿Querés continuar?';
+  'Tu factura está siendo emitida, te llega por correo apenas la emita nuestro proveedor. ¿Querés continuar?';
+const NOTICE_HOURS_SIN_FACTURA =
+  'Tu licencia se activa dentro de las 2 horas hábiles siguientes al pago (lunes a viernes y sábados hasta las ' +
+  '16:00). ¿Querés continuar?';
+const NOTICE_NEXT_DAY_SIN_FACTURA =
+  'Tu licencia se activa el próximo día hábil antes de las 10:00 (lunes a viernes y sábados hasta las 16:00). ' +
+  '¿Querés continuar?';
 
 let seq = 0;
 async function newQuote(
@@ -186,9 +194,18 @@ describe('RC gate: pure rules', () => {
     expect(defaultLowBalanceMinor({}, 12_050_000n)).toBe(120_500);
   });
 
-  it('pending-balance notice: exact text, ETA phrase depends on business hours', () => {
-    expect(pendingBalanceNoticeEs('within_business_hours')).toBe(NOTICE_HOURS);
-    expect(pendingBalanceNoticeEs('next_business_day')).toBe(NOTICE_NEXT_DAY);
+  it('pending-balance notice: exact text, ETA phrase by business hours, invoice sentence only with an invoice', () => {
+    expect(pendingBalanceNoticeEs({ eta: 'within_business_hours', withInvoice: true })).toBe(NOTICE_HOURS);
+    expect(pendingBalanceNoticeEs({ eta: 'next_business_day', withInvoice: true })).toBe(NOTICE_NEXT_DAY);
+    expect(pendingBalanceNoticeEs({ eta: 'within_business_hours', withInvoice: false })).toBe(
+      NOTICE_HOURS_SIN_FACTURA,
+    );
+    expect(pendingBalanceNoticeEs({ eta: 'next_business_day', withInvoice: false })).toBe(
+      NOTICE_NEXT_DAY_SIN_FACTURA,
+    );
+    for (const withInvoice of [true, false])
+      for (const eta of ['within_business_hours', 'next_business_day'] as const)
+        expect(pendingBalanceNoticeEs({ eta, withInvoice })).not.toMatch(/te llega hoy/);
   });
 });
 

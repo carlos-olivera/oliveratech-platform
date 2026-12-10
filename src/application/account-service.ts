@@ -481,8 +481,13 @@ export class AccountService {
             : null,
       },
       policies,
-      /** pending_balance: the exact activation notice, shown next to the acceptance checkbox. */
-      activationNotice: this.rc?.noticeFor(gate) ?? null,
+      /**
+       * pending_balance: the exact activation notice, shown next to the acceptance checkbox (with the billing
+       * form). Worded from the recorded invoice choice; nothing recorded yet → with the invoice sentence, and
+       * acceptAndCharge re-shows it if the submitted form turns out "sin factura".
+       */
+      activationNotice:
+        gate?.mode === 'pending_balance' && this.rc ? this.rc.noticeText(gate, current) : null,
       activationNoticeAccepted: !!gate?.noticeAcceptedAt,
       display: formatMoney(quote),
       expired: now >= quote.validUntil,
@@ -543,6 +548,13 @@ export class AccountService {
     }
     // The same checkbox covers the activation notice displayed above it (pending_balance only).
     if (this.rc && view.activationNotice && !view.activationNoticeAccepted && view.order.state === 'quoted') {
+      // The checkbox covers the notice as displayed; the billing choice just submitted may change its invoice
+      // sentence: then nothing is accepted and the page shows the right text again.
+      if ((await this.rc.noticeFor(await this.rc.getGate(view.order.id))) !== view.activationNotice)
+        throw new DomainError(
+          'balance_notice_not_accepted',
+          'The activation notice depends on the billing choice just recorded; show it again',
+        );
       await this.rc.acceptNotice({ orderId: view.order.id, quoteId: view.quote.id });
       await auditAccount(this.ctx, {
         event: 'activation_notice_accepted',

@@ -104,15 +104,34 @@ activación". Provisioning data can still be confirmed while waiting.
 
 ## 3. Customer notice (es-BO, exact)
 
-Inside business hours:
+Inside business hours, when an invoice will be issued (the order's billing identity has NIT/CI and razón
+social):
 
 > Tu licencia se activa dentro de las 2 horas hábiles siguientes al pago (lunes a viernes y sábados hasta las
-> 16:00). Tu factura te llega hoy. ¿Querés continuar?
+> 16:00). Tu factura está siendo emitida, te llega por correo apenas la emita nuestro proveedor. ¿Querés
+> continuar?
+
+"Sin factura" orders (NIT and razón social left blank: no invoice is issued) drop the invoice sentence:
+
+> Tu licencia se activa dentro de las 2 horas hábiles siguientes al pago (lunes a viernes y sábados hasta las
+> 16:00). ¿Querés continuar?
 
 Outside business hours "dentro de las 2 horas hábiles siguientes al pago" becomes "el próximo día hábil antes
-de las 10:00". `create_quote` returns `fulfillment_mode` and `activation_notice`; the agent reads the notice
-word for word, asks, and only after an explicit yes calls `accept_activation_notice { order_id, quote_id,
-accepted: true }` (timestamp stored). `issue_charge` refuses with `balance_notice_not_accepted` until then.
+de las 10:00" (both variants). The invoice sentence follows the same rule as invoicing at payment
+(`isSinFactura`, `src/application/invoice-enqueue.ts`): only the explicit "sin factura" choice drops it; an
+order with no billing identity recorded still owes its invoice, so the sentence stays
+(`INVOICE_REQUIRE_BILLING_IDENTITY=false`).
+
+Order of steps: billing identity, then the notice, then the QR. `create_quote` returns `fulfillment_mode` and
+`activation_notice`; while the billing identity is required (`INVOICE_REQUIRE_BILLING_IDENTITY=true`) and not
+recorded yet, `activation_notice` is `null` and `accept_activation_notice` refuses with
+`datos_facturacion_faltantes`. `set_billing_details` returns the `activation_notice` worded from the recorded
+choice (also in `get_order_status`); the agent reads it word for word, asks, and only after an explicit yes
+calls `accept_activation_notice { order_id, quote_id, accepted: true }` (timestamp stored). `issue_charge`
+refuses with `balance_notice_not_accepted` until then. If the invoice choice changes the wording of an already
+accepted notice (before the QR), the acceptance is cleared and the customer accepts the new text. In "Mi
+cuenta" the notice is shown next to the billing form (worded from the recorded or prefilled identity); if the
+submitted form changes its wording, nothing is accepted and the page shows the right text to accept again.
 
 Business calendar (`src/domain/business-calendar.ts`, separate from the voice `BUSINESS_HOURS`): Monday–Friday
 `OT_BUSINESS_HOURS_WEEKDAY` (default 08:00–18:00), Saturday `OT_BUSINESS_HOURS_SATURDAY` (default 08:00–16:00,
