@@ -5,6 +5,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { WEB_SID_RE } from '../application/web-conversation-service.js';
 import type { Services } from '../application/services.js';
 import { RateLimiter } from '../domain/rate-limit.js';
+import { RcAdminError } from '../domain/rc-limits.js';
 import type { Authenticator } from '../mcp/auth.js';
 import type { ToolExecutor } from '../mcp/executor.js';
 import { createMcpServerForAgent } from '../mcp/server.js';
@@ -35,6 +36,11 @@ export interface HttpOptions {
    * null/absent (token unset) or OT_RC_ENABLED=false = route does not exist (404).
    */
   rcRelease?: { token: string; ratePerMinute: number; trustProxy: boolean } | null;
+  /**
+   * RC caps / FX admin (GET+POST RC_LIMITS_ROUTE and RC_FX_ROUTE, Bearer OT_RC_LIMITS_ADMIN_TOKEN — a token of
+   * its own, never the release token). null/absent (token unset) or OT_RC_ENABLED=false = routes do not exist.
+   */
+  rcLimits?: { token: string; ratePerMinute: number; trustProxy: boolean } | null;
 }
 
 export const RC_RELEASE_ROUTE = '/admin/rc/release-pending';
@@ -42,6 +48,31 @@ const RC_RELEASE_MAX_BODY_BYTES = 1024;
 const rcReleaseBody = z.strictObject({
   dry_run: z.boolean().optional(),
   max_orders: z.number().int().min(1).max(200).optional(),
+});
+
+export const RC_LIMITS_ROUTE = '/admin/rc/limits';
+export const RC_FX_ROUTE = '/admin/rc/fx-rate';
+const RC_ADMIN_MAX_BODY_BYTES = 2048;
+const amountInput = z.union([z.string().max(20), z.number()]);
+const rcLimitsBody = z.strictObject({
+  max_order_usd: amountInput.optional(),
+  max_day_usd: amountInput.optional(),
+  effective_until: z.string().max(40).optional(),
+  reason: z.string().max(500),
+  requested_by: z.string().max(120),
+  request_id: z.string().max(100).optional(),
+  dry_run: z.boolean().optional(),
+});
+const rcFxBody = z.strictObject({
+  currency_pair: z.string().max(7),
+  rate: amountInput,
+  source_url: z.string().max(300),
+  rate_date: z.string().max(10),
+  reason: z.string().max(500),
+  requested_by: z.string().max(120),
+  request_id: z.string().max(100).optional(),
+  dry_run: z.boolean().optional(),
+  force: z.boolean().optional(),
 });
 
 /** Constant-time Bearer check (sha256 of both sides, so lengths never leak through timing). */
@@ -132,6 +163,8 @@ export function createHttpServer(deps: {
   const rcReleaseLimiter = rcReleaseCfg
     ? new RateLimiter(rcReleaseCfg.ratePerMinute, services.ctx.clock)
     : null;
+  const rcLimitsCfg = options.rcLimits && services.rc ? options.rcLimits : null;
+  const rcLimitsLimiter = rcLimitsCfg ? new RateLimiter(rcLimitsCfg.ratePerMinute, services.ctx.clock) : null;
   // "Mi cuenta" exists only when the portal is enabled (otherwise /cuenta is a plain 404).
   const portal = services.ctx.accounts?.portalEnabled ? createPortalHandler({ services, logger }) : null;
 
@@ -322,6 +355,82 @@ export function createHttpServer(deps: {
     json(res, r.status === 'ok' ? 200 : 503, r);
   }
 
+  /** GET/POST /admin/rc/limits and /admin/rc/fx-rate: own token, rate limit before auth, strict bodies. */
+  async function handleRcAdmin(req: IncomingMessage, res: ServerResponse, kind: 'limits' | 'fx') {
+    const rc = services.rc;
+    if (!rcLimitsCfg || !rcLimitsLimiter || !rc) return json(res, 404, { error: 'not_found' });
+    if (kind === 'fx' && !rc.limits.fxApplies) return json(res, 404, { error: 'not_found' });
+    if (req.method !== 'GET' && req.method !== 'POST')
+      return json(res, 405, { error: 'method_not_allowed' }, { allow: 'GET, POST' });
+    if (!rcLimitsLimiter.take(clientIpOf(req, rcLimitsCfg.trustProxy)))
+      return json(res, 429, { error: 'rate_limited' });
+    if (!bearerMatches(req.headers.authorization, rcLimitsCfg.token)) {
+      logger.warn('rc admin refused', { outcome: 'unauthenticated', event: kind });
+      return json(res, 401, { error: 'unauthenticated' }, { 'www-authenticate': 'Bearer' });
+    }
+    try {
+      if (req.method === 'GET')
+        return json(
+          res,
+          200,
+          kind === 'limits' ? await rc.limits.limitsView() : await rc.limits.fxRateView(),
+        );
+      let raw: unknown;
+      try {
+        const text = (await readRawBody(req, RC_ADMIN_MAX_BODY_BYTES)).toString('utf8');
+        raw = JSON.parse(text);
+      } catch (e) {
+        return json(res, e instanceof BodyTooLarge ? 413 : 400, {
+          error: e instanceof BodyTooLarge ? 'payload_too_large' : 'invalid_json',
+        });
+      }
+      const schema = kind === 'limits' ? rcLimitsBody : rcFxBody;
+      const parsed = schema.safeParse(raw);
+      if (!parsed.success)
+        return json(res, 400, {
+          error: 'invalid_body',
+          // Field names and issue codes only; values are never echoed.
+          fields: parsed.error.issues.map((i) => `${i.path.join('.') || '(body)'}:${i.code}`).slice(0, 20),
+        });
+      let result: unknown;
+      if (kind === 'limits') {
+        const b = parsed.data as z.infer<typeof rcLimitsBody>;
+        result = await rc.limits.setLimits({
+          ...(b.max_order_usd !== undefined ? { orderUsd: b.max_order_usd } : {}),
+          ...(b.max_day_usd !== undefined ? { dayUsd: b.max_day_usd } : {}),
+          ...(b.effective_until !== undefined ? { effectiveUntil: b.effective_until } : {}),
+          reason: b.reason,
+          requestedBy: b.requested_by,
+          ...(b.request_id !== undefined ? { requestId: b.request_id } : {}),
+          dryRun: b.dry_run ?? false,
+          actor: 'admin_endpoint',
+        });
+      } else {
+        const b = parsed.data as z.infer<typeof rcFxBody>;
+        result = await rc.limits.setFx({
+          currencyPair: b.currency_pair,
+          rate: b.rate,
+          sourceUrl: b.source_url,
+          rateDate: b.rate_date,
+          reason: b.reason,
+          requestedBy: b.requested_by,
+          ...(b.request_id !== undefined ? { requestId: b.request_id } : {}),
+          dryRun: b.dry_run ?? false,
+          force: b.force ?? false,
+          actor: 'admin_endpoint',
+        });
+      }
+      // Notifications run detached (never delay or roll back the change).
+      return json(res, 200, result);
+    } catch (e) {
+      if (e instanceof RcAdminError) {
+        logger.info('rc admin change refused', { event: kind, errorCode: e.code });
+        return json(res, e.status, { error: e.code, message: e.message });
+      }
+      throw e;
+    }
+  }
+
   return createServer((req, res) => {
     const url = new URL(req.url ?? '/', 'http://localhost');
     const route = url.pathname;
@@ -335,6 +444,8 @@ export function createHttpServer(deps: {
       if (options.analyticsRelay && route === ANALYTICS_RELAY_ROUTE)
         return options.analyticsRelay.handle(req, res);
       if (route === RC_RELEASE_ROUTE) return handleRcRelease(req, res);
+      if (route === RC_LIMITS_ROUTE) return handleRcAdmin(req, res, 'limits');
+      if (route === RC_FX_ROUTE) return handleRcAdmin(req, res, 'fx');
       if (portal && (route === '/cuenta' || route.startsWith('/cuenta/'))) return portal(req, res, url);
       // Only the portal origin: api.oliveratech.com/ must stay 404. GET/HEAD only.
       if (portal && route === '/' && (req.method === 'GET' || req.method === 'HEAD') && isPortalHost(req)) {

@@ -78,6 +78,15 @@ async function main() {
               trustProxy: config.TRUST_PROXY,
             }
           : null,
+      // Caps / FX admin: only with OT_RC_ENABLED=true and OT_RC_LIMITS_ADMIN_TOKEN set (else 404).
+      rcLimits:
+        services.rc && config.OT_RC_LIMITS_ADMIN_TOKEN
+          ? {
+              token: config.OT_RC_LIMITS_ADMIN_TOKEN,
+              ratePerMinute: config.OT_RC_LIMITS_RATE_PER_MINUTE,
+              trustProxy: config.TRUST_PROXY,
+            }
+          : null,
     },
   });
   server.requestTimeout = 30_000;
@@ -100,14 +109,16 @@ async function main() {
   accountTimer.unref();
   services.accounts.sync().catch((err: unknown) => logger.warn('account sync failed', { err }));
 
-  // Wholesaler gate housekeeping: expire reservations of lapsed quotes/QRs and run the activation SLA check
-  // (idempotent: once per order). Also exposed as `pnpm rc:sla-check`.
+  // Wholesaler gate housekeeping: expire reservations of lapsed quotes/QRs, run the activation SLA check
+  // (idempotent: once per order), revert expired temporary caps and check the FX rate's age (stale alert
+  // ≤ 1 per 12 h). Also exposed as `pnpm rc:sla-check`.
   const rcTimer = services.rcRelease
     ? setInterval(() => {
         const rcRelease = services.rcRelease;
         if (!rcRelease) return;
         services.rc
           ?.sweep()
+          .then(() => services.rc?.limits.effective({ fresh: true }))
           .then(() => rcRelease.slaCheck())
           .catch((err: unknown) => logger.warn('rc housekeeping failed', { err }));
       }, 300_000)
@@ -136,6 +147,7 @@ async function main() {
       analyticsRelay: analyticsRelay !== null,
       rcGate: config.OT_RC_ENABLED,
       rcReleaseEndpoint: !!(services.rcRelease && config.OT_FINANCE_RELEASE_TOKEN),
+      rcLimitsEndpoints: !!(services.rc && config.OT_RC_LIMITS_ADMIN_TOKEN),
     });
   });
 
