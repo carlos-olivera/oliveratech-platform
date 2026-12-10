@@ -1,5 +1,7 @@
 # Channel: WhatsApp Cloud API (direct)
 
+[English](whatsapp.md) · [Español](whatsapp.es.md)
+
 Direct integration with Meta's **WhatsApp Cloud API**: no Twilio, no BSP. Inbound messages arrive on a
 signed webhook, a deterministic bridge (`channel_gateway`, code and not an LLM) records them, and
 the attention agent answers through MCP. Every outbound message goes through the send policy.
@@ -206,7 +208,8 @@ offer the handoff link with `reason: voice_note` instead of asking the customer 
   encode the number.
 - `pnpm board erase-subject` and the retention purge also delete the subject's `whatsapp_messages`,
   `channel_work_items` and any not-yet-processed `whatsapp_events` mentioning their WhatsApp id;
-  `export-subject` includes them.
+  `export-subject` includes them. An erasure of a customer whose subscriptions are not all cancelled is
+  deferred (a human case, nothing deleted) until the service is cancelled at the vendor.
 - Signature verification uses constant-time comparison; the verify token is compared in constant time
   too. Missing configuration → boot fails (enabled) or the route does not exist (disabled).
 - See [threat-model.md](threat-model.md) §15 and [../PRIVACY.md](../PRIVACY.md).

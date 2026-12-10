@@ -1,23 +1,25 @@
 # Product types (plugins)
 
+[English](products.md) · [Español](products.es.md)
+
 Everything product-specific lives behind the `ProductTypePlugin` interface
 (`src/domain/products/plugin.ts`). Orders, quotes, charges, the ledger, the CRM and the knowledge base are
 shared by all product types.
 
 ## The contract
 
-| Member                                    | Purpose                                                                                                                                                                                                                           |
-| ----------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `type`, `title`                           | Product type id (`[a-z0-9-]`, used in tools as `product_type`) and display title                                                                                                                                                  |
-| `skus`                                    | `SkuDefinition[]`: `sku`, `title`, `pricingUnit` (`per_unit_month` = price × quantity × months, `per_unit` = price × quantity), `termsMonths` (allowed terms), `minQuantity`, `maxQuantity`                                       |
-| `factsSchema`                             | Strict zod schema of customer-provided facts (flat scalars). Customer text is data: validate and normalize here.                                                                                                                  |
-| `lifecycle`                               | `supports` (`new`, `renewal`), `cancellation: 'case_only'` (never automated), `notes`                                                                                                                                             |
-| `checkEligibility(facts)`                 | Code decides eligibility before any quote: `{ eligible, reasons[], requiresHuman? }`. `requiresHuman` holds the order in `awaiting_human` with a `cap_review` task. Reasons are stable codes without PII.                         |
-| `confirmationFields`                      | Fields the customer must double-confirm (stated + read back) before provisioning: `name`, `description`, `schema`, optional `normalize`, optional `mustMatchFact` (the confirmed value must equal that fact used for eligibility) |
-| `validateConfirmation?(confirmed, facts)` | Cross-field checks; returns reason codes                                                                                                                                                                                          |
-| `requiredPolicyKeys`                      | Policy keys that must be disclosed and accepted before charging, in addition to `KB_REQUIRED_POLICY_KEYS`                                                                                                                         |
-| `kbDocIds`                                | Related KB document ids (product sheets, FAQs)                                                                                                                                                                                    |
-| `provisioner`                             | `Provisioner.provision({ order, confirmed, idempotencyKey })` → `{ status: 'succeeded', externalRef }` or `{ status: 'failed', reason }`                                                                                          |
+| Member                                    | Purpose                                                                                                                                                                                                                                     |
+| ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `type`, `title`                           | Product type id (`[a-z0-9-]`, used in tools as `product_type`) and display title                                                                                                                                                            |
+| `skus`                                    | `SkuDefinition[]`: `sku`, `title`, `pricingUnit` (`per_unit_month` = price × quantity × months, `per_unit` = price × quantity), optional `termsMonths` (allowed terms; any other term → `term_not_supported`), `minQuantity`, `maxQuantity` |
+| `factsSchema`                             | Strict zod schema of customer-provided facts (flat scalars). Customer text is data: validate and normalize here.                                                                                                                            |
+| `lifecycle`                               | `supports` (`new`, `renewal`), `cancellation: 'case_only'` (never automated), `notes`                                                                                                                                                       |
+| `checkEligibility(facts)`                 | Code decides eligibility before any quote: `{ eligible, reasons[], requiresHuman? }`. `requiresHuman` holds the order in `awaiting_human` with a `cap_review` task. Reasons are stable codes without PII.                                   |
+| `confirmationFields`                      | Fields the customer must double-confirm (stated + read back) before provisioning: `name`, `description`, `schema`, optional `normalize`, optional `mustMatchFact` (the confirmed value must equal that fact used for eligibility)           |
+| `validateConfirmation?(confirmed, facts)` | Cross-field checks; returns reason codes                                                                                                                                                                                                    |
+| `requiredPolicyKeys`                      | Policy keys that must be disclosed and accepted before charging, in addition to `KB_REQUIRED_POLICY_KEYS`                                                                                                                                   |
+| `kbDocIds`                                | Related KB document ids (product sheets, FAQs)                                                                                                                                                                                              |
+| `provisioner`                             | `Provisioner.provision({ order, confirmed, idempotencyKey })` → `{ status: 'succeeded', externalRef }` (optionally `vendorDebitMinor`, `vendorAutoRenew` when the wholesaler reports them) or `{ status: 'failed', reason }`                |
 
 ## Writing a plugin
 
@@ -59,27 +61,29 @@ Never let a plugin accept amounts: quantities and SKUs come from the agent, mone
 ### `workspace` (productivity-suite seats, reseller)
 
 - SKUs `ws-starter`, `ws-standard`, `ws-plus` (Business Plus seat), `ws-enterprise` (Enterprise Plus seat);
-  `per_unit_month`, term 12 months only (any other term → `term_not_supported` until monthly billing exists: the
-  1-month price was below the wholesale monthly cost), quantity 1–300; supports `new` and `renewal`. A SKU without a
+  `per_unit_month`, term 12 months only (`termsMonths: [12]`; any other term → `term_not_supported`), quantity 1–300; supports `new` and `renewal`. A SKU without a
   price entry in the active table is listed by `get_prices` as unavailable and cannot be quoted (`price_not_configured`).
 - Facts: `{ domain }` (normalized lowercase, no trailing dot, validated hostname).
 - Eligibility via a `DnsResolver` port (NS, MX, TXT): no records ⇒ `domain_not_resolvable`; MX host
-  ending with one of `WORKSPACE_EXISTING_TENANT_MX_SUFFIXES` ⇒ not eligible,
-  `existing_tenant_detected_transfer_required`, requires human; no MX ⇒ eligible with
+  ending with one of `WORKSPACE_EXISTING_TENANT_MX_SUFFIXES` ⇒ eligible only through a human-run transfer flow
+  (`existing_tenant_detected_transfer_required`, requires human: the quote is held); no MX ⇒ eligible with
   `no_mx_records_mail_setup_needed`.
 - DNS resolver: `DNS_RESOLVER=node` (real DNS; required in production) or `offline`
   (`OfflineDevDnsResolver`: only reserved `.test` / `.example` domains exist, for local development).
   Unit tests use `StaticDnsResolver` with explicit zones.
-- Confirmation fields: `domain` (must match the fact) and `adminEmail`, which must belong to the domain.
+- Confirmation fields: `domain` (must match the fact) and `adminEmail`, which must belong to the domain
+  (`admin_email_must_belong_to_domain`).
 - Required policy: `workspace-terms`. KB docs: `product.workspace.sheet`, `policy.workspace.terms`.
 - Provisioning through the generic `WorkspaceWholesaler` port (`createSubscription` with domain, admin
   e-mail, SKU, seats, term, idempotency key). Funding or topping up the wholesaler balance is deliberately
-  absent. Adapters: `UnconfiguredWorkspaceWholesaler` (default in `app.ts`, always fails with
-  `wholesaler_not_configured` so orders escalate) and `FakeWholesaler` (tests, idempotent by key).
+  absent. Adapters: `ResellerClubWorkspaceWholesaler` (wired in `app.ts` only with `OT_RC_ENABLED=true`, behind
+  the balance gate: see [resellerclub-balance.md](resellerclub-balance.md)), `UnconfiguredWorkspaceWholesaler`
+  (default otherwise, always fails with `wholesaler_not_configured` so orders escalate) and `FakeWholesaler`
+  (tests, idempotent by key).
 
 ### `virtual-card` (stub)
 
-- SKUs `vc-load-tier-a`, `vc-load-tier-b` (`per_unit`, quantity 1). Facts: `holderIsAdult`,
+- SKUs `vc-load-tier-a`, `vc-load-tier-b` (`per_unit`, quantity 1); supports `new` only. Facts: `holderIsAdult`,
   `intendedUse` (`online_subscriptions`, `online_shopping`, `advertising_platforms`, `other`). Not adult
   ⇒ not eligible; `other` ⇒ requires human review.
 - Confirmation: `cardHolderName` (normalized uppercase). Required policy: `virtual-card-terms`.
@@ -87,7 +91,7 @@ Never let a plugin accept amounts: quantities and SKUs come from the agent, mone
 
 ### `mobile-topup` (stub)
 
-- SKUs `topup-small`, `topup-medium` (denominations as SKUs, `per_unit`, quantity 1–5). Facts: `operator`
+- SKUs `topup-small`, `topup-medium` (denominations as SKUs, `per_unit`, quantity 1–5); supports `new` only. Facts: `operator`
   (`operator-a`, `operator-b`, `operator-c`), `phoneNumber` (normalized digits).
 - Confirmation: `phoneNumber` and `operator`, both `mustMatchFact`. Required policy: `mobile-topup-terms`.
 - Provisioner: `NotImplementedProvisioner`.

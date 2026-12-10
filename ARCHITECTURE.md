@@ -1,5 +1,7 @@
 # Architecture
 
+[English](ARCHITECTURE.md) · [Español](ARCHITECTURE.es.md)
+
 This document describes how `oliveratech-platform` is built and why. It reflects the code in `src/`;
 where the code and this document disagree, the code wins and this document is a bug.
 
@@ -31,6 +33,8 @@ src/
     time.ts                  America/La_Paz display, calendar days/months, business hours (voice)
     business-calendar.ts     wholesaler activation calendar: isOpen, nextOpening, addBusinessHours
     rc-balance.ts            ResellerClub gate rules: cost/margin, USD caps, webhook payload + HMAC signing
+    rc-limits.ts             DB-backed RC caps (USD) and USD→account-currency FX rate: exact parsing, audit shape
+    customer-copy.ts         Spanish customer-facing copy: state/policy labels, reminders, RC notices and e-mails
     rate-limit.ts            token bucket (per agent / per IP)
     ledger.ts                hash-chain function
     invoicing.ts             SIAT billing identity (nominativity), invoice draft (v2/v3 VAT), amount in
@@ -39,15 +43,17 @@ src/
     products/                ProductTypePlugin contract + registry
   ports/           Interfaces: repositories, PaymentProvider, PaymentEventVerifier, embeddings, channels, DNS,
                    WhatsAppClient + WhatsAppWebhookVerifier, PostCallWebhookVerifier + ElevenLabsAccount,
-                   EmailSender, DocumentStorage, GoogleOidcClient (accounts.ts), InvoicingProvider (invoicing.ts),
+                   EmailSender, DocumentStorage, GoogleOidcClient (accounts.ts), InvoicingProvider +
+                   InboundEmailSource + EmailWebhookVerifier (invoicing.ts), AnalyticsSink (analytics.ts),
                    ResellerClubClient, FinanceWebhookSender, LicenseActiveWhatsAppHook (resellerclub.ts)
   application/     Use cases: quote, charge, payment events, fulfillment, messaging, CRM, KB, KB sync,
                    privacy, finance, board, channel gateway (WhatsApp inbound) + WhatsApp outbound,
                    analytics (metrics, KB gaps, abandonment sweep), WhatsApp → web handoff,
                    web conversations (post-call webhook, public status), channel usage,
                    customer accounts (account, customer auth, renewal reminders),
-                   SIAT invoicing (billing identity, invoice request worker, provider replies)
-                   ResellerClub balance gate (rc-balance-service, rc-release-service, rc-alerts)
+                   SIAT invoicing (billing identity, invoice request worker, provider replies, smoke test),
+                   ResellerClub balance gate (rc-balance-service, rc-release-service, rc-alerts,
+                   rc-limits-service)
   adapters/        postgres/ (pg + pgvector), memory/, payments/fake-provider.ts,
                    payments/kaia-pay/{rest-provider,webhook-verifier}.ts, embeddings/, file price table,
                    recording channel gateway, whatsapp/{graph-client,webhook,fake-client}.ts,
@@ -57,24 +63,33 @@ src/
                    provider, mock, no-op WhatsApp licence hook), google/oidc.ts,
                    resellerclub/{http-client,fake-client,workspace-wholesaler,finance-webhook}.ts
   products/        workspace plugin + stub plugins (virtual-card, mobile-topup, software-subscription)
-  mcp/             tools.ts (catalogue), roles.ts (allow-lists), capabilities.ts (forbidden list),
+  mcp/             tools.ts (catalogue), roles.ts (deny-by-default allow-lists per role: attention,
+                   web_attention, sales, support, marketing, finance_supervisor, ceo, qa, channel_gateway),
+                   capabilities.ts (forbidden list),
                    executor.ts (authz → rate limit → validation → handler → audit), auth.ts, rate-limit.ts
   http/            node:http server: POST /mcp, POST <WEBHOOK_PATH>, GET+POST <WHATSAPP_WEBHOOK_PATH>,
-                   POST /webhooks/elevenlabs/post-call, GET /public/web-agent/status, GET /healthz,
-                   /cuenta/* ("Mi cuenta" portal, server-rendered, portal.ts + portal-views.ts),
-                   POST /admin/rc/release-pending (finance release, Bearer token; 404 when disabled)
+                   POST /webhooks/elevenlabs/post-call, POST /webhooks/email/resend (Resend Inbound),
+                   GET /public/web-agent/status, POST /public/analytics/event (landing relay,
+                   analytics-relay.ts), GET /healthz,
+                   /cuenta/* ("Mi cuenta" portal, server-rendered, portal.ts + portal-views.ts; GET / on the
+                   portal host redirects to /cuenta),
+                   POST /admin/rc/release-pending (finance release, Bearer token; 404 when disabled),
+                   GET+POST /admin/rc/limits and /admin/rc/fx-rate (RC caps / FX admin, a Bearer token of
+                   its own; 404 when disabled)
   cli/             board, migrate, kb-sync, kb-lint, privacy-purge, stdio (dev MCP),
-                   rc-release, rc-sla-check, rc-reconcile
+                   rc-release, rc-sla-check, rc-reconcile, rc-limits, rc-fx (`pnpm rc:*`)
   config/env.ts    zod-validated environment, boot rules
   observability/   JSON logger with mandatory redaction
   app.ts           composition root (wires adapters to ports from config)
   main.ts          HTTP entry point
+migrations/        append-only SQL, 001_init … 009_rc_limits (WhatsApp, analytics, handoff/voice, customer
+                   accounts, billing identity, SIAT invoicing, RC balance gate, RC caps/FX), checksums.json
 ```
 
 Dependencies point inwards: `domain` imports nothing outside itself; `application` depends on `domain`
 and `ports`; adapters implement ports; `app.ts` is the only place that chooses implementations
 (`STORAGE`, `PAYMENT_PROVIDER`, `PRICE_SOURCE`, `EMBEDDINGS_PROVIDER`, `AUTH_MODE`, `DNS_RESOLVER`,
-PostHog analytics sink, `OT_RC_ENABLED`).
+`INVOICING_PROVIDER`, PostHog analytics sink, `OT_RC_ENABLED`).
 
 ### Request path for a tool call
 
@@ -259,7 +274,8 @@ explicitly `auto` falls to `draft_for_approval`.
 
 Invoice e-mails to customers (`invoice_delivery` with the provider's PDF, `invoice_void_notice`) are outbox items
 too: they wait for board approval unless `INVOICE_EMAIL_DIRECT_SEND=true` (delivery only; void notices always
-wait). Invoice **requests** to the provider are not outbox messages: they go automatically, at any hour, but only
+wait). The code default is `false`; production sets `true` (owner decision: invoice delivery to the customer is
+automatic). Invoice **requests** to the provider are not outbox messages: they go automatically, at any hour, but only
 to the single configured provider address (`INVOICE_PROVIDER_EMAIL`), with a fixed code-rendered format. See
 [docs/siat-invoicing.md](docs/siat-invoicing.md).
 
@@ -368,10 +384,14 @@ Inert unless `OT_RC_ENABLED=true`. At quote time code compares the order's whole
 ResellerClub balance minus active reservations: covered → a reservation (serialized on a locked DB row) and
 automatic activation after payment; not covered (or balance unreadable) → `pending_balance`, the agent must read a
 fixed notice and record the customer's acceptance before the QR. Paid pending orders wait in `awaiting_balance`
-(finance e-mail + signed webhook, SLA of 2 business hours) until finance releases them. USD caps per order and per
-day send everything else to humans; an `rc_order_attempt` row (unique per order) is written before every RC call,
-so nothing is bought twice. Nothing moves money (no top-ups, no refunds). Tax invoicing is not a gate step: the
-verified payment transaction enqueues it once per charge in both paths (SIAT invoicing below). Details: [docs/resellerclub-balance.md](docs/resellerclub-balance.md).
+(finance e-mail + signed webhook, SLA of 2 business hours) until finance releases them (`pnpm rc:release` or
+`POST /admin/rc/release-pending`); `pnpm rc:sla-check` (also run by the server every 5 minutes) handles SLA
+breaches and `pnpm rc:reconcile` is a read-only reconciliation view. USD caps per order and per day (DB-backed and
+audited, adjustable with `pnpm rc:limits` or `/admin/rc/limits`; the USD→account-currency rate with `pnpm rc:fx` or
+`/admin/rc/fx-rate`) send everything else to humans; an `rc_order_attempt` entry in the append-only RC ledger
+(`rc_ledger`, unique per order) is written before every RC call, so nothing is bought twice. Nothing moves money
+(no top-ups, no refunds). Tax invoicing is not a gate step: the verified payment transaction enqueues it once per
+charge in both paths (SIAT invoicing below). Details: [docs/resellerclub-balance.md](docs/resellerclub-balance.md).
 
 ### SIAT invoicing
 
@@ -379,7 +399,7 @@ The verified payment transaction writes an `invoice_jobs` row (transactional out
 `InvoiceIssuanceService` worker (kicked after the commit and every `INVOICE_WORKER_INTERVAL_SECONDS`) claims jobs
 with `FOR UPDATE SKIP LOCKED` and a lease, builds the request from the paid charge and the quote snapshot
 (product code per SKU, amounts that must reconcile to the centavo), assigns a unique `OT-FAC-XXXXXX` reference
-and Message-ID and e-mails it through the `InvoicingProvider` port (authorized provider reached by e-mail,
+and Message-ID and e-mails it through the `InvoicingProvider` port (invoicing provider reached by e-mail,
 Resend idempotency key). The provider replies with the PDF: `POST /webhooks/email/resend` (Svix-verified,
 replay-safe, async) feeds `InvoiceInboundService`, which checks the sender (allow-list + DMARC or aligned DKIM), matches the
 reply (Message-ID → subject → body), validates the single PDF (bounded checks, never rendered), and accepts it in
@@ -394,7 +414,7 @@ reply are board-only. Details: [docs/siat-invoicing.md](docs/siat-invoicing.md).
 | -------------------- | ------------------------------------------------------------------------ | ------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Vector store         | **pgvector** in the same PostgreSQL                                      | Separate vector DB (Qdrant, Pinecone) | One database, one backup, one transaction boundary; versioned documents and chunks are published atomically; corpus is small (policies, FAQs) so HNSW in Postgres is ample; no extra vendor holding business documents.     |
 | Data access          | **Plain SQL** with `pg`                                                  | ORM / query builder                   | The money path relies on explicit transactions, advisory locks, partial unique indexes and triggers; plain SQL keeps them visible and reviewable. Fewer dependencies.                                                       |
-| HTTP                 | **`node:http`**                                                          | Express / Fastify                     | Three routes; raw-body access is required for HMAC; fewer dependencies and less attack surface.                                                                                                                             |
+| HTTP                 | **`node:http`**                                                          | Express / Fastify                     | A handful of routes; raw-body access is required for HMAC; fewer dependencies and less attack surface.                                                                                                                      |
 | Lint/format          | **ESLint (typescript-eslint, type-aware) + Prettier**                    | Biome                                 | Type-aware rules (`no-floating-promises`, `no-misused-promises`) matter for async money code; Biome is faster but its type-aware coverage is narrower; speed is not a bottleneck at this size.                              |
 | Payment backend path | **Provider REST API with merchant API key**                              | Provider's OAuth MCP server           | The backend needs idempotent charge creation, limits and server-side secrets without a user OAuth flow; the provider MCP cannot write webhooks and does not replace the API key. The MCP remains optional for humans/tools. |
 | MCP transport        | **Stateless Streamable HTTP** (`POST /mcp`, JSON responses, no sessions) | Stateful sessions / SSE               | Each request is authenticated and scoped to one agent; no sticky sessions; horizontal scaling is trivial; nothing to resume.                                                                                                |
@@ -414,4 +434,4 @@ commit, fire-and-forget — analytics can never affect the money path. Details a
 ## 14. Stack
 
 Node.js ≥ 20.19, TypeScript (strict), `@modelcontextprotocol/sdk`, `zod`, `pg`, PostgreSQL with `pgvector`,
-`jose` (JWT mode), `yaml` (KB front-matter), Vitest 4, ESLint + Prettier, pnpm.
+`jose` (JWT mode), `yaml` (KB front-matter), `undici` (ResellerClub proxy agent), Vitest 4, ESLint + Prettier, pnpm.

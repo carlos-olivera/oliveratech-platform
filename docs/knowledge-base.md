@@ -1,5 +1,7 @@
 # Knowledge base
 
+[English](knowledge-base.md) · [Español](knowledge-base.es.md)
+
 The knowledge base (KB) holds the business's **explanations**: policies, FAQs, scripts, product sheets
 and contract summaries. Agents query it with `search_knowledge` and `get_policy`; quotes attach the exact
 policy versions the customer must accept.
@@ -92,7 +94,9 @@ that separates them).
 | `price_keyword_with_number`                         | price/cost/amount words followed by a number                                           |
 | `fx_rate`                                           | exchange-rate words followed by a number                                               |
 | `percentage_markup`                                 | buffer/margin/commission/fee/discount followed by a percentage                         |
+| `percentage_before_markup`                          | a percentage followed by buffer/margin/commission/fee/discount                         |
 | `balance_or_ledger_figure`                          | balance/ledger words followed by a number                                              |
+| `money_fact`                                        | a numeric value in `facts` under a money-like key (price, fee, buffer, rate, balance…) |
 
 Write durations and counts in words or keep them out of the KB when they look like figures; if a rule
 fires on legitimate text, rephrase.

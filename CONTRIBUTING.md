@@ -1,5 +1,7 @@
 # Contributing
 
+[English](CONTRIBUTING.md) · [Español](CONTRIBUTING.es.md)
+
 Thanks for your interest. This project handles real money flows driven by AI agents, so the bar for
 changes in the money path is deliberately high.
 

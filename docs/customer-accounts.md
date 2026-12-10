@@ -1,42 +1,44 @@
 # Customer accounts ("Mi cuenta")
 
-## Resumen
+[English](customer-accounts.md) · [Español](customer-accounts.es.md)
 
-- **Cliente automático:** al primer pago verificado de un lead (webhook firmado de Kaia Pay) el código crea el
-  cliente (`cus_…`), su contacto inicial (correo o teléfono del lead, y el correo de administración confirmado
-  por escrito para el aprovisionamiento) y la suscripción (`sub_…`) con su vencimiento. Nunca hay renovación
-  automática (`auto_renew` siempre `false`, garantizado por la base de datos). La razón social y el NIT no se
-  capturan en la cotización: se crea una tarea `account_review` para que el directorio los complete.
-- **Sin contraseñas:** se ingresa a `/cuenta` con un código de 6 dígitos enviado por correo (Resend) a un
-  contacto de un cliente existente, o con Google (opcional, apagado por defecto). Sesiones cortas
-  (12 h máx., 30 min de inactividad), cookie `__Host-ot_session`, protección CSRF.
-- **Mi cuenta:** suscripciones (dominio, plan, usuarios, vencimiento, días restantes), facturas y comprobantes,
-  solicitudes, conversaciones (solo canal y fecha), contactos. "Renovar" / "Sumar usuarios" crean una cotización por el camino
-  existente (precios solo de la tabla de precios), muestran las condiciones vigentes con aceptación explícita
-  y emiten el QR de Kaia Pay. Los cambios sensibles (contactos, razón social/NIT, dominio) **solo** abren un caso
-  para una persona.
-- **Asistente web:** el botón "Hablar con el asistente" crea un enlace de un solo uso (15 min) que abre el
-  agente web (rol `web_attention`) ya identificado; sus herramientas de cuenta actúan solo sobre ese cliente.
-- **Portal en su propio origen** (p. ej. `https://cuenta.example.bo`), nunca el del sitio web.
-- **Recordatorios:** 30/15/7/1 días antes del vencimiento (días calendario de La Paz). Correo en todos los
-  hitos, WhatsApp solo el día 1 con una plantilla de utilidad aprobada. Por defecto **todo espera aprobación
-  del directorio** (`RENEWAL_REMINDERS_REQUIRE_APPROVAL=true`).
-- **Reglas resueltas por el dueño (6 dic 2026, §12):**
-  - **OTP directo:** el código de acceso por correo se envía sin aprobación; es la única excepción documentada a
-    "todo mensaje saliente necesita aprobación" (`AUTH_OTP_DIRECT_SEND=true`; con `false` el ingreso por correo
-    queda desactivado).
-  - **Asientos a mitad de período:** sumar usuarios antes del vencimiento abre un caso para una persona (sin
-    prorrateo, no es autoservicio).
-  - **NIT y razón social en facturas:** cada factura/comprobante guarda su propia copia de la razón social y el NIT
-    y se conserva **unos 5 años** desde su fecha, **por confirmar con un abogado**; el borrado de un cliente no los
-    quita y nada los elimina automáticamente.
-  - **Sin acceso de solo lectura por dominio:** Google solo sirve para un correo de contacto verificado; ser usuario
-    del dominio (`hd`) no da acceso.
-  - **Correo de administración confirmado en la compra:** queda verificado (recibe los recordatorios aunque nunca
-    haya ingresado).
-  - **Baja y borrado:** pedirlo abre un caso humano; primero se cancela el servicio en ResellerClub y recién después
-    se borran los datos (`erase-subject` no avanza mientras haya una suscripción sin cancelar).
-  - **Fusión de clientes:** manual.
+## Summary
+
+- **Automatic customer:** at a lead's first verified payment (signed Kaia Pay webhook) the code creates the
+  customer (`cus_…`), its initial contact (the lead's e-mail or phone, plus the admin e-mail confirmed in
+  writing for provisioning) and the subscription (`sub_…`) with its expiry. There is never automatic renewal
+  (`auto_renew` always `false`, enforced by the database). Legal name (razón social) and NIT are not captured in
+  the quote: an `account_review` task is created so the board fills them in.
+- **No passwords:** sign-in to `/cuenta` is with a 6-digit code sent by e-mail (Resend) to a contact of an
+  existing customer, or with Google (optional, off by default). Short sessions (12 h max., 30 min idle), cookie
+  `__Host-ot_session`, CSRF protection.
+- **Mi cuenta:** subscriptions (domain, plan, users, expiry, days left), invoices and receipts, requests,
+  conversations (channel and date only), contacts. "Renovar" / "Sumar usuarios" create a quote through the
+  existing path (prices only from the price table), show the current terms with explicit acceptance and issue
+  the Kaia Pay QR. Sensitive changes (contacts, legal name/NIT, domain) **only** open a case for a person.
+- **Web assistant:** the "Hablar con el asistente" button creates a single-use link (15 min) that opens the web
+  agent (role `web_attention`) already identified; its account tools act only on that customer.
+- **Portal on its own origin** (e.g. `https://<your-portal-host>`), never the website's.
+- **Reminders:** 30/15/7/1 days before expiry (La Paz calendar days). E-mail at every milestone, WhatsApp only on
+  day 1 with an approved utility template. By default **everything waits for board approval**
+  (`RENEWAL_REMINDERS_REQUIRE_APPROVAL=true`).
+- **Rules resolved by the owner (6 Dec 2026, §12):**
+  - **Direct OTP:** the e-mail sign-in code is sent without approval; it is a documented exception to "every
+    outbound message needs approval" (`AUTH_OTP_DIRECT_SEND=true`; with `false` e-mail sign-in is disabled). The
+    other one is the SIAT invoice delivery e-mail when `INVOICE_EMAIL_DIRECT_SEND=true`
+    ([siat-invoicing.md](siat-invoicing.md)).
+  - **Mid-term seats:** adding users before expiry opens a case for a person (no proration, not self-service).
+  - **NIT and legal name on invoices:** every invoice/receipt keeps its own copy of the legal name and NIT and is
+    kept for **about 5 years** from its date, **to be confirmed with a lawyer**; deleting a customer does not
+    remove them and nothing deletes them automatically.
+  - **No read-only access by domain:** Google only works for a verified contact e-mail; being a user of the
+    domain (`hd`) grants no access.
+  - **Admin e-mail confirmed at purchase:** it counts as verified (it receives the reminders even if it never
+    signed in).
+  - **Cancellation and erasure:** requesting it opens a human case; the service is first cancelled at
+    ResellerClub and only then is the data erased (`erase-subject` does not proceed while a subscription is not
+    cancelled).
+  - **Merging customers:** manual.
 
 ## 1. Decisions taken where the brief left a choice
 
@@ -53,7 +55,7 @@
 | Style                        | No brand tokens exist in this repo: neutral dark navy / white, system fonts, no external resources.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | Audit                        | Reuses the append-only `audit_log` (tool = `account:<event>`, role `customer`/`board`/`system`/`agent`) with pseudonymous actors only (`customer:cus_…`, `email:<HMAC prefix>`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | Cases                        | Reuses `cases` with a new category `account_change` (+ `account_review` board task). Only the board can resolve it.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| Document storage             | No storage exists yet: `DocumentStorage` port with a **not-configured** adapter. Invoice PDFs show "documento aún no disponible" until an adapter exists; receipts are printable HTML rendered from charge data.                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| Document storage             | `DocumentStorage` port: with `STORAGE=postgres` fiscal PDFs live in `fiscal_documents` (migration 007), otherwise an in-memory adapter. An invoice without a stored PDF shows "documento aún no disponible"; receipts are printable HTML rendered from charge data.                                                                                                                                                                                                                                                                                                                                                                             |
 | Reminder link                | Plain `ACCOUNT_PORTAL_ORIGIN/cuenta` (no token): reminders sit in the outbox for approval and can be forwarded; sign-in is by code.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | Multiple accounts per e-mail | The session is bound to one contact; the dashboard offers "Cambiar de cuenta" among customers where the same e-mail is an active contact.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 
@@ -118,7 +120,8 @@ the matching subscription (same customer, product type and domain) is extended.
 
 With `INVOICING_ENABLED=true` the payment transaction writes an invoice job instead of the `invoice_due` task; the
 invoice is requested from the invoicing provider by e-mail, and its PDF reply is validated, stored and e-mailed to
-the customer ([siat-invoicing.md](siat-invoicing.md)). The renewal acceptance form in Mi cuenta asks for the
+the customer ([siat-invoicing.md](siat-invoicing.md)); that delivery e-mail waits for board approval with the code
+default `INVOICE_EMAIL_DIRECT_SEND=false` and is automatic with `true`, the production setting (owner decision). The renewal acceptance form in Mi cuenta asks for the
 billing data (NIT or CI and razón social, prefilled from the customer record) before the QR; both may be left
 blank — "Si no nos das NIT y razón social, no emitimos factura." — and the order is then "sin factura" (no invoice
 is requested; Mi cuenta shows "Sin factura (no se proporcionó NIT ni razón social)" on its receipt and
@@ -152,8 +155,9 @@ its SLA (and cancels jobs that never reached the provider, need review, or passe
 The IP is the socket address, or the **last** `X-Forwarded-For` entry with `TRUST_PROXY=true` (same rule as #10).
 
 > **Resolved (owner, 6 Dec 2026) — exception to "every outbound message needs approval".** A sign-in code that
-> waits for approval is useless, so the OTP e-mail is sent directly. It is the **single** documented exception:
-> user-initiated, security-only content, no marketing, only to an existing contact. `AUTH_OTP_DIRECT_SEND=true`
+> waits for approval is useless, so the OTP e-mail is sent directly. It is a documented exception (the other one is
+> the SIAT invoice delivery e-mail when `INVOICE_EMAIL_DIRECT_SEND=true`): user-initiated, security-only content,
+> no marketing, only to an existing contact. `AUTH_OTP_DIRECT_SEND=true`
 > (default); the flag stays so it can be turned off, which disables e-mail sign-in (Google stays possible if
 > enabled).
 
@@ -174,7 +178,7 @@ third layer. The only state-changing `GET` is the Google callback, protected by 
 
 ### Google (OIDC), off by default
 
-`AUTH_GOOGLE_ENABLED=true` + client id/secret + `AUTH_GOOGLE_REDIRECT_URL` (must be
+`AUTH_GOOGLE_ENABLED=true` + `GOOGLE_OAUTH_CLIENT_ID` / `GOOGLE_OAUTH_CLIENT_SECRET` + `AUTH_GOOGLE_REDIRECT_URL` (must be
 `<ACCOUNT_PORTAL_ORIGIN>/cuenta/google/callback`). Authorization code flow with PKCE S256, `state` and `nonce`
 kept in an HMAC-signed 10-minute `__Host-ot_oidc` cookie. ID token verified with `jose` against Google's JWKS:
 RS256, `iss` ∈ {`https://accounts.google.com`, `accounts.google.com`}, `aud` = client id, `exp`, `nonce`,
@@ -188,6 +192,7 @@ domain-wide or read-only access (owner decision, 6 Dec 2026). Unverified contact
 
 | Route                                       | Method | Purpose                                                    |
 | ------------------------------------------- | ------ | ---------------------------------------------------------- |
+| `/` (portal origin only)                    | GET    | `302` → `/cuenta` (the same path on other hosts stays 404) |
 | `/cuenta`                                   | GET    | login, or the dashboard                                    |
 | `/cuenta/ingresar`, `/cuenta/verificar`     | POST   | request / verify code                                      |
 | `/cuenta/google`, `/cuenta/google/callback` | GET    | Google sign-in                                             |
@@ -221,7 +226,8 @@ context (customer id, legal name, subscriptions summary, open cases) and binds t
 
 None takes a customer id: without the binding they return `forbidden`, and a subscription of another customer
 is `not_found`. A conversation already bound to one customer is never rebound to another (the second link is
-refused). `create_handoff_link` (WhatsApp) cannot use the `account` reason.
+refused). `create_handoff_link` (WhatsApp) cannot use the `account` reason. In a bound conversation
+`get_billing_details` / `set_billing_details` (also `web_attention`) act on that customer's orders only.
 
 ## 7. Renewal reminders
 
@@ -289,10 +295,11 @@ conversation.
 ## 11. What the owner must configure
 
 1. Resend: verified sender domain; `RESEND_API_KEY`, `AUTH_EMAIL_FROM` (and optionally `NOTICES_EMAIL_FROM`).
-2. `ACCOUNT_PORTAL_ENABLED=true`, `ACCOUNT_PORTAL_ORIGIN` (a dedicated https origin, e.g. `https://cuenta.example.bo`, that reaches this service at `/cuenta`),
+2. `ACCOUNT_PORTAL_ENABLED=true`, `ACCOUNT_PORTAL_ORIGIN` (a dedicated https origin, e.g. `https://<your-portal-host>`, that reaches this service at `/cuenta`),
    `AUTH_CODE_PEPPER` (≥ 32 random chars, secret manager; rotating it invalidates open codes and CSRF forms).
 3. Google (optional): OAuth client "Web application" with redirect URI
-   `<ACCOUNT_PORTAL_ORIGIN>/cuenta/google/callback`, scopes `openid email`; set the three variables and
+   `<ACCOUNT_PORTAL_ORIGIN>/cuenta/google/callback`, scopes `openid email`; set `GOOGLE_OAUTH_CLIENT_ID`,
+   `GOOGLE_OAUTH_CLIENT_SECRET`, `AUTH_GOOGLE_REDIRECT_URL` and
    `AUTH_GOOGLE_ENABLED=true`.
 4. WhatsApp: a **Utility** template (3 body parameters above) and `RENEWAL_REMINDER_WA_TEMPLATE`.
 5. Schedule `pnpm board renewal-reminders` daily and keep `pnpm privacy:purge` daily.
@@ -306,8 +313,10 @@ conversation.
 The questions left open in the first version of this document were decided by the owner on 6 Dec 2026. They are
 rules now, not questions:
 
-1. **OTP sent directly.** The sign-in code e-mail is the single documented exception to "every outbound message
-   needs approval" (user-initiated, security-only, no marketing). `AUTH_OTP_DIRECT_SEND=true` stays the default;
+1. **OTP sent directly.** The sign-in code e-mail is a documented exception to "every outbound message needs
+   approval" (user-initiated, security-only, no marketing); the other is the SIAT invoice delivery e-mail, which is
+   automatic only with `INVOICE_EMAIL_DIRECT_SEND=true` (code default `false`; production uses `true`, owner
+   decision). `AUTH_OTP_DIRECT_SEND=true` stays the default;
    the flag remains so it can be turned off, which disables e-mail sign-in.
 2. **Mid-term seat changes open a human case** (`seats_now`): no proration, not self-service. More seats are
    self-service only as a renewal from the next term.

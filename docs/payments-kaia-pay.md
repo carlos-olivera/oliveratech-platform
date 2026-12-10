@@ -1,5 +1,9 @@
 # Payments: Kaia Pay integration
 
+[English](payments-kaia-pay.md) · [Español](payments-kaia-pay.es.md)
+
+> Kaia Pay is an **invite-only beta**. Test against its sandbox.
+
 > **Contract: provisional (2026-12-01)**, relayed by the provider's agent, **not yet verified against
 > the live server — TODO-sync-with-kaia-pay.** Every assumption below that depends on the provider is
 > isolated in `src/adapters/payments/kaia-pay/` and must be confirmed in the sandbox before production.
@@ -12,7 +16,7 @@ Code: `src/adapters/payments/kaia-pay/rest-provider.ts` (REST client),
 
 - We do **not** build a payment gateway. Kaia Pay creates QR charges and notifies payments; we are a
   merchant client.
-- We do **not** implement the settlement rail. The rail (Tesabiz) is internal to Kaia Pay: no
+- We do **not** implement the settlement rail. The settlement rail is internal to Kaia Pay: no
   `encript64`, no JWS of the rail, and we never call or expose the rail's internal webhook endpoint.
 - Kaia Pay does **not** custody funds; payouts go to the merchant's bank account.
 
@@ -65,19 +69,19 @@ Anything else is treated as `INVALID_RESPONSE`.
 
 ## 6. Creating a charge — `POST /v1/charges`
 
-| Aspect                        | Behaviour                                                                                                                                                                                                |
-| ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `Idempotency-Key`             | Required, 8–64 chars. Derived only from the quote id: `oat-q-` + first 40 hex of sha256(`charge:<quoteId>`). One quote ⇒ at most one charge.                                                             |
-| `409 IDEMPOTENCY_KEY_REUSED`  | Fail closed: charge `failed`, order `awaiting_human`, `payment_review` task. Indicates a bug on our side.                                                                                                |
-| `409 IDEMPOTENCY_IN_PROGRESS` | Retry with backoff and the **same** key (bounded); afterwards the charge stays `creating` and a later call retries with the same key.                                                                    |
-| Network error / timeout       | Outcome unknown; charge stays `creating`; retry is safe with the same key.                                                                                                                               |
-| `amount`                      | BOB decimal with exactly 2 decimals, converted exactly from integer minor units (no float arithmetic). Only BOB is supported.                                                                            |
-| `description`                 | ≤ 120 chars, non-personal (`Pedido <order id suffix>`).                                                                                                                                                  |
-| `usoUnico`                    | `true` (one-time QR).                                                                                                                                                                                    |
-| `externalReference`           | our quote id.                                                                                                                                                                                            |
-| `metadata`                    | `{ orderId, quoteId }` only — no PII.                                                                                                                                                                    |
-| Optional                      | `tiempoDuracion` (QR minutes, 1–999, from `KAIA_PAY_QR_DURATION_MINUTES`); `nombreComercio` (≤ 20, from `KAIA_PAY_MERCHANT_DISPLAY_NAME`). `fechaVencimiento` is supported by the provider but not sent. |
-| QR lifetime                   | Provider default is 15 minutes; we **always use `expiresAt` from the response**, never a computed value.                                                                                                 |
+| Aspect                              | Behaviour                                                                                                                                                                                                |
+| ----------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Idempotency-Key`                   | Required, 8–64 chars. Derived only from the quote id: `oat-q-` + first 40 hex of sha256(`charge:<quoteId>`). One quote ⇒ at most one charge.                                                             |
+| `409 IDEMPOTENCY_KEY_REUSED`        | Fail closed: charge `failed`, order `awaiting_human`, `payment_review` task. Indicates a bug on our side.                                                                                                |
+| `409 IDEMPOTENCY_IN_PROGRESS`       | Retry with backoff and the **same** key (bounded); afterwards the charge stays `creating` and a later call retries with the same key.                                                                    |
+| Network error / timeout / 5xx / 429 | Outcome unknown; charge stays `creating`; retry is safe with the same key.                                                                                                                               |
+| `amount`                            | BOB decimal with exactly 2 decimals, converted exactly from integer minor units (no float arithmetic). Only BOB is supported.                                                                            |
+| `description`                       | ≤ 120 chars, non-personal (`Pedido <order id suffix>`).                                                                                                                                                  |
+| `usoUnico`                          | `true` (one-time QR).                                                                                                                                                                                    |
+| `externalReference`                 | our quote id.                                                                                                                                                                                            |
+| `metadata`                          | `{ orderId, quoteId }` only — no PII.                                                                                                                                                                    |
+| Optional                            | `tiempoDuracion` (QR minutes, 1–999, from `KAIA_PAY_QR_DURATION_MINUTES`); `nombreComercio` (≤ 20, from `KAIA_PAY_MERCHANT_DISPLAY_NAME`). `fechaVencimiento` is supported by the provider but not sent. |
+| QR lifetime                         | Provider default is 15 minutes; we **always use `expiresAt` from the response**, never a computed value.                                                                                                 |
 
 `201` response fields used: `chargeId`, `reference`, `status`, `amount`, `amountCents`, `currency`,
 `expiresAt`, `qr.payload`, `qr.imagePngBase64`, `qr_image_url`, `qr_page_url`. QR data is **passed
@@ -139,17 +143,19 @@ Per the provisional contract some event types are delivered by default and other
 `webhook.test` can be triggered to check delivery (TODO-sync-with-kaia-pay: confirm which are default).
 Handling:
 
-| Event                                                    | Handling                                                              |
-| -------------------------------------------------------- | --------------------------------------------------------------------- |
-| `charge.paid` (incl. `status: paid_late` / `late: true`) | The **only** event that can mark paid (see §11)                       |
-| `charge.expired` / `charge.cancelled`                    | Charge and order (if still `charge_issued`) → `expired` / `cancelled` |
-| `charge.failed`                                          | Charge `failed`; order `awaiting_human` + `payment_review`            |
-| `settlement.confirmed`                                   | Settlement ledger entry + reconciliation (see §12)                    |
-| `settlement.rejected`                                    | `settlement_alert` task                                               |
-| `merchant.status_changed`                                | `merchant_status` task                                                |
-| `webhook.test`                                           | Recorded as a test event                                              |
-| `charge.created`                                         | Ignored (informational)                                               |
-| anything else                                            | Ignored (`unknown_event_type`)                                        |
+| Event                                                    | Handling                                                                              |
+| -------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| `charge.paid` (incl. `status: paid_late` / `late: true`) | The **only** event that can mark paid (see §11)                                       |
+| `charge.expired` / `charge.cancelled`                    | Charge and order (if still `charge_issued`) → `expired` / `cancelled`                 |
+| `charge.failed`                                          | Charge `failed`; order (if still `charge_issued`) `awaiting_human` + `payment_review` |
+| `settlement.confirmed`                                   | Settlement ledger entry + reconciliation (see §12)                                    |
+| `settlement.rejected`                                    | `settlement_alert` task                                                               |
+| `merchant.status_changed`                                | `merchant_status` task                                                                |
+| `webhook.test`                                           | Recorded as a test event                                                              |
+| `charge.created`                                         | Ignored (informational)                                                               |
+| anything else                                            | Ignored (`unknown_event_type`)                                                        |
+
+`charge.expired` / `charge.failed` / `charge.cancelled` for a charge that is already `paid` are ignored.
 
 `charge.cancelled` and `merchant.status_changed` are opt-in at the provider; the registration template
 printed by `pnpm board kaia-pay-webhook-help` subscribes to them.
@@ -188,10 +194,15 @@ curl -s -X POST "http://localhost:8080/webhooks/payments/kaia-pay" \
 
 - Only a verified `charge.paid` event can mark paid, and only when the event's charge (by `chargeId` and/or
   `KPY-` reference, which must agree) is one we issued and `amount`, `amountCents` and `currency` match the
-  charge and quote exactly, and the provider did not flag `amountMismatch`. Otherwise: `payment_review`
-  task, event `rejected`.
-- **Late payment on an expired quote** (`late: true` / `paid_late`, or payment after the order expired):
-  recorded (ledger + invoice task), order `paid` then immediately `awaiting_human`; never auto-provisioned.
+  charge and quote exactly, the event `status` is `paid` or `paid_late`, and the provider did not flag
+  `amountMismatch`. Otherwise: `payment_review` task, event `rejected`.
+- **Payment after the quote expired** (the quote's `valid_until` has passed, or the order is already
+  `expired`; with or without `late: true` / `paid_late`): recorded (ledger + invoice job or `invoice_due`
+  task), order `paid` then immediately `awaiting_human` + `payment_review`; never auto-provisioned. A
+  `paid_late` event inside the quote's validity is processed as a normal payment (order `paid`; the ledger
+  entry keeps `status: paid_late`).
+- A payment for an order in any other state (not `charge_issued` or `expired`) is recorded and invoiced,
+  and opens a `payment_review` task.
 - Status polls and `refresh` never mark paid. Screenshots are never accepted.
 
 ### Ledger on payment

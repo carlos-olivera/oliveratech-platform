@@ -1,5 +1,7 @@
 # Security Policy
 
+[English](SECURITY.md) · [Español](SECURITY.es.md)
+
 ## Reporting a vulnerability
 
 Please report vulnerabilities **privately** through GitHub:
@@ -46,7 +48,9 @@ Core design answers:
   `EMBEDDINGS_API_KEY`, `DATABASE_URL` credentials, agent bearer tokens, `BOARD_TOKEN`, `AUTH_CODE_PEPPER`,
   `RESEND_API_KEY`, `RESEND_WEBHOOK_SECRET`, `GOOGLE_OAUTH_CLIENT_SECRET`, `OT_RC_API_KEY` (and `OT_RC_AUTH_USERID`),
   `OT_RC_PROXY_URL`, `OT_GROKBOT_FINANCE_WEBHOOK_SECRET`, `OT_FINANCE_RELEASE_TOKEN`, `OT_RC_LIMITS_ADMIN_TOKEN` (must
-  differ from the release token). Keep them in a
+  differ from the release token), `WHATSAPP_APP_SECRET`, `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_VERIFY_TOKEN`,
+  `ELEVENLABS_WEBHOOK_SECRET` (and `_PREVIOUS`), `ELEVENLABS_API_KEY`, `WEB_SUBJECT_PEPPER`, `POSTHOG_API_KEY`,
+  `ANALYTICS_PSEUDONYM_KEY`. Keep them in a
   secret manager; never commit `.env`, real price tables or the private KB (all git-ignored).
 - Agent tokens are 256-bit random values shown once by `pnpm board create-agent`; only their SHA-256 is
   stored. The board credential is checked by comparing SHA-256(`BOARD_TOKEN`) with `BOARD_TOKEN_SHA256` in
@@ -87,18 +91,21 @@ front). See [docs/resellerclub-balance.md](docs/resellerclub-balance.md).
 - Sensitive account changes are never automatic: they open a case for a human. So does closing the account /
   erasing data: the service is cancelled at the vendor first, and `erase-subject` defers until it is.
 - Google sign-in only for a verified contact e-mail (session bound to it); no domain-wide or read-only access.
-- Sign-in codes are the single documented exception to "outbound needs approval" (owner decision, 6 Dec 2026).
+- Sign-in codes are a documented exception to "outbound needs approval" (owner decision, 6 Dec 2026); the
+  SIAT invoicing e-mails are the others (see below).
 - Details and threats: [docs/customer-accounts.md](docs/customer-accounts.md), threat model §19.
 
 ## Tax invoicing (SIAT)
 
-- Invoices are requested by e-mail from an authorized provider only by the invoicing worker after a verified
+- Invoices are requested by e-mail from the invoicing provider only by the invoicing worker after a verified
   payment, exactly once per charge (transactional outbox, one live job per charge, a unique `OT-FAC` reference,
   Message-ID and Resend idempotency key reused on retries, `SKIP LOCKED` leases, compare-and-set acceptance of the
   reply). No MCP tool can request, resend, void, accept replies or add lines (`invoice:issue`, `invoice:void`
   forbidden); those are board CLI commands, voids with an open case.
-- Automatic e-mail goes only to the single configured provider address (documented exception); customer e-mails
-  wait for approval by default.
+- Invoice requests go automatically only to the single configured provider address (documented exception).
+  Delivering the issued invoice to the customer's invoice e-mail is also automatic in production
+  (`INVOICE_EMAIL_DIRECT_SEND=true`, owner decision, documented exception); with the code default (`false`) that
+  e-mail waits for board approval like other outbound messages.
 - Provider replies: Svix-verified, replay-protected webhook; sender allow-list plus DMARC or aligned DKIM; SSRF-guarded,
   size-capped attachment download; bounded PDF checks (never rendered); unmatched/conflicting/duplicate replies go
   to a human, never to a customer.
@@ -113,11 +120,27 @@ front). See [docs/resellerclub-balance.md](docs/resellerclub-balance.md).
   Svix headers, HMAC-SHA256 over `${svix-id}.${svix-timestamp}.${raw body}`, constant-time, ±5 min; delivery ids
   and received e-mail ids are unique (replays are no-ops); 401 on failure.
 
+## Other webhooks and public endpoints
+
+- **WhatsApp** (`WHATSAPP_ENABLED=true`): `X-Hub-Signature-256` (HMAC-SHA256 of the raw body with
+  `WHATSAPP_APP_SECRET`) verified in constant time before parsing; the GET handshake compares the verify token in
+  constant time; deliveries and messages are deduplicated. Threat model §15.
+- **ElevenLabs post-call** (`POST /webhooks/elevenlabs/post-call`, only with `ELEVENLABS_ENABLED=true`):
+  `ElevenLabs-Signature` HMAC over the raw body, constant-time, timestamp tolerance, previous secret accepted during
+  rotation, idempotent by conversation id; events from agents outside `ELEVENLABS_AGENT_IDS` are ignored. The
+  public `GET /public/web-agent/status` returns availability and configured limits only, with CORS limited to
+  the configured origins and a per-IP rate limit. Threat model §18.
+- **Analytics relay** (`POST /public/analytics/event`, active with `POSTHOG_API_KEY` + `POSTHOG_HOST`, off with
+  `ANALYTICS_RELAY_ENABLED=false`): allowed origins only, strict allow-listed event schemas, body-size limit and
+  per-IP rate limit; the IP is never logged, stored or forwarded, no request header is forwarded and no cookie is
+  set. Threat model §16, [docs/analytics.md](docs/analytics.md).
+
 ## Least privilege
 
 - **Agents:** per-role tool allow-lists, deny by default; the tool list itself is filtered per role; every
   call is re-authorized, rate-limited per agent and audited (no arguments or results stored).
-- **Humans:** privileged operations exist only in the board CLI behind the board credential.
+- **Humans:** privileged operations exist only in the board CLI behind the board credential, plus the
+  token-protected `/admin/rc/*` endpoints of the ResellerClub balance gate (only with `OT_RC_ENABLED=true`).
 - **Database:** run the application with a role that has only `SELECT, INSERT` on `ledger_entries`, and
   run migrations with a separate role ([docs/deployment.md](docs/deployment.md)). The ledger also rejects
   `UPDATE`/`DELETE`/`TRUNCATE` with triggers.
@@ -128,7 +151,8 @@ front). See [docs/resellerclub-balance.md](docs/resellerclub-balance.md).
 
 - `NODE_ENV=production` (enables the boot guards: Postgres required, fake payment provider, mock invoicing
   provider and dev bootstrap rejected, example KB rejected, explicit price source required, `DNS_RESOLVER=node` required).
-- HTTPS termination in front of the service; expose only `/mcp`, the webhook paths, `/healthz` and (when the
-  portal is enabled) `/cuenta`. Set `TRUST_PROXY=true` only behind a proxy that appends `X-Forwarded-For`.
+- HTTPS termination in front of the service; expose only `/mcp`, the webhook paths, `/healthz` and, when the
+  corresponding feature is enabled, `/cuenta` (portal), `/public/web-agent/status`, `/public/analytics/event` and
+  `/admin/rc/*`. Set `TRUST_PROXY=true` only behind a proxy that appends `X-Forwarded-For`.
 - Rotate agent tokens (`deactivate-agent` + `create-agent`) and webhook secrets periodically.
 - Run `pnpm audit` and keep dependencies current.
