@@ -453,12 +453,12 @@ describe('Resend Inbound client (injected fetch; SSRF guard)', () => {
       attachments: [{ id: 'att_1', filename: 'f.pdf', contentType: 'application/pdf', size: pdf.length }],
     });
     expect((await c.downloadAttachment('rcv_1', 'att_1', MAX_PDF_BYTES)).equals(pdf)).toBe(true);
-    const dl = calls.find((x) => x.url.startsWith('https://cdn.resend.app/'))!;
+    const dl = calls.find((x) => new URL(x.url).hostname === 'cdn.resend.app')!;
     expect(dl.auth).toBeNull();
     expect(dl.redirect).toBe('error');
     expect(
       calls
-        .filter((x) => x.url.startsWith('https://api.resend.test'))
+        .filter((x) => new URL(x.url).hostname === 'api.resend.test')
         .every((x) => x.auth === 'Bearer re_REPLACE_ME_fixture'),
     ).toBe(true);
     await expect(c.downloadAttachment('rcv_2', 'att_1', MAX_PDF_BYTES)).rejects.toMatchObject({
