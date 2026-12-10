@@ -112,7 +112,7 @@ export function pendingBalanceNoticeEs(o: {
     (o.withInvoice
       ? 'Tu factura está siendo emitida, te llega por correo apenas la emita nuestro proveedor. '
       : '') +
-    '¿Querés continuar?'
+    '¿Deseas continuar?'
   );
 }
 
@@ -132,7 +132,7 @@ export function licenseActiveEmailEs(r: {
     text:
       `Hola:\n\nTu licencia ${r.plan} (${r.seats} ${r.seats === 1 ? 'usuario' : 'usuarios'})${what} ya está activa.\n` +
       `Pedido: ${customerOrderRef(r.orderId)}.\n\n` +
-      'Si necesitás ayuda con la configuración, escribinos por nuestros canales de atención.',
+      'Si necesitas ayuda con la configuración, escríbenos por nuestros canales de atención.',
   };
 }
 
@@ -143,7 +143,7 @@ export function activationDelayEmailEs(r: { orderId: string }): { subject: strin
     text:
       `Hola:\n\nTu pago del pedido ${customerOrderRef(r.orderId)} está confirmado, pero la activación de tu ` +
       'licencia está tardando más de lo que te indicamos. Estamos trabajando para activarla lo antes posible.\n\n' +
-      'Si preferís no esperar, podés pedir la devolución de tu pago escribiéndonos por nuestros canales de ' +
+      'Si prefieres no esperar, puedes pedir la devolución de tu pago escribiéndonos por nuestros canales de ' +
       'atención: una persona del equipo lo gestiona.\n\n' +
       'Disculpá las molestias.',
   };

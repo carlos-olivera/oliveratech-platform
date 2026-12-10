@@ -124,7 +124,7 @@ razón social):
 Los pedidos "sin factura" (NIT y razón social en blanco: no se emite factura) omiten la frase de la factura:
 
 > Tu licencia se activa dentro de las 2 horas hábiles siguientes al pago (lunes a viernes y sábados hasta las
-> 16:00). ¿Querés continuar?
+> 16:00). ¿Deseas continuar?
 
 Fuera del horario hábil, "dentro de las 2 horas hábiles siguientes al pago" pasa a ser "el próximo día hábil antes
 de las 10:00" (en ambas variantes). La frase de la factura sigue la misma regla que la facturación al pagar

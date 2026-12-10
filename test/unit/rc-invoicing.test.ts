@@ -194,7 +194,7 @@ const notice = (eta: string, withInvoice: boolean) =>
   (withInvoice
     ? 'Tu factura está siendo emitida, te llega por correo apenas la emita nuestro proveedor. '
     : '') +
-  '¿Querés continuar?';
+  '¿Deseas continuar?';
 
 /** Pending-balance quote with the terms accepted; billing identity not recorded yet. */
 async function pendingQuote(h: Harness) {
@@ -360,7 +360,7 @@ describe('Reseller provider pending-balance notice × invoice choice (billing id
 
     r = await render();
     expect(r.v.activationNotice).toBe(notice(ETA_HOURS, false));
-    expect(r.page).toContain('16:00). ¿Querés continuar?');
+    expect(r.page).toContain('16:00). ¿Deseas continuar?');
     expect(r.page).not.toContain('Tu factura está siendo emitida');
     const done = await h.services.accounts.acceptAndCharge({
       customerId: customer!.id,
