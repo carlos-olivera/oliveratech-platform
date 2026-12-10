@@ -37,6 +37,10 @@ flowchart LR
   CORE --> PROVAPI[Provider REST API]
   CORE --> EMB[Embeddings API - optional]
   CORE --> PH[PostHog EU - optional, pseudonymous events]
+  FIN[Finance agent + OT_FINANCE_RELEASE_TOKEN] -- Bearer --> REL[/POST /admin/rc/release-pending/]
+  REL --> CORE
+  CORE -- allow-listed egress IP --> RC[ResellerClub HTTP API - optional]
+  CORE -- HMAC-signed JSON --> FWH[Finance webhook - optional]
 ```
 
 LLM agents are treated as **semi-trusted**: authenticated, but assumed to be manipulable by customer
@@ -295,6 +299,42 @@ _New public surface `/cuenta` and passwordless sign-in. Details: [customer-accou
   the owner on 6 Dec 2026 as the single documented exception, `AUTH_OTP_DIRECT_SEND`); reminders are outbox items
   approved by the board by default and re-checked as stale at delivery.
 
+### 20. Wholesaler balance gate: ResellerClub key, release endpoint, double-buy, races, alerts (S, T, I, E, D)
+
+Only with `OT_RC_ENABLED=true` (details: [resellerclub-balance.md](resellerclub-balance.md)).
+
+- **Money moved by agents**: impossible by construction. No tool takes amounts or balances; the RC cost comes
+  from deployment config (`OT_RC_COST_TABLE_JSON`) or the quote; buying happens only in code after a verified
+  payment, inside USD caps per order/day; there is no top-up or refund code path. The new MCP tools are
+  `accept_activation_notice` (records a customer acceptance, sales/web_attention) and the read-only
+  `get_wholesaler_reconciliation` (finance_supervisor/ceo); the forbidden-name list still holds.
+- **Double buy** (redelivered webhook, repeated advance, concurrent release runs, replicas): order transitions
+  are guarded (`data_confirmed`/`awaiting_balance → provisioning` succeeds once) and an `rc_order_attempt` ledger
+  row with a unique index per order is written in the same transaction BEFORE calling RC. An order that already
+  has an attempt is never bought again automatically (held for humans). An RC timeout is treated as "may exist"
+  (board task), never retried.
+- **Reservation races**: every reservation, activation claim and release run locks the single
+  `rc_balance_state` row (`SELECT … FOR UPDATE`) and computes `available = balance − active reservations` under
+  it; awaiting orders are additionally locked `FOR UPDATE SKIP LOCKED`. Tested with two service instances on one
+  database. The balance itself is read before the lock (an RC call is never made while holding it); a stale read
+  can only make the gate more conservative relative to newer reservations, and the real balance is re-read right
+  before every RC order.
+- **Release endpoint** (S, E, D): disabled (404) without `OT_FINANCE_RELEASE_TOKEN` (≥ 32 chars) or with the gate
+  off; constant-time comparison of sha256 digests; per-IP rate limit before authentication; 1 KiB strict body.
+  A stolen token can only trigger what finance may do anyway — activate paid orders that the real balance and the
+  caps cover; it cannot choose orders, amounts or recipients. Responses contain order ids and USD figures only.
+- **RC API key** (I): secret, redacted by key name and by the `api-key=`/`auth-userid=` value pattern; never
+  in error messages; the balance URL carries it as RC documents, so it is never logged by us and the egress
+  proxy must tunnel HTTPS without URL logging (open item for the deployment). The base URL is https-only.
+- **Finance webhook** (S, T, I): HMAC-SHA256 over `"<t>.<raw body>"` with a ≥ 32-char secret; payload limited to
+  order ref, SKU, quantity, term, USD figures and the razón social; one retry at most, 5 s timeout, detached from
+  the money path. Receivers must check the timestamp and dedupe by delivery id (replay).
+- **Alert spam / mail bombing** (D): low-balance alerts at most once per 12 h (atomic DB claim); SLA alerts and
+  customer delay notices once per order (atomic `sla_breached_at`); awaiting alerts once per entry into the
+  state; recipients come from config (finance) or the customer's own e-mail on file.
+- **Customer-facing promise** (T, R): the notice text is fixed in code (es-BO) and its acceptance is stored with a
+  timestamp before any QR; agents are told to read it verbatim.
+
 ## Residual risks and open items
 
 | Item                                                                                                                                                                                       | Status                                                                                                                                                                                                                                                                                                                                                                     |
@@ -313,4 +353,6 @@ _New public surface `/cuenta` and passwordless sign-in. Details: [customer-accou
 | Public, unauthenticated landing analytics relay (`POST /public/analytics/event`): non-browser clients can forge an allowed Origin and send fake allow-listed events                        | Accepted (trend data only, no business effect); mitigated by origin allow-list, body cap, per-IP rate limit (in-process), allow-listed event names/properties, no PII/IP forwarded, fire-and-forget forward                                                                                                                                                                |
 | `/healthz` is a liveness check only (does not test the DB)                                                                                                                                 | Accepted                                                                                                                                                                                                                                                                                                                                                                   |
 | KB-gap question text may still contain a customer name or an unusual identifier format after automatic redaction                                                                           | Accepted; not linked to a person, purged by retention, agents instructed not to include names                                                                                                                                                                                                                                                                              |
+| ResellerClub response formats are unverified; the balance read carries the API key in its URL (as documented by RC)                                                                        | Verify with a first call from the allow-listed IP before enabling; egress proxy must not log URLs (docs/resellerclub-balance.md §10)                                                                                                                                                                                                                                       |
+| Finance release token is a static bearer secret                                                                                                                                            | Rotate via config; endpoint rate-limited and limited to what the real balance and caps allow                                                                                                                                                                                                                                                                               |
 | The redaction patterns may not recognise every provider-specific secret format                                                                                                             | Keep secrets out of log fields; extend patterns as needed                                                                                                                                                                                                                                                                                                                  |
