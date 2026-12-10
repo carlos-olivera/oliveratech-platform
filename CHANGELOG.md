@@ -7,6 +7,35 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+### Added (reseller provider balance gate — inert unless `OT_RC_ENABLED=true`)
+
+- Quote-time balance gate for `workspace`: wholesale cost from `OT_RC_COST_TABLE_JSON` (USD minor per
+  seat-month; fallback to the quote's USD equivalent, `cost_source=fallback_quote`) plus
+  `OT_RC_BALANCE_MARGIN_PCT` is compared with the live reseller provider balance minus active reservations. Covered →
+  race-safe reservation (locked `rc_balance_state` row) and automatic activation through RC after payment (real
+  balance re-checked, `rc_order_attempt` row unique per order before the RC call: never buys twice). Not covered
+  or balance unreadable → `fulfillment_mode=pending_balance` with a fixed es-BO activation notice; the QR is
+  refused (`balance_notice_not_accepted`) until `accept_activation_notice` records the customer's acceptance
+  (also via the "Mi cuenta" quote page). New USD caps `OT_RC_MAX_ORDER_USD` (150) and `OT_RC_MAX_DAY_USD` (250,
+  La Paz day) send orders to `cap_review`.
+- Order state `awaiting_balance` (`paid | data_confirmed → awaiting_balance → provisioning | awaiting_human |
+cancelled`), counted as paid. Entering it sends a finance e-mail (`OT_FINANCE_ALERT_EMAIL`, Resend notices
+  sender) and a signed webhook (`OT_GROKBOT_FINANCE_WEBHOOK_URL`, `X-OT-Signature: t=…,v1=HMAC-SHA256`). SLA
+  paid_at + 2 business hours (new business calendar, `OT_BUSINESS_HOURS_WEEKDAY`/`_SATURDAY`): once per order a
+  finance alert, a customer delay e-mail offering a refund and a `refund_option` board task (no money moves).
+- Finance release: `POST /admin/rc/release-pending` (Bearer `OT_FINANCE_RELEASE_TOKEN`, 404 when unset,
+  rate-limited) and `pnpm rc:release [--dry-run]` — real balance, FIFO by payment, caps, customer "licencia activa"
+  e-mail, `rc.release.completed` webhook; concurrent runs cannot double-activate. `pnpm rc:sla-check`,
+  `pnpm rc:reconcile` and the read-only MCP tool `get_wholesaler_reconciliation` (finance_supervisor, ceo).
+- Low-balance alert (`OT_RC_LOW_BALANCE_USD`, default 2 × the 12-month `ws-standard` cost or USD 100) at most once
+  per 12 h. Append-only `rc_ledger` (reservations, attempts, debits, failures, balance snapshots).
+- Ports/adapters: `ResellerProviderClient` (HTTP adapter with configurable base URL for the allow-listed egress IP;
+  fake for tests/dev), `WorkspaceWholesaler` on top of it, `FinanceWebhookSender`, `InvoiceEnqueuer` (called once
+  per verified payment after commit; no-op default, the `invoice_due` task stays), no-op WhatsApp licence hook.
+- Migration `008_rc_balance.sql` (additive; 007 is reserved by another branch — the runner already tolerates
+  gaps, the unit test now requires unique increasing numbers instead of contiguous ones). Docs:
+  [docs/reseller-provider-balance.md](docs/reseller-provider-balance.md).
+
 ### Added
 
 - Price-table entries accept an optional `operation` (`new` | `renewal`), so a product can price a renewal or
