@@ -150,13 +150,19 @@ describe.skipIf(!DATABASE_URL)('reseller provider balance gate on Postgres (inte
     // Append-only RC ledger; one attempt per order.
     const ins = (id: string, kind: string) =>
       pool.query(
-        `INSERT INTO rc_ledger (id, order_id, kind, amount_usd_minor, created_by, created_at) VALUES ($1, 'ord_pre8', $2, 1, 't', now())`,
+        `INSERT INTO rc_ledger (id, order_id, kind, currency, amount_minor, created_by, created_at) VALUES ($1, 'ord_pre8', $2, 'BOB', 1, 't', now())`,
         [id, kind],
       );
     await ins('rcl_a', 'rc_order_attempt');
     await expect(ins('rcl_b', 'rc_order_attempt')).rejects.toThrow();
-    await expect(pool.query(`UPDATE rc_ledger SET amount_usd_minor = 2`)).rejects.toThrow(/append-only/);
+    await expect(pool.query(`UPDATE rc_ledger SET amount_minor = 2`)).rejects.toThrow(/append-only/);
     await expect(pool.query(`DELETE FROM rc_ledger`)).rejects.toThrow(/append-only/);
+    // Currency is explicit on every ledger row.
+    await expect(
+      pool.query(
+        `INSERT INTO rc_ledger (id, order_id, kind, currency, amount_minor, created_by, created_at) VALUES ('rcl_c', 'ord_pre8', 'reservation', 'BOLIVIANOS', 1, 't', now())`,
+      ),
+    ).rejects.toThrow();
 
     // The branch holding 007 merges later: the runner applies it after 008.
     await writeFile(
@@ -185,15 +191,15 @@ describe.skipIf(!DATABASE_URL)('reseller provider balance gate on Postgres (inte
     expect(client.calls).toHaveLength(1);
   });
 
-  it('two service instances racing for the last dollars: exactly one reservation (row lock)', async () => {
+  it('two service instances racing for the last centavos: exactly one reservation (row lock)', async () => {
     const pool = await freshPool();
-    const client = fakeRc(300);
+    const client = fakeRc(30_00);
     const clock = new ManualClock('2026-03-10T12:00:00.000Z');
     const h1 = await pgHarness(pool, client, clock);
     const h2 = await pgHarness(pool, client, clock, false);
     const quotes = await Promise.all([newQuote(h1), newQuote(h2), newQuote(h1), newQuote(h2)]);
     expect(quotes.map((q) => q.data.fulfillment_mode).filter((m) => m === 'reserved')).toHaveLength(1);
-    expect(await h1.repos.rc.sumActiveReservations(clock.now())).toBe(210);
+    expect(await h1.repos.rc.sumActiveReservations(clock.now())).toBe(2520);
   });
 
   it('concurrent release runs on two instances never double-activate (SKIP LOCKED + attempt row)', async () => {
@@ -208,7 +214,7 @@ describe.skipIf(!DATABASE_URL)('reseller provider balance gate on Postgres (inte
       clock.advanceMs(60_000);
     }
     for (const o of orders) expect((await h1.repos.orders.get(o.orderId))?.state).toBe('awaiting_balance');
-    client.setBalance(10_00);
+    client.setBalance(100_00);
     const runs = await Promise.all([
       h1.services.rcRelease!.releasePending(),
       h2.services.rcRelease!.releasePending(),
