@@ -114,7 +114,7 @@ We welcome issues and pull requests — see [CONTRIBUTING.md](CONTRIBUTING.md) a
 
 - 🌱 **Good first issues:** [browse the list](https://github.com/carlos-olivera/oliveratech-platform/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22)
 - 💬 **Discussions:** [join the conversation](https://github.com/carlos-olivera/oliveratech-platform/discussions)
-- 📣 **Tell us what you contributed:** <!-- PLACEHOLDER: link to the pinned issue, to be provided --> _(link coming soon)_
+- 📣 **Tell us what you contributed:** [comment on the pinned issue #23](https://github.com/carlos-olivera/oliveratech-platform/issues/23)
 
 <p align="center">
   <a href="https://github.com/carlos-olivera/oliveratech-platform/graphs/contributors"><img src="https://contrib.rocks/image?repo=carlos-olivera/oliveratech-platform" alt="Contributors"></a>
