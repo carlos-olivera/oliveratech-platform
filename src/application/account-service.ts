@@ -610,12 +610,11 @@ export class AccountService {
     };
   }
 
-  /** Invoice PDF (graphic representation) or XML (fiscal document) from storage; null when not available. */
-  async invoiceDocument(customerId: string, documentId: string, format: 'pdf' | 'xml' = 'pdf') {
+  /** Invoice PDF from the document storage port; null when not available (yet). */
+  async invoiceDocument(customerId: string, documentId: string) {
     const inv = await this.ownedDocument(customerId, documentId);
-    const ref = format === 'pdf' ? inv.pdfRef : (inv.xmlRef ?? null);
-    if (inv.kind !== 'invoice' || !ref) return null;
-    return accountsOf(this.ctx).storage.get(ref);
+    if (inv.kind !== 'invoice' || !inv.pdfRef) return null;
+    return accountsOf(this.ctx).storage.get(inv.pdfRef);
   }
 
   // ---------------------------------------------------------------- sensitive changes → case for a human

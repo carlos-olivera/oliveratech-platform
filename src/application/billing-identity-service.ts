@@ -22,7 +22,7 @@ import { auditInvoice } from './invoice-audit.js';
 
 /** What agents ask before the QR (and what the portal shows). */
 export const BILLING_QUESTION_ES =
-  '¿A nombre de quién emitimos la factura? Necesito NIT o CI y razón social. La factura llega por correo apenas se confirme el pago.';
+  '¿A nombre de quién emitimos la factura? Necesito NIT o CI y razón social. La factura (PDF) llega por correo después de confirmado el pago.';
 
 /**
  * Billing identity (who the SIAT invoice is issued to), captured per order before the QR. Agents and the
@@ -170,7 +170,7 @@ export class BillingIdentityService {
       status: 'saved' as const,
       billing: presentBilling(b),
       next_step:
-        'Datos de facturación guardados. Continúa con issue_charge. La factura se envía por correo apenas se confirme el pago.',
+        'Datos de facturación guardados. Continúa con issue_charge. La factura (PDF) se envía por correo después de confirmado el pago.',
     };
   }
 

@@ -45,6 +45,7 @@ import type {
 } from '../domain/accounts.js';
 import type { KbCandidate, KbChunk, KbDocument, KbSearchFilter } from '../domain/kb/model.js';
 import type { BillingIdentity, InvoiceJob, InvoiceJobStatus } from '../domain/invoicing.js';
+import type { InboundEmail, InboundStatus } from '../domain/inbound-email.js';
 
 /**
  * Persistence ports. Two adapters implement them: in-memory (unit tests / dev) and Postgres.
@@ -427,10 +428,7 @@ export interface InvoiceRepo {
         | 'status'
         | 'provider'
         | 'providerRef'
-        | 'emissionType'
-        | 'xmlRef'
         | 'pdfSha256'
-        | 'xmlSha256'
         | 'validatedAt'
         | 'voidedAt'
         | 'voidReasonCode'
@@ -466,35 +464,87 @@ export type InvoiceJobPatch = Partial<
   Omit<InvoiceJob, 'id' | 'chargeId' | 'orderId' | 'seq' | 'idempotencyKey' | 'createdBy' | 'createdAt'>
 >;
 
-/** Invoice-issuance outbox. One original job per paid charge (UNIQUE charge, seq). */
+/** Invoice-request outbox. One original job per paid charge (UNIQUE charge, seq). */
 export interface InvoiceJobRepo {
   /** False when the (charge, seq) job already exists (exactly once per charge). */
   insertIfNew(j: InvoiceJob): Promise<boolean>;
   get(id: string): Promise<InvoiceJob | null>;
+  getByReference(providerReference: string): Promise<InvoiceJob | null>;
+  /** Jobs whose request, latest (re)send or void request carried one of these Message-IDs (normalized). */
+  findByMessageIds(messageIds: string[]): Promise<InvoiceJob[]>;
+  /** The job whose latest request or void request had this e-mail service id (delivery events). */
+  findByOutboundEmailId(emailId: string): Promise<InvoiceJob | null>;
   /** Jobs of the charge, by seq. */
   listForCharge(chargeId: string): Promise<InvoiceJob[]>;
   /** Ids of jobs a worker may claim at `now` (oldest due first). */
   listDue(now: Date, limit: number): Promise<string[]>;
   /**
    * Atomically takes a lease on a claimable job (Postgres: FOR UPDATE SKIP LOCKED + one UPDATE):
-   * queued/failed_retryable (not escalated) and due → `issuing`, attempts + 1; `issuing` whose lease
-   * expired (crashed worker) → `issuing` again, attempts + 1; due `contingency` → polled (status kept).
-   * Null when another worker holds it or it is not claimable.
+   * queued/failed_retryable (not escalated) and due → `sending`, attempts + 1; `sending` whose lease
+   * expired (crashed worker) → `sending` again, attempts + 1. Null when another worker holds it.
    */
   claim(id: string, now: Date, leaseUntil: Date, token: string): Promise<InvoiceJob | null>;
+  /**
+   * Applies `patch` only while `token` holds the lease, keeping it (reference assignment before the
+   * send). False = lease lost; a duplicate provider reference throws a `conflict` DomainError.
+   */
+  patchLeased(id: string, token: string, patch: InvoiceJobPatch): Promise<boolean>;
   /** Applies `patch` and releases the lease only if `token` still holds it; false = lease lost. */
   finish(id: string, token: string, patch: InvoiceJobPatch): Promise<boolean>;
-  /** Unconditional update (board operations, e-mail bookkeeping). */
+  /** Unconditional update (e-mail bookkeeping, escalation marks). */
   update(id: string, patch: InvoiceJobPatch): Promise<void>;
-  /** Atomically cancels a queued/failed job that no worker holds; false otherwise (manual takeover). */
-  cancelIfIdle(id: string, now: Date): Promise<boolean>;
-  /** Not escalated and not final: queued, issuing, failed_retryable, contingency (oldest payment first). */
-  listOpenUnescalated(limit: number): Promise<InvoiceJob[]>;
-  /** Validated/contingency jobs whose delivery e-mail was queued but not delivered yet. */
+  /**
+   * Compare-and-set on the status: applies `patch` only when the status is one of `from` and no worker
+   * holds a live lease at `now`. False otherwise (another actor won the race).
+   */
+  transition(
+    id: string,
+    from: readonly InvoiceJobStatus[],
+    patch: InvoiceJobPatch,
+    now: Date,
+  ): Promise<boolean>;
+  /** `sent_to_provider`, not escalated, SLA deadline reached at `now` (oldest deadline first). */
+  listSlaDue(now: Date, limit: number): Promise<InvoiceJob[]>;
+  /** Validated jobs whose delivery e-mail was queued but not delivered yet. */
   listEmailPending(limit: number): Promise<InvoiceJob[]>;
   /** Counts by status (and how many of them were escalated to a human). */
   countByStatus(): Promise<Array<{ status: InvoiceJobStatus; count: number; escalated: number }>>;
   list(q: { status: InvoiceJobStatus | null; limit: number }): Promise<InvoiceJob[]>;
+}
+
+export type InboundEmailPatch = Partial<
+  Omit<InboundEmail, 'id' | 'providerEmailId' | 'svixId' | 'receivedAt'>
+>;
+
+/** Received provider replies (metadata only) and replay protection of e-mail webhooks. */
+export interface InboundEmailRepo {
+  /** False when the received e-mail (or the webhook delivery) was already stored (replay/redelivery). */
+  insertIfNew(e: InboundEmail): Promise<boolean>;
+  /** Records a verified webhook delivery id; false when it was seen before (replay). */
+  recordWebhookDelivery(svixId: string, eventType: string, at: Date): Promise<boolean>;
+  get(id: string): Promise<InboundEmail | null>;
+  /** Ids of e-mails waiting for processing at `now` (pending, or processing with an expired lease). */
+  listPending(now: Date, limit: number): Promise<string[]>;
+  /** Atomic lease (Postgres: FOR UPDATE SKIP LOCKED): pending/expired → processing. Null if taken. */
+  claim(id: string, now: Date, leaseUntil: Date): Promise<InboundEmail | null>;
+  update(id: string, patch: InboundEmailPatch): Promise<void>;
+  /**
+   * Compare-and-set: applies `patch` only while the row is in `expect.status` (and, when given, still holds the
+   * lease `expect.lockedUntil`). False = another worker or board command took it.
+   */
+  updateIf(
+    id: string,
+    expect: { status: InboundStatus; lockedUntil?: Date | null },
+    patch: InboundEmailPatch,
+  ): Promise<boolean>;
+  /** Newest first. */
+  list(q: { status: InboundStatus | null; limit: number }): Promise<InboundEmail[]>;
+  countByStatus(): Promise<Array<{ status: InboundStatus; count: number }>>;
+  /**
+   * Retention: deletes webhook delivery ids received before `webhookEventsBefore`, and inbound rows
+   * received before `inboundBefore` that did not become a fiscal document. Returns rows deleted.
+   */
+  purge(o: { inboundBefore: Date; webhookEventsBefore: Date }): Promise<number>;
 }
 
 export interface CustomerOrderLinkRepo {
@@ -700,6 +750,7 @@ export interface Repos {
   reminders: RenewalReminderRepo;
   billingIdentities: BillingIdentityRepo;
   invoiceJobs: InvoiceJobRepo;
+  inboundEmails: InboundEmailRepo;
 }
 
 /** Runs `fn` atomically. The Postgres adapter binds all repos to one transaction. */

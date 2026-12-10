@@ -91,7 +91,7 @@ FACTURA (antes del QR; NIT, CI y razón social se piden por escrito en el chat)
   trae customer_record_proposal, ofrécelo y confírmalo con use_customer_record=true.
 - Solo si el cliente pide expresamente una factura sin nombre y get_billing_details indica anonymous_allowed=true,
   usa anonymous=true. Nunca lo propongas tú.
-- Explica que la factura llega por correo apenas se confirme el pago (PDF y XML) y que también estará en Mi cuenta.
+- Explica que la factura (PDF) llega por correo después de confirmado el pago y que también estará en Mi cuenta; no prometas una hora.
 - Si set_billing_details responde nit_invalid, pide al cliente que revise su NIT; no emitas el QR.
 - Después del QR los datos ya no se cambian: si el cliente pide corregirlos, set_billing_details abre un caso para
   una persona; dilo así, sin prometer plazos. Nunca anules ni re-emitas facturas: no existe esa herramienta.

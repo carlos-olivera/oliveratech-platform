@@ -29,29 +29,48 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added (automatic SIAT invoicing at payment)
 
-- Migration `007_siat_invoicing.sql` (on top of `006_invoice_billing_identity.sql`) (additive): `billing_identities` (per order), `invoice_jobs` (transactional
-  outbox, one per paid charge, re-issues as new sequences), `fiscal_documents` (PDF/XML `bytea`, sha256,
-  append-only), SIAT columns on `invoices`, `outbox.invoice_job_id`.
+- Invoices are requested from an authorized invoicing provider **by e-mail** and its PDF reply is received
+  through Resend Inbound. Everything is off by default (`INVOICING_ENABLED`, `INVOICING_PROVIDER=none`,
+  `INVOICE_INBOUND_ENABLED=false`).
+- Migration `007_siat_invoicing.sql` (on top of `006_invoice_billing_identity.sql`) (additive):
+  `billing_identities` (per order), `invoice_jobs` (transactional outbox, one per paid charge, unique `OT-FAC`
+  reference, Message-IDs, SLA deadline, re-issues as new sequences), `fiscal_documents` (PDF `bytea`, sha256,
+  content check, append-only), `inbound_emails` (provider replies, metadata only), `email_webhook_events` (replay
+  protection), SIAT columns on `invoices` (the 005 number/CUF check is widened for job + PDF rows),
+  `outbox.invoice_job_id`.
 - Billing identity before the QR: MCP `get_billing_details` / `set_billing_details` (attention, web_attention,
   sales; customer-scoped in Mi cuenta conversations); SIN nominativity rules (identified buyer above Bs 1.000,
   `S/N` + `0` only on request below it, `99001`, never `99002/99003`); `issue_charge` refuses with
   `datos_facturacion_faltantes`; optional NIT verification with a board-approved exception code; locked after the
   QR (opens a case). Mi cuenta renewal form asks for it (prefilled from the customer record).
-- `InvoiceIssuanceService`: deterministic draft (v2 VAT-included / v3 IVA transparente with documented rounding,
-  amount in Spanish words, La Paz emission date), provider idempotency by charge id with status query before
-  retries, `SKIP LOCKED` leases, exponential backoff, contingency polling, SLA and same-day cutoff escalation to
-  `invoice_due` tasks; invoice rows, stored PDF/XML, delivery e-mail with attachments (approval by default,
-  `INVOICE_EMAIL_DIRECT_SEND`), retries without re-sending; analytics `invoice_issued`, `invoice_contingency`,
-  `invoice_failed`; audit `invoice:<event>`.
-- `InvoicingProvider` port with not-configured, mock sandbox (refused in production) and generic HTTP/JSON
-  skeleton adapters; `DocumentStorage.put` with a Postgres adapter; e-mail attachments.
-- Board CLI: `invoice-jobs`, `invoice-run`, `invoice-retry`, `invoice-void` (open case, 5th business day window),
-  `invoice-reissue`, `invoice-nit-exception`, `invoice-health`. Forbidden capabilities `invoice:issue`,
-  `invoice:void`. Mi cuenta XML download. Docs: `docs/siat-invoicing.md`.
+- `InvoiceIssuanceService`: plain-text request e-mail (exact, golden-tested format; product code per SKU —
+  `GWS-START-ANUAL`, `GWS-STD-ANUAL`, `GWS-PLUS-ANUAL`, `GWS-ENT-ANUAL` for 12-month terms, overridable with
+  `INVOICE_PRODUCT_CODES_JSON`; amounts from the paid charge and quote snapshot that must reconcile to the
+  centavo; Bolivian amount format), sent at any hour to `INVOICE_PROVIDER_EMAIL` from `INVOICE_PROVIDER_FROM`
+  with our Message-ID and a Resend idempotency key, `SKIP LOCKED` leases and backoff; SLA counted in the
+  provider's business hours (`INVOICE_PROVIDER_BUSINESS_HOURS`, `_TIMEZONE`, `_HOLIDAYS`, `_SLA_MINUTES`) with one
+  `provider_sla_exceeded` task and no automatic resend; `needs_review` with reason-coded `invoice_due` tasks.
+- `InvoiceInboundService` and `POST /webhooks/email/resend`: Svix signature (±5 min, replay-safe, async), Resend
+  Inbound fetch with an SSRF-guarded, size-capped attachment download, sender allow-list plus DMARC or aligned DKIM,
+  matching
+  by Message-ID → subject → body, bounded PDF validation (magic, encryption, 5 MB, zip-bomb-safe content check for
+  the buyer document and issuer NIT; `INVOICE_PDF_REQUIRE_CONTENT_MATCH`), compare-and-set acceptance, duplicates
+  never delivered, bounce tasks. Delivery e-mail with the PDF (approval by default, `INVOICE_EMAIL_DIRECT_SEND`)
+  and the Mi cuenta PDF download. Analytics `invoice_issued`, `invoice_failed`; audit `invoice:<event>`.
+- Ports/adapters: `InvoicingProvider` (submit / requestVoid) with not-configured, e-mail and mock (refused in
+  production) adapters; `InboundEmailSource` (Resend Inbound client + memory fake); `SvixWebhookVerifier`;
+  `DocumentStorage.put` with a Postgres adapter; `EmailMessage` gains optional from override, reply-to, custom
+  headers and idempotency key (existing callers unchanged).
+- Workspace catalogue lists `ws-plus` (Business Plus seat) and `ws-enterprise` (Enterprise Plus seat); without a
+  price entry they stay non-quotable.
+- Board CLI: `invoice-jobs`, `invoice-run`, `invoice-retry`, `invoice-resend`, `invoice-void` (ANULACION e-mail
+  with the PDF, open case, 5th business day window), `invoice-void-confirm`, `invoice-reissue`,
+  `invoice-add-users`, `invoice-inbound`, `invoice-accept-inbound`, `invoice-nit-exception`, `invoice-health`.
+  Forbidden capabilities `invoice:issue`, `invoice:void`. Docs: `docs/siat-invoicing.md`.
 
 ### Changed
 
-- `record-invoice` refuses while an automatic invoice exists or is in flight for the charge.
+- `record-invoice` refuses while an automatic invoice exists or a request waits for the provider within its SLA.
 - Erasure clears the invoice e-mail of billing identities (the fiscal record stays); export includes them.
 
 ### Added (customer accounts, passwordless auth, "Mi cuenta", renewal reminders)

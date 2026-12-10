@@ -18,8 +18,11 @@ cada usuario (licencia o "seat").
 
 - **Starter** (`ws-starter`): para equipos pequeños.
 - **Standard** (`ws-standard`): más almacenamiento y funciones de colaboración.
+- **Business Plus** (`ws-plus`).
+- **Enterprise Plus** (`ws-enterprise`).
 
-Ambos planes se contratan por usuario, con plazo mensual o anual. El total depende de la cantidad de
+Los planes se contratan por usuario, con plazo mensual o anual; un plan solo se puede cotizar si tiene un
+precio cargado en el sistema. El total depende de la cantidad de
 usuarios y del plazo; el agente lo consulta en el sistema.
 
 ## Cómo empezar

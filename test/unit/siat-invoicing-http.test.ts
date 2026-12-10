@@ -3,18 +3,15 @@ import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createHttpServer } from '../../src/http/server.js';
 import { AgentTokenAuthenticator } from '../../src/mcp/auth.js';
-import { createLogger } from '../../src/observability/logger.js';
 import { createHarness, paidCustomer, TEST_PORTAL_ORIGIN, type Harness } from '../helpers/harness.js';
-import { HttpJsonInvoicingProvider } from '../../src/adapters/invoicing/http-json.js';
-import { buildInvoiceDraft } from '../../src/domain/invoicing.js';
-import { TEST_ISSUER } from '../helpers/harness.js';
+import { providerReply, signedResendEvent, TEST_BOB_PRICES } from '../helpers/invoicing.js';
 
 const servers: Server[] = [];
 afterEach(async () => {
   await Promise.all(servers.splice(0).map((s) => new Promise((r) => s.close(r))));
 });
 
-async function start(h: Harness) {
+async function start(h: Harness, emailInbound: { maxBodyBytes: number } | null = null) {
   const server = createHttpServer({
     services: h.services,
     executor: h.executor,
@@ -24,6 +21,7 @@ async function start(h: Harness) {
       mcpMaxBodyBytes: 100_000,
       webhookMaxBodyBytes: 100_000,
       webhookPath: '/webhooks/payments/kaia-pay',
+      emailInbound,
     },
   });
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
@@ -90,34 +88,32 @@ async function signIn(h: Harness, b: Browser, email = 'cliente@example.com') {
   return b.get('/cuenta');
 }
 
-describe('Mi cuenta: invoice PDF/XML downloads (IDOR)', () => {
-  it('the owner downloads PDF and XML; another customer gets 404 for the same ids', async () => {
-    const h = await createHarness({ invoicing: { emailDirectSend: true } });
-    const a = await paidCustomer(h, { handle: 'cliente@example.com' });
+describe('Mi cuenta: invoice PDF downloads (IDOR)', () => {
+  it('the owner downloads the provider PDF; another customer gets 404; no XML route', async () => {
+    const h = await createHarness({ invoicing: { emailDirectSend: true }, prices: TEST_BOB_PRICES });
+    const a = await paidCustomer(h, { handle: 'cliente@example.com', quantity: 3 });
     await h.services.invoicing.runOnce();
+    const job = (await h.repos.invoiceJobs.list({ status: 'sent_to_provider', limit: 1 }))[0]!;
+    await providerReply(h, job, { subject: `Factura N° 31 ${job.providerReference}` });
     const b = await paidCustomer(h, { handle: 'otro@example.com', domain: 'other-customer.test' });
-    await h.services.invoicing.runOnce();
     const invA = (await h.repos.invoices.listForCustomer(a.customer.id)).find((i) => i.kind === 'invoice')!;
-    expect(invA.xmlRef).toBeTruthy();
+    expect(invA).toMatchObject({ siatNumber: '31', status: 'validated' });
     const base = await start(h);
     const owner = new Browser(base);
     const dash = await signIn(h, owner, 'cliente@example.com');
-    expect(dash.body).toContain(`/cuenta/documentos/${invA.id}/xml`);
+    expect(dash.body).toContain(`/cuenta/documentos/${invA.id}`);
+    expect(dash.body).not.toContain('XML');
     const pdf = await owner.get(`/cuenta/documentos/${invA.id}`);
     expect(pdf.res.status).toBe(200);
     expect(pdf.res.headers.get('content-type')).toBe('application/pdf');
+    expect(pdf.res.headers.get('content-disposition')).toBe('attachment; filename="factura-31.pdf"');
     expect(pdf.res.headers.get('cache-control')).toBe('no-store');
-    const xml = await owner.get(`/cuenta/documentos/${invA.id}/xml`);
-    expect(xml.res.headers.get('content-type')).toBe('application/xml');
-    expect(xml.body).toContain('<cuf>');
+    expect((await owner.get(`/cuenta/documentos/${invA.id}/xml`)).res.status).toBe(404);
     const intruder = new Browser(base);
     await signIn(h, intruder, 'otro@example.com');
-    for (const path of [`/cuenta/documentos/${invA.id}`, `/cuenta/documentos/${invA.id}/xml`]) {
-      const r = await intruder.get(path);
-      expect(r.res.status).toBe(404);
-      expect(r.body).not.toContain('%PDF');
-      expect(r.body).not.toContain('<cuf>');
-    }
+    const r = await intruder.get(`/cuenta/documentos/${invA.id}`);
+    expect(r.res.status).toBe(404);
+    expect(r.body).not.toContain('%PDF');
     expect(b.customer.id).not.toBe(a.customer.id);
   });
 
@@ -155,131 +151,50 @@ describe('Mi cuenta: invoice PDF/XML downloads (IDOR)', () => {
   });
 });
 
-describe('generic HTTP/JSON invoicing adapter (fake fetch)', () => {
-  const draft = buildInvoiceDraft({
-    externalReference: 'chg_fixture_0001',
-    taxModel: 'v2_included',
-    issuer: TEST_ISSUER,
-    charge: { amountMinor: 1000, currency: 'BOB' },
-    quote: {
-      productType: 'workspace',
-      sku: 'ws-starter',
-      quantity: 1,
-      termMonths: 1,
-      billableUnits: 1,
-      amountMinor: 1000,
-      currency: 'BOB',
-    },
-    skuTitle: 'Plan',
-    buyer: {
-      orderId: 'ord_1',
-      documentType: 5,
-      documentNumber: '1000000010',
-      complement: null,
-      legalName: 'Empresa',
-      invoiceEmail: null,
-      anonymous: false,
-      nitVerification: 'not_checked',
-      exceptionCode: 0,
-      exceptionApprovedBy: null,
-      source: 'agent',
-      setBy: 'a',
-      createdAt: new Date(0),
-      updatedAt: new Date(0),
-    },
-    paidAt: new Date('2026-12-06T12:00:00Z'),
-  });
-  const lines: string[] = [];
-  const make = (respond: (url: string, init: RequestInit) => Response | Promise<Response>) => {
-    const seen: Array<{ url: string; init: RequestInit }> = [];
-    const p = new HttpJsonInvoicingProvider({
-      baseUrl: 'https://invoicing.example.bo',
-      apiKey: 'invk_fixture_secret_0000000000',
-      logger: createLogger({ sink: (l) => lines.push(l) }),
-      fetchImpl: (async (url: string, init: RequestInit) => {
-        seen.push({ url, init });
-        return respond(url, init);
-      }) as typeof fetch,
-    });
-    return { p, seen };
-  };
-  const json = (status: number, body: unknown) =>
-    new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
-
-  it('maps validated / contingency / rejected / transient and sends the idempotency key', async () => {
-    const { p, seen } = make(() =>
-      json(201, {
-        status: 'VALIDATED',
-        id: 'doc_1',
-        number: 7,
-        cuf: 'ABCDEF1234567890',
-        pdfBase64: Buffer.from('%PDF-1').toString('base64'),
-      }),
+describe('Resend Inbound webhook route', () => {
+  it('404 when not enabled (the default), even with a valid signature', async () => {
+    const h = await createHarness();
+    const base = await start(h, { maxBodyBytes: 10_000 });
+    const ev = signedResendEvent(
+      { type: 'email.received', data: { email_id: 'rcv_1' } },
+      { at: h.clock.now() },
     );
-    const r = await p.issue(draft, 'chg_fixture_0001');
-    expect(r).toMatchObject({
-      status: 'validated',
-      document: { invoiceNumber: '7', cuf: 'ABCDEF1234567890', emissionType: 'normal' },
+    const res = await fetch(`${base}/webhooks/email/resend`, {
+      method: 'POST',
+      headers: ev.headers,
+      body: ev.rawBody,
     });
-    expect((seen[0]!.init.headers as Record<string, string>)['idempotency-key']).toBe('chg_fixture_0001');
-    expect(seen[0]!.init.redirect).toBe('error');
-    const body = JSON.parse(String(seen[0]!.init.body));
-    expect(body).toMatchObject({ externalReference: 'chg_fixture_0001', total: '10.00' });
+    expect(res.status).toBe(404);
+    const h2 = await createHarness({ invoicing: {} });
+    const base2 = await start(h2, null);
     expect(
       (
-        await make(() =>
-          json(200, {
-            status: 'PENDING_CONTINGENCY',
-            id: 'd',
-            number: '1',
-            cuf: 'ABCDEF1234567890',
-            emissionType: 'CONTINGENCY',
-          }),
-        ).p.issue(draft, 'k_000001')
+        await fetch(`${base2}/webhooks/email/resend`, {
+          method: 'POST',
+          headers: ev.headers,
+          body: ev.rawBody,
+        })
       ).status,
-    ).toBe('pending_contingency');
-    expect(await make(() => json(422, { errorCode: 'nit_invalido' })).p.issue(draft, 'k_000001')).toEqual({
-      status: 'rejected',
-      reasonCode: 'nit_invalido',
-    });
-    expect((await make(() => json(503, {})).p.issue(draft, 'k_000001')).status).toBe('transient_error');
-    for (const st of [401, 403, 409, 429])
-      expect((await make(() => json(st, { errorCode: 'x' })).p.issue(draft, 'k_000001')).status).toBe(
-        'transient_error',
-      );
-    expect((await make(() => json(200, { weird: true })).p.issue(draft, 'k_000001')).status).toBe(
-      'transient_error',
-    );
-    expect(
-      (
-        await make(() => {
-          throw new Error('ECONNRESET');
-        }).p.issue(draft, 'k_000001')
-      ).status,
-    ).toBe('transient_error');
-    expect(await make(() => json(404, {})).p.getStatus({ idempotencyKey: 'k_000001' })).toEqual({
-      status: 'not_found',
-    });
-    expect(await make(() => json(200, { valid: false })).p.verifyNit('1000000010')).toBe('invalid');
-    expect(lines.join('\n')).not.toContain('invk_fixture');
+    ).toBe(404);
   });
-});
 
-describe('generic HTTP/JSON adapter: unknown outcomes are never rejections', () => {
-  const resp = (status: number) => async () =>
-    new Response(JSON.stringify({ errorCode: 'idempotency_in_progress' }), { status });
-  const make = (status: number) =>
-    new HttpJsonInvoicingProvider({
-      baseUrl: 'https://invoicing.example.bo',
-      apiKey: 'invk_fixture_secret_0000000000',
-      logger: createLogger({ sink: () => undefined }),
-      fetchImpl: resp(status) as unknown as typeof fetch,
-    });
-
-  it.each([400, 401, 403, 409, 422])(
-    'getStatus %i → transient (only 404 means not found)',
-    async (status) => {
-      expect((await make(status).getStatus({ idempotencyKey: 'k_00000001' })).status).toBe('transient_error');
-    },
-  );
+  it('401 on forgery, 413 over the size cap, 200 fast with async processing', async () => {
+    const h = await createHarness({ invoicing: {} });
+    const base = await start(h, { maxBodyBytes: 2_000 });
+    const url = `${base}/webhooks/email/resend`;
+    const ev = signedResendEvent(
+      { type: 'email.received', data: { email_id: 'rcv_1' } },
+      { at: h.clock.now() },
+    );
+    const forged = { ...ev.headers, 'svix-signature': 'v1,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=' };
+    expect((await fetch(url, { method: 'POST', headers: forged, body: ev.rawBody })).status).toBe(401);
+    expect(
+      (await fetch(url, { method: 'POST', headers: ev.headers, body: Buffer.alloc(5_000, 32) })).status,
+    ).toBe(413);
+    expect((await fetch(url, { method: 'GET' })).status).toBe(405);
+    const ok = await fetch(url, { method: 'POST', headers: ev.headers, body: ev.rawBody });
+    expect(ok.status).toBe(200);
+    expect(await ok.json()).toEqual({ ok: true });
+    expect((await h.repos.inboundEmails.list({ status: null, limit: 5 })).length).toBe(1);
+  });
 });

@@ -276,16 +276,12 @@ export function dashboardPage(m: DashboardModel): string {
     ? `<ul class="plain">${m.invoices
         .map(
           (i) =>
-            `<li>${i.kind === 'invoice' ? `Factura N.º ${esc(i.siatNumber)}` : 'Comprobante de pago'} · ${esc(i.issuedOn)}${
+            `<li>${i.kind === 'invoice' ? (i.siatNumber ? `Factura N.º ${esc(i.siatNumber)}` : 'Factura') : 'Comprobante de pago'} · ${esc(i.issuedOn)}${
               i.status === 'voided' ? ' · <span class="bad">anulada</span>' : ''
             } · ${
               i.kind === 'receipt' || i.pdfRef
                 ? `<a href="${PORTAL_BASE}/documentos/${esc(i.id)}">${i.kind === 'invoice' ? 'Descargar PDF' : 'Ver comprobante'}</a>`
                 : '<span class="muted">documento aún no disponible</span>'
-            }${
-              i.kind === 'invoice' && i.xmlRef
-                ? ` · <a href="${PORTAL_BASE}/documentos/${esc(i.id)}/xml">Descargar XML (documento fiscal)</a>`
-                : ''
             }</li>`,
         )
         .join('')}</ul>`
@@ -401,7 +397,7 @@ function billingFields(m: QuotePageModel): string {
   const c = b.current;
   const type = c?.documentType ?? 'NIT';
   return `<fieldset class="card"><legend><strong>Datos para la factura</strong></legend>
-<p class="muted">¿A nombre de quién emitimos la factura? La enviamos por correo apenas se confirme el pago.</p>
+<p class="muted">¿A nombre de quién emitimos la factura? Te la enviamos por correo (PDF) después de confirmado el pago.</p>
 <label for="doc_type">Tipo de documento</label>
 <select id="doc_type" name="doc_type">${DOC_TYPES_ES.map(
     ([v, l]) => `<option value="${v}"${v === type ? ' selected' : ''}>${esc(l)}</option>`,

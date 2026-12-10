@@ -1,11 +1,11 @@
 import { normalizeEmail, normalizeNit } from './accounts.js';
 import { DomainError } from './errors.js';
-import { boliviaDay, boliviaDayStart, boliviaParts, BOLIVIA_UTC_OFFSET_MINUTES } from './time.js';
+import { boliviaDay, boliviaDayStart, boliviaParts } from './time.js';
 
 /**
- * SIAT tax invoicing (facturación en línea through an authorized third-party system). Pure rules only:
- * billing identity (nominativity), the deterministic invoice draft (v2 VAT-included / v3 "IVA
- * transparente"), amount in Spanish words, the void window and the job state machine. No I/O.
+ * SIAT tax invoicing through an authorized invoicing provider reached by e-mail (docs/siat-invoicing.md).
+ * Pure rules only: billing identity (nominativity), issuer data, the invoice-job model and state machine,
+ * and the void window. The request e-mail format lives in invoice-request.ts. No I/O.
  */
 
 // ---------------------------------------------------------------- billing identity
@@ -216,373 +216,105 @@ export function maskLegalName(n: string): string {
   return `${n.slice(0, 3)}***`;
 }
 
-// ---------------------------------------------------------------- amount in words (Spanish)
+// ---------------------------------------------------------------- issuer
 
-const UNITS = [
-  'cero',
-  'uno',
-  'dos',
-  'tres',
-  'cuatro',
-  'cinco',
-  'seis',
-  'siete',
-  'ocho',
-  'nueve',
-  'diez',
-  'once',
-  'doce',
-  'trece',
-  'catorce',
-  'quince',
-  'dieciséis',
-  'diecisiete',
-  'dieciocho',
-  'diecinueve',
-  'veinte',
-  'veintiuno',
-  'veintidós',
-  'veintitrés',
-  'veinticuatro',
-  'veinticinco',
-  'veintiséis',
-  'veintisiete',
-  'veintiocho',
-  'veintinueve',
-];
-const TENS = ['', '', '', 'treinta', 'cuarenta', 'cincuenta', 'sesenta', 'setenta', 'ochenta', 'noventa'];
-const HUNDREDS = [
-  '',
-  'ciento',
-  'doscientos',
-  'trescientos',
-  'cuatrocientos',
-  'quinientos',
-  'seiscientos',
-  'setecientos',
-  'ochocientos',
-  'novecientos',
-];
-
-/** 0–999. `apocopate`: "uno" → "un" (before mil/millón: "veintiún mil", "un millón"). */
-function under1000(n: number, apocopate: boolean): string {
-  if (n === 100) return 'cien';
-  const h = Math.floor(n / 100);
-  const rest = n % 100;
-  const parts: string[] = [];
-  if (h > 0) parts.push(HUNDREDS[h] as string);
-  if (rest > 0) {
-    let w: string;
-    if (rest < 30) w = UNITS[rest] as string;
-    else {
-      const t = Math.floor(rest / 10);
-      const u = rest % 10;
-      w = u === 0 ? (TENS[t] as string) : `${TENS[t]} y ${UNITS[u]}`;
-    }
-    if (apocopate) {
-      if (w === 'uno') w = 'un';
-      else if (w.endsWith('veintiuno')) w = w.replace(/veintiuno$/, 'veintiún');
-      else if (w.endsWith(' y uno')) w = w.replace(/ y uno$/, ' y un');
-    }
-    parts.push(w);
-  }
-  return parts.join(' ');
-}
-
-/** Integer 0 … 999 999 999 999 in Spanish words (lowercase). */
-export function integerToSpanishWords(n: number): string {
-  if (!Number.isSafeInteger(n) || n < 0 || n > 999_999_999_999) throw new RangeError('out of range');
-  if (n === 0) return 'cero';
-  const millions = Math.floor(n / 1_000_000);
-  const thousands = Math.floor((n % 1_000_000) / 1000);
-  const units = n % 1000;
-  const parts: string[] = [];
-  if (millions > 0) {
-    if (millions === 1) parts.push('un millón');
-    else {
-      const m = millions >= 1000 ? integerToSpanishWords(millions) : under1000(millions, true);
-      parts.push(`${m.replace(/uno$/, 'un')} millones`);
-    }
-  }
-  if (thousands > 0) parts.push(thousands === 1 ? 'mil' : `${under1000(thousands, true)} mil`);
-  if (units > 0) parts.push(under1000(units, false));
-  return parts.join(' ');
-}
-
-/** `125050` (minor units) → `Mil doscientos cincuenta 50/100 Bolivianos` (SIAT "son: …" literal). */
-export function amountToSpanishWords(amountMinor: number): string {
-  if (!Number.isSafeInteger(amountMinor) || amountMinor < 0) throw new RangeError('invalid amount');
-  const whole = Math.floor(amountMinor / 100);
-  const cents = String(amountMinor % 100).padStart(2, '0');
-  const w = integerToSpanishWords(whole);
-  return `${w.charAt(0).toUpperCase()}${w.slice(1)} ${cents}/100 Bolivianos`;
-}
-
-// ---------------------------------------------------------------- tax model and draft
-
-export const INVOICE_TAX_MODELS = ['v2_included', 'v3_transparent'] as const;
-export type InvoiceTaxModel = (typeof INVOICE_TAX_MODELS)[number];
-/** Bolivian VAT (IVA) rate, 13 % — in v2 included in the price, in v3 shown separately on the net. */
-export const VAT_RATE_PERCENT = 13;
-
-/** Issuer data: runtime configuration (never committed). Codes come from the SIN catalogues. */
+/**
+ * Issuer data: runtime configuration (INVOICE_ISSUER_CONFIG_JSON, never committed or logged). The provider
+ * holds the SIN catalogue codes; the platform needs the NIT (PDF content check) and the names (e-mails).
+ */
 export interface IssuerConfig {
   nit: string;
   legalName: string;
-  /** Commercial name used in the delivery e-mail subject (defaults to the legal name). */
+  /** Commercial name: delivery e-mail subject and the signature of provider requests (defaults to legalName). */
   tradeName?: string | null;
-  municipality: string;
-  address: string;
-  phone: string | null;
-  branchCode: number;
-  pointOfSaleCode: number;
-  activityCode: string;
-  defaultSinProductCode: string;
-  unitCode: number;
-  paymentMethodCode: number;
-  documentSectorCode: number;
-  /** Leyenda from the SIN catalogue (ley 453) printed on the invoice; chosen by the issuer. */
-  legend: string;
-  /** Per catalogue product (`<productType>/<sku>`): activity / SIN product / unit code overrides. */
-  skuOverrides: Record<string, { activityCode?: string; sinProductCode?: string; unitCode?: number }>;
 }
 
-/** Fixed graphic-representation legend for invoices issued in an "en línea" modality. */
-export const GRAPHIC_REPRESENTATION_LEGEND =
-  'Este documento es la Representación Gráfica de un Documento Fiscal Digital emitido en una modalidad de facturación en línea';
-
-export interface InvoiceLine {
-  description: string;
-  activityCode: string;
-  sinProductCode: string;
-  /** Our catalogue reference (`productType/sku`). */
-  productCode: string;
-  unitCode: number;
-  quantity: number;
-  /** v2: VAT included; v3: net of VAT. Minor units (centavos). */
-  unitPriceMinor: number;
-  /** quantity × unitPriceMinor. */
-  subtotalMinor: number;
-  /** v3 only: VAT of this line (13 % of the net subtotal, with the documented rounding adjustment). */
-  vatMinor: number | null;
-}
-
-/**
- * Deterministic draft sent to the invoicing provider. Built only from the charge, the quote/order, the
- * catalogue, the billing identity and issuer configuration. `totalMinor` always equals the charged amount.
- */
-export interface InvoiceDraft {
-  externalReference: string;
-  taxModel: InvoiceTaxModel;
-  currency: 'BOB';
-  /** Payment confirmation instant, La Paz wall time `YYYY-MM-DDTHH:mm:ss.SSS`. */
-  emissionDateLaPaz: string;
-  issuer: Omit<IssuerConfig, 'skuOverrides' | 'activityCode' | 'defaultSinProductCode' | 'unitCode'>;
-  buyer: {
-    documentType: SiatDocumentType;
-    documentNumber: string;
-    complement: string | null;
-    legalName: string;
-    email: string | null;
-    exceptionCode: 0 | 1;
-  };
-  lines: InvoiceLine[];
-  /** Charged total (what the customer paid). */
-  totalMinor: number;
-  /** v2: total subject to VAT (= total, VAT included). v3: Σ net subtotals. */
-  netTotalMinor: number;
-  /** v2: IVA = 13 % of the VAT-included total (crédito fiscal, informational). v3: Σ line VAT. */
-  vatTotalMinor: number;
-  amountInWords: string;
-  legends: string[];
-}
-
-export class DraftRefused extends Error {
-  constructor(readonly reason: string) {
-    super(reason);
-  }
-}
-
-/** Round-half-up of a / b for non-negative bigints. */
-function divHalfUp(a: bigint, b: bigint): bigint {
-  return (a * 2n + b) / (2n * b);
-}
-
-/** La Paz wall time with milliseconds, the SIAT `fechaEmision` shape. */
-export function laPazIsoLocal(at: Date): string {
-  return new Date(at.getTime() + BOLIVIA_UTC_OFFSET_MINUTES * 60_000).toISOString().replace('Z', '');
-}
-
-export interface DraftInput {
-  externalReference: string;
-  taxModel: InvoiceTaxModel;
-  issuer: IssuerConfig;
-  charge: { amountMinor: number; currency: string };
-  quote: {
-    productType: string;
-    sku: string;
-    quantity: number;
-    termMonths: number | null;
-    billableUnits: number;
-    amountMinor: number;
-    currency: string;
-  };
-  skuTitle: string;
-  buyer: BillingIdentity;
-  paidAt: Date;
-}
-
-/**
- * Builds the invoice draft. One line per order (one catalogue SKU). Quantity = billable units when the
- * charged amount divides evenly into them (2-decimal unit price); otherwise one service unit for the whole
- * amount (the description keeps the quantity). Any inconsistency → `DraftRefused` (a human handles it).
- */
-export function buildInvoiceDraft(input: DraftInput): InvoiceDraft {
-  const { charge, quote, issuer } = input;
-  if (charge.currency !== 'BOB' || quote.currency !== 'BOB') throw new DraftRefused('currency_not_bob');
-  if (!Number.isSafeInteger(charge.amountMinor) || charge.amountMinor <= 0)
-    throw new DraftRefused('amount_invalid');
-  if (quote.amountMinor !== charge.amountMinor) throw new DraftRefused('amount_mismatch');
-  if (input.buyer.anonymous && charge.amountMinor > NOMINATIVE_THRESHOLD_MINOR)
-    throw new DraftRefused('anonymous_over_threshold');
-  if (
-    input.buyer.documentType === SIAT_DOCUMENT_TYPES.NIT &&
-    input.buyer.nitVerification === 'invalid' &&
-    input.buyer.exceptionCode !== 1
-  )
-    throw new DraftRefused('nit_invalid_without_exception');
-
-  const productCode = `${quote.productType}/${quote.sku}`;
-  const o = issuer.skuOverrides[productCode] ?? {};
-  const total = charge.amountMinor;
-  const units = quote.billableUnits > 0 ? quote.billableUnits : 1;
-  const even = total % units === 0;
-  const quantity = even ? units : 1;
-  const grossUnit = total / quantity;
-  const detail = `${quote.quantity} ${quote.quantity === 1 ? 'unidad' : 'unidades'}${
-    quote.termMonths ? `, ${quote.termMonths} ${quote.termMonths === 1 ? 'mes' : 'meses'}` : ''
-  }`;
-  const base = {
-    description: `${input.skuTitle} (${detail})`.slice(0, 500),
-    activityCode: o.activityCode ?? issuer.activityCode,
-    sinProductCode: o.sinProductCode ?? issuer.defaultSinProductCode,
-    productCode,
-    unitCode: o.unitCode ?? issuer.unitCode,
-    quantity,
-  };
-
-  let line: InvoiceLine;
-  let netTotal: number;
-  let vatTotal: number;
-  if (input.taxModel === 'v2_included') {
-    line = { ...base, unitPriceMinor: grossUnit, subtotalMinor: total, vatMinor: null };
-    netTotal = total;
-    // Bolivian IVA (v2): 13 % of the invoiced, VAT-included amount (the buyer's crédito fiscal).
-    vatTotal = Number(divHalfUp(BigInt(total) * 13n, 100n));
-  } else {
-    // v3 "IVA transparente": the charged total is unchanged; it is split into net + 13 % VAT.
-    // Net unit = round_half_up(gross unit × 100/113); line VAT = round_half_up(net subtotal × 13 %);
-    // the rounding difference (net + VAT vs. charged total) is absorbed by the LAST line's VAT.
-    let netUnit = Number(divHalfUp(BigInt(grossUnit) * 100n, 113n));
-    let qty = quantity;
-    let netSub = netUnit * qty;
-    let vat = Number(divHalfUp(BigInt(netSub) * 13n, 100n));
-    let diff = total - (netSub + vat);
-    if (Math.abs(diff) > Math.max(1, Math.ceil(qty / 2))) {
-      // Rounding over many units drifts too far: express the line as one service unit.
-      qty = 1;
-      netUnit = Number(divHalfUp(BigInt(total) * 100n, 113n));
-      netSub = netUnit;
-      vat = Number(divHalfUp(BigInt(netSub) * 13n, 100n));
-      diff = total - (netSub + vat);
-    }
-    vat += diff;
-    if (vat < 0) throw new DraftRefused('vat_rounding_out_of_range');
-    line = { ...base, quantity: qty, unitPriceMinor: netUnit, subtotalMinor: netSub, vatMinor: vat };
-    netTotal = netSub;
-    vatTotal = vat;
-  }
-  const lineTotal = line.subtotalMinor + (line.vatMinor ?? 0);
-  if (lineTotal !== total || line.unitPriceMinor * line.quantity !== line.subtotalMinor)
-    throw new DraftRefused('totals_mismatch');
-
-  const {
-    skuOverrides: _o,
-    activityCode: _a,
-    defaultSinProductCode: _p,
-    unitCode: _u,
-    ...issuerOut
-  } = issuer;
-  return {
-    externalReference: input.externalReference,
-    taxModel: input.taxModel,
-    currency: 'BOB',
-    emissionDateLaPaz: laPazIsoLocal(input.paidAt),
-    issuer: issuerOut,
-    buyer: {
-      documentType: input.buyer.documentType,
-      documentNumber: input.buyer.documentNumber,
-      complement: input.buyer.complement,
-      legalName: input.buyer.legalName,
-      email: input.buyer.invoiceEmail,
-      exceptionCode: input.buyer.exceptionCode,
-    },
-    lines: [line],
-    totalMinor: total,
-    netTotalMinor: netTotal,
-    vatTotalMinor: vatTotal,
-    amountInWords: amountToSpanishWords(total),
-    legends: [issuer.legend, GRAPHIC_REPRESENTATION_LEGEND],
-  };
-}
+export const issuerDisplayName = (i: IssuerConfig | null | undefined): string =>
+  i?.tradeName ?? i?.legalName ?? 'nuestra empresa';
 
 // ---------------------------------------------------------------- jobs
 
 export const INVOICE_JOB_STATUSES = [
   'queued',
-  'issuing',
+  /** A worker holds the lease and is sending the request e-mail to the provider. */
+  'sending',
+  /** The request left (Resend accepted it); waiting for the provider's reply with the PDF. */
+  'sent_to_provider',
+  /** A human must look at it (no product code, amount mismatch, reply without/with an invalid PDF …). */
+  'needs_review',
   'validated',
-  'contingency',
+  /** The request could not be sent (refused by the e-mail service) or the board rejected the job. */
   'rejected',
   'failed_retryable',
-  /** A human took over (manual record-invoice) before any fiscal document existed. */
+  /** A human took over (manual record-invoice) before any document existed. */
   'cancelled',
+  /** The board sent an ANULACION request to the provider; waiting for a human to confirm the void. */
+  'void_requested',
+  'voided',
 ] as const;
 export type InvoiceJobStatus = (typeof INVOICE_JOB_STATUSES)[number];
 
-/** One fiscal issuance attempt series for a charge. `seq` 0 = original; > 0 = re-issue after a void. */
+/** Final states that do not hold the charge's single "live" job slot. */
+export const INVOICE_JOB_DEAD_STATUSES: readonly InvoiceJobStatus[] = ['rejected', 'cancelled', 'voided'];
+export const isLiveJob = (j: Pick<InvoiceJob, 'status'>) => !INVOICE_JOB_DEAD_STATUSES.includes(j.status);
+
+export type PdfContentCheck = 'verified' | 'not_found' | 'unreadable';
+
+/** One invoice request series for a charge. `seq` 0 = original; > 0 = re-issue after a void. */
 export interface InvoiceJob {
   id: string;
   chargeId: string;
   orderId: string;
   seq: number;
-  /** Sent to the provider: charge id (seq 0) or `<chargeId>-r<seq>`. */
+  /** Charge id (seq 0) or `<chargeId>-r<seq>`: one job per charge and sequence. */
   idempotencyKey: string;
   status: InvoiceJobStatus;
   attempts: number;
   nextAttemptAt: Date;
   lockedUntil: Date | null;
   lockToken: string | null;
-  /** Payment confirmation instant (emission date, SLA and same-day cutoff). */
+  /** Payment confirmation instant (seq 0) or when the board requested the re-issue. */
   paidAt: Date;
   lastErrorCode: string | null;
   provider: string | null;
-  providerRef: string | null;
+  /** `OT-FAC-XXXXXX` (Crockford base32), assigned before the first send and never changed. */
+  providerReference: string | null;
+  /** Our Message-ID of the first request, and of the latest request/resend (reply matching). */
+  requestMessageId: string | null;
+  lastMessageId: string | null;
+  /** E-mail service id of the latest request (delivery events: bounces). */
+  requestEmailId: string | null;
+  sentAt: Date | null;
+  /**
+   * First send attempt whose outcome is unknown (timeout, network, 5xx after the e-mail service may have
+   * accepted it). The e-mail service deduplicates the same idempotency key for about 24 h only: after that a
+   * repeat must be a REENVÍO (board), never a second plain request.
+   */
+  sendOutcomeUnknownAt: Date | null;
+  /** Provider SLA deadline counted in its business hours from the (re)send. */
+  slaDueAt: Date | null;
+  resendCount: number;
+  /** Board `invoice-add-users`: one GWS-ADD-USR line for this many users instead of the order line. */
+  addUsersQuantity: number | null;
+  /** Reason code while (or since) the job needed a human. */
+  needsReviewReason: string | null;
+  /** Parsed from the provider reply when unambiguous; null otherwise (never blocks). */
   invoiceNumber: string | null;
-  cuf: string | null;
-  emissionType: 'normal' | 'contingency' | null;
   pdfRef: string | null;
-  xmlRef: string | null;
   pdfSha256: string | null;
-  xmlSha256: string | null;
+  pdfContentCheck: PdfContentCheck | null;
+  /** The accepted provider reply (inbound_emails.id). */
+  inboundEmailId: string | null;
   validatedAt: Date | null;
-  contingencyAt: Date | null;
-  /** Set when the job was handed to a human (no further automatic issuance until `invoice-retry`). */
+  /** Set when the job was handed to a human; automatic sending stops until the board resumes it. */
   escalatedAt: Date | null;
   escalationReason: string | null;
   emailQueuedAt: Date | null;
   emailedAt: Date | null;
   emailAttempts: number;
+  voidRequestedAt: Date | null;
+  voidMessageId: string | null;
+  voidEmailId: string | null;
   voidedAt: Date | null;
   voidReasonCode: number | null;
   voidCaseId: string | null;
@@ -594,7 +326,7 @@ export interface InvoiceJob {
 export const invoiceIdempotencyKey = (chargeId: string, seq: number) =>
   seq === 0 ? chargeId : `${chargeId}-r${seq}`;
 
-/** A new queued job (original: seq 0 inside the payment transaction; re-issue: seq n by the board). */
+/** A new queued job (original: seq 0 inside the payment transaction; re-issue / add-users: by the board). */
 export function newInvoiceJob(o: {
   id: string;
   chargeId: string;
@@ -603,6 +335,7 @@ export function newInvoiceJob(o: {
   paidAt: Date;
   createdBy: string;
   now: Date;
+  addUsersQuantity?: number | null;
 }): InvoiceJob {
   return {
     id: o.id,
@@ -618,21 +351,30 @@ export function newInvoiceJob(o: {
     paidAt: o.paidAt,
     lastErrorCode: null,
     provider: null,
-    providerRef: null,
+    providerReference: null,
+    requestMessageId: null,
+    lastMessageId: null,
+    requestEmailId: null,
+    sentAt: null,
+    sendOutcomeUnknownAt: null,
+    slaDueAt: null,
+    resendCount: 0,
+    addUsersQuantity: o.addUsersQuantity ?? null,
+    needsReviewReason: null,
     invoiceNumber: null,
-    cuf: null,
-    emissionType: null,
     pdfRef: null,
-    xmlRef: null,
     pdfSha256: null,
-    xmlSha256: null,
+    pdfContentCheck: null,
+    inboundEmailId: null,
     validatedAt: null,
-    contingencyAt: null,
     escalatedAt: null,
     escalationReason: null,
     emailQueuedAt: null,
     emailedAt: null,
     emailAttempts: 0,
+    voidRequestedAt: null,
+    voidMessageId: null,
+    voidEmailId: null,
     voidedAt: null,
     voidReasonCode: null,
     voidCaseId: null,
@@ -648,24 +390,18 @@ export function retryDelayMs(attempts: number, random: () => number = Math.rando
   return Math.round(base * (0.8 + 0.4 * random()));
 }
 
-/**
- * Same-day rule: a job not validated `slaMinutes` after the payment, or (for payments before the cutoff)
- * at the cutoff hour of the payment's La Paz day, goes to a human so the invoice is issued that day.
- */
-export function slaBreach(
-  paidAt: Date,
-  now: Date,
-  o: { slaMinutes: number; cutoffHour: number },
-): 'sla_exceeded' | 'same_day_cutoff' | null {
-  if (now.getTime() - paidAt.getTime() >= o.slaMinutes * 60_000) return 'sla_exceeded';
-  const cutoff = new Date(boliviaDayStart(boliviaDay(paidAt)).getTime() + o.cutoffHour * 3_600_000);
-  if (paidAt.getTime() < cutoff.getTime() && now.getTime() >= cutoff.getTime()) return 'same_day_cutoff';
-  return null;
-}
-
 // ---------------------------------------------------------------- void (anulación)
 
-/** SIN "motivo de anulación" codes accepted by the board CLI (to confirm against the provider's catalogue). */
+/**
+ * SIN "motivo de anulación" catalogue as printed in the ANULACION request (TO CONFIRM with the provider's
+ * synced catalogue before go-live).
+ */
+export const VOID_REASONS: Readonly<Record<number, string>> = {
+  1: 'Factura mal emitida',
+  2: 'Nota de crédito-débito mal emitida',
+  3: 'Datos de emisión incorrectos',
+  4: 'Factura o nota de crédito-débito devuelta',
+};
 export const VOID_REASON_CODES = [1, 2, 3, 4] as const;
 
 /**

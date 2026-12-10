@@ -111,7 +111,16 @@ describe('multi-product', () => {
       const r = await h.call('qa', 'get_prices', { product_type: pt });
       expect(r.ok).toBe(true);
       expect(r.data.items.length).toBeGreaterThan(0);
-      for (const i of r.data.items) expect(Number.isInteger(i.amount_minor)).toBe(true);
+      // SKUs without a price entry (ws-plus, ws-enterprise in the example table) are listed as unavailable.
+      for (const i of r.data.items)
+        if (!i.unavailable) expect(Number.isInteger(i.amount_minor)).toBe(true);
+        else expect(i).not.toHaveProperty('amount_minor');
+      if (pt === 'workspace')
+        expect(
+          r.data.items
+            .filter((i: { unavailable?: boolean }) => i.unavailable)
+            .map((i: { sku: string }) => i.sku),
+        ).toEqual(['ws-plus', 'ws-enterprise']);
     }
   });
 });

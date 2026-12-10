@@ -1,5 +1,6 @@
 import { AccountService } from './account-service.js';
 import { BillingIdentityService } from './billing-identity-service.js';
+import { InvoiceInboundService } from './invoice-inbound-service.js';
 import { InvoiceIssuanceService } from './invoice-issuance-service.js';
 import { AbandonmentSweep, AnalyticsService } from './analytics-service.js';
 import { BoardService } from './board-service.js';
@@ -46,6 +47,7 @@ export interface Services {
   renewalReminders: RenewalReminderService;
   billing: BillingIdentityService;
   invoicing: InvoiceIssuanceService;
+  invoiceInbound: InvoiceInboundService;
 }
 
 export function createServices(
@@ -68,6 +70,8 @@ export function createServices(
   accounts = new AccountService(ctx, quotes, charges, handoffs, billing);
   const invoicing = new InvoiceIssuanceService(ctx, accounts, messaging, billing);
   accounts.beforeManualInvoice = (chargeId, actor) => invoicing.prepareManualRecord(chargeId, actor);
+  const invoiceInbound = new InvoiceInboundService(ctx, invoicing);
+  invoicing.inbound = invoiceInbound;
   return {
     ctx,
     crm,
@@ -94,5 +98,6 @@ export function createServices(
     renewalReminders: new RenewalReminderService(ctx, crm, messaging),
     billing,
     invoicing,
+    invoiceInbound,
   };
 }

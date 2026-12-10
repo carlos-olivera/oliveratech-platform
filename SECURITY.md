@@ -44,7 +44,7 @@ Core design answers:
   messages name variables, never values.
 - Secrets in scope: `KAIA_PAY_API_KEY`, `KAIA_PAY_WEBHOOK_SECRET`, `KAIA_PAY_WEBHOOK_SECRET_PREVIOUS`,
   `EMBEDDINGS_API_KEY`, `DATABASE_URL` credentials, agent bearer tokens, `BOARD_TOKEN`, `AUTH_CODE_PEPPER`,
-  `RESEND_API_KEY`, `GOOGLE_OAUTH_CLIENT_SECRET`, `INVOICING_API_KEY`. Keep them in a
+  `RESEND_API_KEY`, `RESEND_WEBHOOK_SECRET`, `GOOGLE_OAUTH_CLIENT_SECRET`. Keep them in a
   secret manager; never commit `.env`, real price tables or the private KB (all git-ignored).
 - Agent tokens are 256-bit random values shown once by `pnpm board create-agent`; only their SHA-256 is
   stored. The board credential is checked by comparing SHA-256(`BOARD_TOKEN`) with `BOARD_TOKEN_SHA256` in
@@ -79,14 +79,26 @@ Details: [docs/payments-kaia-pay.md](docs/payments-kaia-pay.md).
 
 ## Tax invoicing (SIAT)
 
-- Fiscal documents are issued only by the invoicing worker after a verified payment, exactly once per charge
-  (transactional outbox, provider idempotency key = charge id, status query before any retry, `SKIP LOCKED`
-  leases). No MCP tool can issue or void invoices (`invoice:issue`, `invoice:void` forbidden); voids and re-issues
-  are board CLI commands that require an open case.
-- Amounts come only from the charge/quote; the draft is refused if they disagree. Issuer data is runtime
-  configuration; buyer data and the API key are never logged; documents are stored with their sha256 in an
-  append-only table. The sandbox (`mock`) provider is refused in production.
+- Invoices are requested by e-mail from an authorized provider only by the invoicing worker after a verified
+  payment, exactly once per charge (transactional outbox, one live job per charge, a unique `OT-FAC` reference,
+  Message-ID and Resend idempotency key reused on retries, `SKIP LOCKED` leases, compare-and-set acceptance of the
+  reply). No MCP tool can request, resend, void, accept replies or add lines (`invoice:issue`, `invoice:void`
+  forbidden); those are board CLI commands, voids with an open case.
+- Automatic e-mail goes only to the single configured provider address (documented exception); customer e-mails
+  wait for approval by default.
+- Provider replies: Svix-verified, replay-protected webhook; sender allow-list plus DMARC or aligned DKIM; SSRF-guarded,
+  size-capped attachment download; bounded PDF checks (never rendered); unmatched/conflicting/duplicate replies go
+  to a human, never to a customer.
+- Amounts come only from the paid charge and quote and must reconcile to the centavo. Issuer data is runtime
+  configuration; buyer data, addresses and secrets are never logged; PDFs are stored with their sha256 in an
+  append-only table. The `mock` provider is refused in production.
 - Details: [docs/siat-invoicing.md](docs/siat-invoicing.md), threat model §20.
+
+## Webhook verification (Resend)
+
+- `POST /webhooks/email/resend` exists only with `INVOICE_INBOUND_ENABLED=true` and `RESEND_WEBHOOK_SECRET`.
+  Svix headers, HMAC-SHA256 over `${svix-id}.${svix-timestamp}.${raw body}`, constant-time, ±5 min; delivery ids
+  and received e-mail ids are unique (replays are no-ops); 401 on failure.
 
 ## Least privilege
 

@@ -79,7 +79,7 @@ erDiagram
 | `customers`              | legal name, NIT (digits, `^[0-9]{5,20}$`), primary domain, `lead_id` UNIQUE, `created_from_order_id`, status `active/suspended/closed`, `erased_at`; UNIQUE (nit, domain) when both set                                                                                  |
 | `customer_contacts`      | kind `email/phone`, normalized value, role `admin/billing`, `verified_at`, `removed_at`; UNIQUE active (customer, kind, value)                                                                                                                                           |
 | `subscriptions`          | domain, product type + catalogue SKU, seats, `term_months`, starts/expires, `vendor_order_ref`, `auto_renew` NOT NULL DEFAULT false **CHECK (auto_renew = false)**, status `pending/active/suspended/cancelled`, `created_from_order_id` UNIQUE, `last_renewal_order_id` |
-| `invoices`               | kind `invoice/receipt`, SIAT number, CUF, `issued_on` (La Paz payment date), opaque `pdf_ref`; UNIQUE (charge, kind); `legal_name` / `nit` snapshot (006, same CHECKs as `customers`), kept on erasure                                                                   |
+| `invoices`               | kind `invoice/receipt`, SIAT number, CUF (manual records; 007 also allows automatic rows with job + PDF), `issued_on` (La Paz date), opaque `pdf_ref`; UNIQUE (charge, kind); `legal_name` / `nit` snapshot (006), kept on erasure                                       |
 | `customer_order_links`   | order → customer, subscription, effect (`customer_only`, `subscription_created`, `subscription_extended`, `held_for_review`)                                                                                                                                             |
 | `auth_otp_challenges`    | HMAC of e-mail, code and IP only; attempts/max; at most one open challenge per e-mail (partial UNIQUE index)                                                                                                                                                             |
 | `customer_sessions`      | sha256 of the token, customer, contact, method, last seen, absolute expiry, revocation; 006 requires a contact on new rows (CHECK `contact_id IS NOT NULL OR revoked_at IS NOT NULL`, `NOT VALID`)                                                                       |
@@ -116,13 +116,14 @@ the matching subscription (same customer, product type and domain) is extended.
 
 ### SIAT invoicing (automatic)
 
-With `INVOICING_ENABLED=true` the payment transaction writes an invoice job instead of the `invoice_due` task and
-the invoice is issued, stored and e-mailed automatically ([siat-invoicing.md](siat-invoicing.md)). The renewal
-acceptance form in Mi cuenta asks for the billing data (NIT or CI and razón social, prefilled from the customer
-record) before the QR. Mi cuenta lists automatic invoices with PDF and XML downloads (`/cuenta/documentos/<inv>`
-and `/cuenta/documentos/<inv>/xml`, owner only) and marks voided ones. `record-invoice` still works as the manual
-path when invoicing is off or a human took over; it is refused while an automatic document exists or is in flight
-for the charge (and cancels jobs that never reached the provider).
+With `INVOICING_ENABLED=true` the payment transaction writes an invoice job instead of the `invoice_due` task; the
+invoice is requested from the invoicing provider by e-mail, and its PDF reply is validated, stored and e-mailed to
+the customer ([siat-invoicing.md](siat-invoicing.md)). The renewal acceptance form in Mi cuenta asks for the
+billing data (NIT or CI and razón social, prefilled from the customer record) before the QR. Mi cuenta lists
+automatic invoices with the PDF download (`/cuenta/documentos/<inv>`, owner only; the number is shown when the
+provider stated it) and marks voided ones. `record-invoice` still works as the manual path when invoicing is off
+or a human took over; it is refused while an automatic document exists or a request waits for the provider within
+its SLA (and cancels jobs that never reached the provider, need review, or passed their SLA).
 
 ## 4. Authentication (no passwords)
 

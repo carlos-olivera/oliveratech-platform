@@ -17,6 +17,7 @@ import {
 } from '../domain/send-policy.js';
 import { formatBoliviaDateTime } from '../domain/time.js';
 import { presentCharge } from './charge-service.js';
+import { issuerDisplayName } from '../domain/invoicing.js';
 import { accountsOf, type AppContext, createBoardTask, invoicingOf } from './context.js';
 import type { CrmService } from './crm-service.js';
 import { isOrderPaid } from './orders.js';
@@ -309,7 +310,7 @@ export class MessagingService {
    * Where an invoice e-mail goes: the billing identity's invoice e-mail, else the customer's verified
    * billing contact, else its verified admin contact, else the lead's own e-mail handle.
    */
-  private async invoiceRecipient(orderId: string): Promise<string | null> {
+  async invoiceRecipient(orderId: string): Promise<string | null> {
     const { repos } = this.ctx;
     const b = await repos.billingIdentities.get(orderId);
     if (b?.invoiceEmail) return b.invoiceEmail;
@@ -330,7 +331,7 @@ export class MessagingService {
   }
 
   /**
-   * Invoice e-mails (fiscal documents attached / void notice) through the EmailSender port. A delivery
+   * Invoice e-mails (the provider's PDF attached / void notice) through the EmailSender port. A delivery
    * e-mail is never sent twice (job.emailedAt); failures are retried by the invoicing worker.
    */
   private async deliverInvoiceEmail(msg: OutboxMessage, by: string): Promise<DeliveryOutcome> {
@@ -362,37 +363,29 @@ export class MessagingService {
       }
       return { status: 'failed', failure };
     };
-    if (!job || !job.invoiceNumber || !job.cuf) return failed('invoice_job_missing');
+    if (!job || !job.pdfRef) return failed('invoice_job_missing');
     if (delivery && job.emailedAt) return failed('already_delivered');
     const to = await this.invoiceRecipient(job.orderId);
     if (!to) return failed('no_invoice_email');
-    const issuer = invoicingOf(this.ctx).issuer;
-    const brand = issuer?.tradeName ?? issuer?.legalName ?? 'nuestra empresa';
+    const brand = issuerDisplayName(invoicingOf(this.ctx).issuer);
+    const numberPart = job.invoiceNumber ? ` N° ${job.invoiceNumber}` : '';
     const attachments: Array<{ filename: string; contentType: string; content: Buffer }> = [];
     if (delivery) {
-      const storage = accountsOf(this.ctx).storage;
-      const pdf = job.pdfRef ? await storage.get(job.pdfRef) : null;
-      if (!pdf) return failed('document_unavailable');
+      const pdf = await accountsOf(this.ctx).storage.get(job.pdfRef);
+      if (!pdf || pdf.contentType !== 'application/pdf') return failed('document_unavailable');
       attachments.push({
-        filename: `factura-${job.invoiceNumber}.pdf`,
+        filename: `factura-${job.invoiceNumber ?? job.providerReference ?? job.id}.pdf`,
         contentType: 'application/pdf',
         content: pdf.body,
       });
-      const xml = job.xmlRef ? await storage.get(job.xmlRef) : null;
-      if (xml)
-        attachments.push({
-          filename: `factura-${job.invoiceNumber}.xml`,
-          contentType: 'application/xml',
-          content: xml.body,
-        });
     }
     const r = await accountsOf(this.ctx).email.send({
       to,
       from: 'notices',
       tag: delivery ? 'invoice' : 'invoice_void',
       subject: delivery
-        ? `Tu factura de ${brand} N° ${job.invoiceNumber}`
-        : `Anulación de tu factura de ${brand} N° ${job.invoiceNumber}`,
+        ? `Tu factura de ${brand}${numberPart}`
+        : `Anulación de tu factura de ${brand}${numberPart}`,
       text: msg.body,
       ...(attachments.length ? { attachments } : {}),
     });

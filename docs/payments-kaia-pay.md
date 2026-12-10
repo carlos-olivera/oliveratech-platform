@@ -201,7 +201,8 @@ One `payment_received` entry with the **GROSS** amount only — no commission, n
 `status` (`paid` | `paid_late`), `paidAt`, `eventId`, `late`, and only when sent by the provider: `rail`,
 `providerPaymentId`, `payerProviderTxId`. Payer data arrives masked and is not stored beyond the optional
 `payerProviderTxId`. The provider issues no PDF/receipt. The tax invoice: with SIAT invoicing enabled the same
-transaction writes an `invoice_jobs` row and the invoice is issued automatically
+transaction writes an `invoice_jobs` row and the invoice is requested automatically from the invoicing
+provider by e-mail
 ([siat-invoicing.md](siat-invoicing.md)); otherwise an `invoice_due` board task reminds humans to issue it.
 `issue_charge` refuses without the buyer's billing identity (`datos_facturacion_faltantes`).
 

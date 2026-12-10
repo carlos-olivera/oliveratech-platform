@@ -95,11 +95,9 @@ export interface Invoice {
   /** Automatic SIAT invoices (migration 007); absent/null for receipts and manually recorded invoices. */
   status?: InvoiceStatus | null;
   provider?: string | null;
+  /** The provider reference (OT-FAC-XXXXXX) of the invoice job. */
   providerRef?: string | null;
-  emissionType?: 'normal' | 'contingency' | null;
-  xmlRef?: string | null;
   pdfSha256?: string | null;
-  xmlSha256?: string | null;
   validatedAt?: Date | null;
   voidedAt?: Date | null;
   voidReasonCode?: number | null;
@@ -107,7 +105,7 @@ export interface Invoice {
   jobId?: string | null;
 }
 
-export type InvoiceStatus = 'validated' | 'contingency' | 'voided' | 'rejected';
+export type InvoiceStatus = 'validated' | 'voided' | 'rejected';
 
 /**
  * Intended retention of invoice/receipt rows and stored PDFs that carry NIT and razón social, counted
