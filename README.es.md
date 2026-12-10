@@ -114,7 +114,7 @@ Recibimos con gusto issues y pull requests. Consulta [CONTRIBUTING.es.md](CONTRI
 
 - 🌱 **Issues para empezar:** [ver la lista](https://github.com/carlos-olivera/oliveratech-platform/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22)
 - 💬 **Discussions:** [únete a la conversación](https://github.com/carlos-olivera/oliveratech-platform/discussions)
-- 📣 **Cuéntanos qué aportaste:** <!-- PLACEHOLDER: enlace al issue fijado, se proporcionará después --> _(enlace próximamente)_
+- 📣 **Cuéntanos qué aportaste:** [comenta en el issue fijado #23](https://github.com/carlos-olivera/oliveratech-platform/issues/23)
 
 <p align="center">
   <a href="https://github.com/carlos-olivera/oliveratech-platform/graphs/contributors"><img src="https://contrib.rocks/image?repo=carlos-olivera/oliveratech-platform" alt="Colaboradores"></a>
