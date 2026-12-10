@@ -113,8 +113,8 @@ export class RecordingAnalyticsSink implements AnalyticsSink {
 }
 
 /**
- * Fictitious wholesale costs for tests (BOB centavos per seat per month) and the RC plan ids they map to.
- * Not real prices of any business.
+ * Fictitious wholesale costs for tests (BOB centavos per seat per month) and the reseller provider plan ids
+ * they map to. Not real prices of any business.
  */
 export const TEST_RC_COSTS: Record<string, number> = { 'ws-starter': 100, 'ws-standard': 200 };
 export const TEST_RC_PLANS: Record<string, string> = {
@@ -122,6 +122,32 @@ export const TEST_RC_PLANS: Record<string, string> = {
   'ws-standard': 'plan-fx-2',
 };
 export const TEST_RC_CUSTOMER_ID = '1000001';
+/**
+ * Example reseller provider business-policy variables (fictitious; production must set its own, see
+ * .env.example).
+ */
+export const TEST_RC_POLICY_ENV = {
+  OT_RC_BALANCE_MARGIN_PCT: '10',
+  OT_RC_MAX_ORDER_USD: '100',
+  OT_RC_MAX_DAY_USD: '400',
+  OT_RC_LIMITS_CEILING_ORDER_USD: '900',
+  OT_RC_LIMITS_CEILING_DAY_USD: '1900',
+  OT_RC_LOW_BALANCE: '1500',
+  OT_RC_FX_USD_BOB_FALLBACK: '10.00',
+} as const;
+/**
+ * Fictitious USD → BOB rate stored at harness creation (stands in for a rate stored by the operator; new
+ * installs seed none). Same figure as the example fallback.
+ */
+export const TEST_FX = {
+  pair: 'USD/BOB',
+  rate: '10.00',
+  rateMicros: 10_000_000n,
+  sourceUrl: 'https://www.bcb.gob.bo/',
+  rateDate: '2026-03-09',
+  auditId: 'rcadm_test_fx_usd_bob',
+  requestId: 'seed:fx_rate:USD/BOB:test',
+} as const;
 export const TEST_FINANCE_EMAIL = 'finanzas@example.com';
 
 /** Records the (no-op) WhatsApp licence-active hook calls. */
@@ -161,7 +187,7 @@ export interface Harness {
   executor: ToolExecutor;
   logLines: string[];
   logger: Logger;
-  /** reseller provider fakes when the harness was created with `rc`, else null. */
+  /** Reseller provider fakes when the harness was created with `rc`, else null. */
   rcClient: FakeResellerProviderClient | null;
   financeWebhook: RecordingFinanceWebhookSender | null;
   waHook: RecordingWhatsAppHook | null;
@@ -199,16 +225,19 @@ export async function createHarness(
       reminders?: Partial<AccountSettings['reminders']>;
     };
     /**
-     * Enables the reseller provider balance gate with a fake RC client (balance in BOB centavos, default 0), a
-     * recording finance webhook (null = webhook not configured) and fixture costs/plans, plus overrides.
+     * Enables the reseller provider balance gate with a fake reseller provider client (balance in BOB
+     * centavos, default 0), a recording finance webhook (null = webhook not configured) and fixture
+     * costs/plans, plus overrides.
      */
     rc?: Partial<Omit<RcSettings, 'client' | 'webhook'>> & {
       balanceMinor?: number;
       webhook?: boolean;
-      /** Share one fake RC between harnesses (e.g. two service instances on one database). */
+      /** Share one fake reseller provider between harnesses (e.g. two service instances on one database). */
       client?: FakeResellerProviderClient;
-      /** Use this RC client (e.g. the HTTP adapter with a fake fetch) instead of the fake. */
+      /** Use this reseller provider client (e.g. the HTTP adapter with a fake fetch) instead of the fake. */
       port?: ResellerProviderClient;
+      /** Store TEST_FX at creation (default true); false = no stored rate (env fallback). */
+      seedFx?: boolean;
     };
     /** SIAT invoicing: enabled with the mock provider and fixture issuer, plus overrides. */
     invoicing?: Partial<InvoicingSettings>;
@@ -219,7 +248,7 @@ export async function createHarness(
   const clock = opts.clock ?? new ManualClock('2026-03-10T12:00:00.000Z');
   // A shared database outlives each harness: sequential ids would restart at 1 and collide.
   const ids = opts.ids ?? (opts.repos ? uuidIds : new SequentialIds());
-  const memory = opts.repos ? null : createMemoryRepos({ seedAt: clock.now() });
+  const memory = opts.repos ? null : createMemoryRepos();
   const repos = (opts.repos ?? memory) as Repos;
   const tx = opts.tx ?? memoryTx(repos);
   const logLines: string[] = [];
@@ -354,8 +383,8 @@ export async function createHarness(
             productType: 'workspace',
             accountCurrency: 'BOB',
             costTable: TEST_RC_COSTS,
-            marginPct: 5,
-            // USD 15 / USD 25 → Bs 150.00 / Bs 250.00 at the seeded 10.00 (small fixtures, same rules).
+            marginPct: 10,
+            // USD 15 / USD 25 → Bs 150 / Bs 250 at the stored TEST_FX 10.00 (small fixtures, same rules).
             maxOrderUsdMinor: 15_00,
             maxDayUsdMinor: 25_00,
             ceilingOrderUsdMinor: 900_00,
@@ -363,7 +392,7 @@ export async function createHarness(
             lowBalanceMinor: 2 * 12 * (TEST_RC_COSTS['ws-standard'] as number),
             lowBalanceAlertIntervalMs: 12 * 3_600_000,
             fx: {
-              fallbackRateMicros: 12_050_000n,
+              fallbackRateMicros: TEST_FX.rateMicros,
               minRateMicros: 3_000_000n,
               maxRateMicros: 20_000_000n,
               staleAfterMs: 72 * 3_600_000,
@@ -376,7 +405,7 @@ export async function createHarness(
             whatsappHook: waHook,
             ...Object.fromEntries(
               Object.entries(opts.rc).filter(
-                ([k]) => !['balanceMinor', 'webhook', 'client', 'port'].includes(k),
+                ([k]) => !['balanceMinor', 'webhook', 'client', 'port', 'seedFx'].includes(k),
               ),
             ),
             webhook: financeWebhook,
@@ -403,6 +432,9 @@ export async function createHarness(
     sleep: async () => undefined,
   });
   const executor = new ToolExecutor(services, new RateLimiter(opts.ratePerMinute ?? 10_000, clock));
+  // Stored FX rate (memory, or a shared database that has none yet); `rc.seedFx: false` = env fallback only.
+  if (opts.rc && opts.rc.seedFx !== false && !(await repos.rc.getFxRate(TEST_FX.pair)))
+    await seedTestFxRate(repos, clock.now());
   if (opts.seedKb !== false) {
     const r = await syncKbDirectory(kb, EXAMPLE_KB_DIR, { source: 'examples', publishedBy: 'test' });
     if (r.rejected.length) throw new Error(`example KB rejected: ${JSON.stringify(r.rejected)}`);
@@ -803,4 +835,36 @@ export async function invoiceTrail(h: Harness, quoteId: string) {
     (t) => t.kind === 'invoice_due' && t.reason === HUMAN_INVOICE_TASK_REASON && t.orderId === charge.orderId,
   );
   return { jobs: jobs.length, tasks: tasks.length };
+}
+
+/** Stores TEST_FX with its audit row, as an operator's `rc:fx set` would (tests only). */
+export async function seedTestFxRate(repos: Repos, at: Date): Promise<void> {
+  await repos.rc.insertAdminAudit({
+    id: TEST_FX.auditId,
+    requestId: TEST_FX.requestId,
+    kind: 'fx_rate',
+    oldValue: null,
+    newValue: {
+      pair: TEST_FX.pair,
+      rate: TEST_FX.rate,
+      source: 'test fixture',
+      source_url: TEST_FX.sourceUrl,
+      rate_date: TEST_FX.rateDate,
+    },
+    forced: false,
+    effectiveUntil: null,
+    requestedBy: 'seed',
+    reason: 'test fixture rate',
+    actor: 'migration',
+    requestHash: null,
+    createdAt: at,
+  });
+  await repos.rc.upsertFxRate({
+    pair: TEST_FX.pair,
+    rateMicros: TEST_FX.rateMicros,
+    sourceUrl: TEST_FX.sourceUrl,
+    rateDate: TEST_FX.rateDate,
+    updatedAt: at,
+    auditId: TEST_FX.auditId,
+  });
 }

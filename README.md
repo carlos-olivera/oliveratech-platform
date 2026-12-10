@@ -42,7 +42,7 @@ flowchart LR
     APP[application services]
     DOM[domain rules]
     WH[POST webhook paths<br/>HMAC verify + dedupe]
-    W[in-process workers<br/>payment events, invoicing, RC sweep]
+    W[in-process workers<br/>payment events, invoicing, reseller provider sweep]
     PORTAL["/cuenta portal<br/>OTP + Google OIDC"]
     ADMIN["/admin/rc/*<br/>finance release, caps, FX"]
   end
@@ -50,13 +50,13 @@ flowchart LR
   KP[Kaia Pay REST]
   RS[Resend<br/>e-mail + Inbound]
   INV[Invoicing provider<br/>by e-mail]
-  RC[reseller provider API<br/>via forward proxy]
+  PROV[Reseller provider API<br/>via forward proxy]
   BOARD[board + rc CLIs - humans]
 
   WA & WC & EL --> MCP --> APP --> DOM
   APP --> PG
   APP --> KP
-  APP --> RC
+  APP --> PROV
   APP -- OTP, notices, invoice requests --> RS --> INV
   INV -- PDF reply --> RS -- signed inbound events --> WH
   KP -- signed events --> WH --> PG
@@ -182,7 +182,7 @@ variable with comments. Summary:
 | Handoff and ElevenLabs web agent | `PUBLIC_WEB_BASE_URL`, `HANDOFF_TTL_HOURS`, `ELEVENLABS_ENABLED`, `ELEVENLABS_WEBHOOK_SECRET`, `ELEVENLABS_AGENT_IDS`, `ELEVENLABS_API_KEY`, `WEB_SUBJECT_PEPPER`, `WEB_ALLOWED_ORIGINS`, `TRUST_PROXY`, `VOICE_*`, `CHAT_*`                                                                     | off by default. See [docs/channels/elevenlabs.md](docs/channels/elevenlabs.md)                                                                                               |
 | Customer accounts / "Mi cuenta"  | `ACCOUNT_PORTAL_ENABLED`, `ACCOUNT_PORTAL_ORIGIN`, `AUTH_CODE_PEPPER`, `AUTH_OTP_*`, `SESSION_*`, `RESEND_API_KEY`, `AUTH_EMAIL_FROM`, `NOTICES_EMAIL_FROM`, `AUTH_GOOGLE_ENABLED`, `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET`, `AUTH_GOOGLE_REDIRECT_URL`, `ACCOUNT_*`, `RENEWAL_*` | off by default; e-mail OTP sign-in, optional Google sign-in. See [docs/customer-accounts.md](docs/customer-accounts.md)                                                      |
 | SIAT invoicing (e-mail / Resend) | `INVOICING_ENABLED`, `INVOICING_PROVIDER`, `INVOICE_PROVIDER_EMAIL`, `INVOICE_PROVIDER_FROM`, `INVOICE_ISSUER_CONFIG_JSON`, `INVOICE_REQUIRE_BILLING_IDENTITY`, `INVOICE_EMAIL_DIRECT_SEND`, `INVOICE_INBOUND_ENABLED`, `RESEND_WEBHOOK_SECRET`, `INVOICE_PROVIDER_*`, `INVOICE_INBOUND_*`       | off by default; `INVOICE_EMAIL_DIRECT_SEND` is `false` in code and `true` in production (automatic delivery). See [docs/siat-invoicing.md](docs/siat-invoicing.md)           |
-| reseller provider balance gate        | `OT_RC_ENABLED`, `OT_RC_*`, `OT_BUSINESS_HOURS_*`, `OT_FINANCE_ALERT_EMAIL`, `OT_GROKBOT_FINANCE_WEBHOOK_URL`, `OT_GROKBOT_FINANCE_WEBHOOK_SECRET`, `OT_FINANCE_RELEASE_TOKEN`                                                                                                                   | inert by default; real costs, caps and ids only in deployment config. See [docs/reseller-provider-balance.md](docs/reseller-provider-balance.md)                                       |
+| Reseller provider balance gate   | `OT_RC_ENABLED`, `OT_RC_*`, `OT_BUSINESS_HOURS_*`, `OT_FINANCE_ALERT_EMAIL`, `OT_GROKBOT_FINANCE_WEBHOOK_URL`, `OT_GROKBOT_FINANCE_WEBHOOK_SECRET`, `OT_FINANCE_RELEASE_TOKEN`                                                                                                                   | inert by default; real costs, caps and ids only in deployment config. See [docs/reseller-provider-balance.md](docs/reseller-provider-balance.md)                             |
 | Analytics                        | `POSTHOG_API_KEY`, `POSTHOG_HOST`, `ANALYTICS_PSEUDONYM_KEY`, `ANALYTICS_SWEEP_SECONDS`, `ANALYTICS_RELAY_*`                                                                                                                                                                                     | optional (PostHog EU). See [docs/analytics.md](docs/analytics.md)                                                                                                            |
 | Board CLI                        | `BOARD_TOKEN`, `BOARD_TOKEN_SHA256`, `BOARD_ACTOR`                                                                                                                                                                                                                                               | only read by `pnpm board`                                                                                                                                                    |
 
@@ -314,7 +314,7 @@ Commands by area (`pnpm board help` lists them all; details in each doc):
 - **Customer accounts** ([docs/customer-accounts.md](docs/customer-accounts.md)): `renewal-reminders`,
   `accounts-sync`, `record-invoice`, `customer-set-billing`, `customer-contact-add` / `customer-contact-remove`,
   `subscription-apply-order` / `subscription-activate` / `subscription-cancel`. Erasing a customer
-  (`erase-subject`) waits until every subscription is cancelled at reseller provider.
+  (`erase-subject`) waits until every subscription is cancelled at the reseller provider.
 - **SIAT invoicing** ([docs/siat-invoicing.md](docs/siat-invoicing.md)): `invoice-jobs`, `invoice-run`,
   `invoice-retry`, `invoice-resend`, `invoice-void` / `invoice-void-confirm`, `invoice-reissue`,
   `invoice-request-late`, `invoice-add-users`, `invoice-inbound` / `invoice-accept-inbound`,
@@ -360,8 +360,8 @@ Availability: **EN + ES** = English file `X.md` plus its Spanish version `X.es.m
 | [docs/channels/elevenlabs.md](docs/channels/elevenlabs.md)                       | ElevenLabs web agent (chat + voice), WhatsApp → web handoff, limits          | EN + ES                                             |
 | [docs/customer-accounts.md](docs/customer-accounts.md)                           | Customer accounts, "Mi cuenta" portal, OTP and Google sign-in, renewals      | EN + ES                                             |
 | [docs/siat-invoicing.md](docs/siat-invoicing.md)                                 | SIAT invoicing by e-mail at confirmed payment, Resend Inbound, "sin factura" | EN + ES                                             |
-| [docs/reseller-provider-balance.md](docs/reseller-provider-balance.md)                     | reseller provider balance gate, finance release, alerts, caps and FX              | EN + ES                                             |
-| [docs/runbooks/cambiar-limites-rc.en.md](docs/runbooks/cambiar-limites-rc.en.md) | CEO-agent runbook: USD/BOB rate and reseller provider caps                        | EN + ES ([es](docs/runbooks/cambiar-limites-rc.md)) |
+| [docs/reseller-provider-balance.md](docs/reseller-provider-balance.md)           | Reseller provider balance gate, finance release, alerts, caps and FX         | EN + ES                                             |
+| [docs/runbooks/cambiar-limites-rc.en.md](docs/runbooks/cambiar-limites-rc.en.md) | CEO-agent runbook: USD/BOB rate and reseller provider caps                   | EN + ES ([es](docs/runbooks/cambiar-limites-rc.md)) |
 | [docs/analytics.md](docs/analytics.md)                                           | Metrics, KB gaps, optional PostHog export and landing relay                  | EN + ES                                             |
 | [docs/threat-model.md](docs/threat-model.md)                                     | Threat model and residual risks                                              | EN + ES                                             |
 | [docs/agents/](docs/agents/)                                                     | Agent prompt templates (Spanish, with English operator notes)                | ES (+ EN notes)                                     |

@@ -7,6 +7,32 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+### Changed (public-repo scrub: neutral provider name, no real figures or hosts)
+
+- The wholesaler is named neutrally ("reseller provider" / «proveedor reseller») in code, logs, finance e-mail
+  bodies and docs. The provider-named adapter directory, port, identifiers and docs were renamed to
+  `src/adapters/reseller-provider/`, `src/ports/reseller-provider.ts`, `*ResellerProvider*` (e.g.
+  `HttpResellerProviderClient`) and `docs/reseller-provider-balance*.md`. Wire/persisted literals are unchanged (`OT_RC_*`, `rc_*` tables and codes,
+  `/admin/rc/*`, `rc.*` webhook events, the `[RC]` subject prefix, `rc:*` scripts, provider API paths and hosts).
+- **Production has no defaults for business figures or hosts** (`NON_PRODUCTION_DEFAULTS` in
+  `src/config/env.ts`): boot fails, naming the variable, when it is unset and its feature is on —
+  `OT_RC_BALANCE_MARGIN_PCT`, `OT_RC_MAX_ORDER_USD`, `OT_RC_MAX_DAY_USD`, `OT_RC_LIMITS_CEILING_ORDER_USD`,
+  `OT_RC_LIMITS_CEILING_DAY_USD`, `OT_RC_LOW_BALANCE` (with `OT_RC_ENABLED=true`), `OT_RC_FX_USD_BOB_FALLBACK`
+  (also unless the account currency is USD), `VOICE_MONTHLY_CAP_MINUTES`, `WEB_ALLOWED_ORIGINS`,
+  `WEB_ALLOWED_ORIGIN_PATTERN` (with ElevenLabs), `PUBLIC_WEB_BASE_URL` (with WhatsApp, ElevenLabs or the portal)
+  and `ANALYTICS_RELAY_ORIGINS` (relay active). Outside production they default to fictitious examples
+  (`example.com` hosts; the figures of `.env.example`). **Set them in production before deploying.**
+- Migration `009_rc_limits.sql` no longer seeds an FX rate: a new install uses `OT_RC_FX_USD_BOB_FALLBACK` until
+  the first `rc:fx set`. Comments of 008/009 were neutralised.
+- **Superseded checksums** (reviewed, one-off): `migrations/checksums.json` gets `_superseded` with the previous
+  sha256 of 008 and 009. `migrate()` accepts a database whose recorded checksum for a file is listed there,
+  treats the file as applied and never rewrites the stored checksum (no DB write; an install migrated before
+  keeps its seeded rate row and its append-only audit untouched). Any other mismatch still aborts with
+  `MigrationTamperedError`; a missing manifest (custom directories) means no exceptions.
+- The licence holder and package author are the trade name "Olivera Tech".
+- Guard test `test/unit/repo-hygiene.test.ts` fails if a tracked file contains the provider's or the old payment
+  gateway provider's name, the owner's surnames, or the old FX figures.
+
 ### Documentation (bilingual)
 
 - English `README.md` is now the main README, with a banner, badges, "Why it's different" cards, an architecture
@@ -18,7 +44,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Public-repo hygiene: figures (FX rates, caps, ceilings, balance examples, plan ids), the owner's name and
   deployment hosts replaced by placeholders or generic wording in the docs.
 
-### Changed (reseller provider pending-balance notice × invoice choice)
+### Changed (Reseller provider pending-balance notice × invoice choice)
 
 - The pending-balance activation notice announces the invoice only when one will be issued: «Tu factura está
   siendo emitida, te llega por correo apenas la emita nuestro proveedor.» for orders with NIT/CI and razón
@@ -29,7 +55,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   invoice choice that changes the wording clears the acceptance. "Mi cuenta" re-shows the notice when the
   submitted billing form changes it. See [docs/reseller-provider-balance.md §3](docs/reseller-provider-balance.md).
 
-### Changed (reseller provider gate × SIAT invoicing — merge of #12)
+### Changed (Reseller provider gate × SIAT invoicing — merge of #12)
 
 - **Tax invoicing wired in both gate paths.** The placeholder `InvoiceEnqueuer` port (no-op adapter, post-commit
   call) is removed: the SIAT integration's `enqueueInvoiceInTx`, called in the verified-payment transaction, is
@@ -37,16 +63,16 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   unexpected-state payments included; exactly one invoice job per charge (a replayed or redelivered webhook adds
   none), a human `invoice_due` task when invoicing is off, nothing for "sin factura" (the gate flow, alerts and
   release are unchanged). Never at activation or release.
-- The razón social of RC finance alerts/webhooks comes from the order's billing identity (null for "sin
+- The razón social of reseller provider finance alerts/webhooks comes from the order's billing identity (null for "sin
   factura"), else the customer record.
 - Portal quote page: billing identity, then the activation notice (pending balance), then one acceptance
   checkbox and the QR.
 - Workspace SKUs `ws-plus`/`ws-enterprise` (from main) follow the 12-month-only term rule; migrations apply in
   order 007 (SIAT) → 008 → 009 (no dependency between them).
 
-### Changed (reseller provider money model, caps and FX — before the gate is released)
+### Changed (Reseller provider money model, caps and FX — before the gate is released)
 
-- **RC account currency.** A live read-only call showed the RC wallet is in **BOB**, not USD. Every RC-side
+- **Reseller provider account currency.** A live read-only call showed the reseller provider wallet is in **BOB**, not USD. Every provider-side
   amount (balance, reservations, ledger, cost, required, caps once converted, low-balance threshold, webhook and
   e-mail amounts, release/reconcile responses) is now in `OT_RC_ACCOUNT_CURRENCY` (default `BOB`) minor units;
   `rc_order_gates` and `rc_ledger` carry an explicit `currency` and the `*_usd_minor` columns became `*_minor`
@@ -55,7 +81,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `OT_RC_AUTH_USERID`), real fields `sellingcurrencysymbol` / `sellingcurrencybalance` /
   `sellingcurrencylockedbalance`, available = balance − locked (≥ 0), rounded down exactly; logs never carry
   URLs, query strings or credentials.
-- `OT_RC_COST_TABLE_JSON` entries are BOB centavos per seat-month (RC's `reseller-price.json`, priced at RC's
+- `OT_RC_COST_TABLE_JSON` entries are BOB centavos per seat-month (the reseller provider's `reseller-price.json`, priced at the reseller provider's
   own internal USD→BOB rate for the gbl catalogue), either one number or `{ "new": n, "renewal": n }`.
   Fallback cost = the quote amount in the account currency.
 - Finance webhook payload: `currency` added; `required`, `rc_balance`, `reserved`, `available`, `shortfall`,
@@ -65,10 +91,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Default caps** `OT_RC_MAX_ORDER_USD` and `OT_RC_MAX_DAY_USD` (USD, defaults in code, set per deployment),
   converted with the stored FX rate at every check (exact integer math).
 - **Workspace is sold with a 12-month term only** (`termsMonths: [12]`): a 1-month term was priced at the
-  annual per-month price, below RC's monthly cost. `create_quote` with any other term fails with
+  annual per-month price, below the reseller provider's monthly cost. `create_quote` with any other term fails with
   `term_not_supported` (supported term in the message). Prices and Terms text unchanged.
 
-### Added (RC caps and FX administration; safety)
+### Added (reseller provider caps and FX administration; safety)
 
 - DB-backed, audited caps: migration `009_rc_limits.sql` (`rc_limits`, `rc_fx_rate` seeded with an initial BCB
   rate, append-only `rc_admin_audit` with UPDATE/DELETE/TRUNCATE trigger). `GET/POST
@@ -79,18 +105,18 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   chars), bounds `OT_RC_FX_MIN`/`MAX`, fallback `OT_RC_FX_USD_BOB_FALLBACK`. Changes apply without
   restart (≤ 5 s cache). Finance e-mail + webhook `rc.limits.changed`, `rc.limits.reverted`,
   `rc.fx_rate.changed`, `rc.fx_rate.stale` (rate older than 72 h: still applied, alert ≤ 1 per 12 h).
-- **RC auto-renew is always off**: every RC order call sends `auto-renew=false`. If RC reports auto-renew on,
+- **Reseller provider auto-renew is always off**: every reseller provider order call sends `auto-renew=false`. If the reseller provider reports auto-renew on,
   an `escalation` board task (`rc_autorenew_on`) is recorded per order and finance is alerted
-  (`rc.order.autorenew_on`, ≤ 1 per 12 h). No unverified RC endpoint is called to change it.
+  (`rc.order.autorenew_on`, ≤ 1 per 12 h). No unverified reseller provider endpoint is called to change it.
 - Spanish runbook for the CEO agent: [docs/runbooks/cambiar-limites-rc.md](docs/runbooks/cambiar-limites-rc.md).
 
-### Added (reseller provider balance gate — inert unless `OT_RC_ENABLED=true`)
+### Added (Reseller provider balance gate — inert unless `OT_RC_ENABLED=true`)
 
 - Quote-time balance gate for `workspace`: wholesale cost from `OT_RC_COST_TABLE_JSON` (account-currency minor
   per seat-month; fallback to the quote amount, `cost_source=fallback_quote`) plus
   `OT_RC_BALANCE_MARGIN_PCT` is compared with the live reseller provider balance minus active reservations. Covered →
-  race-safe reservation (locked `rc_balance_state` row) and automatic activation through RC after payment (real
-  balance re-checked, `rc_order_attempt` row unique per order before the RC call: never buys twice). Not covered
+  race-safe reservation (locked `rc_balance_state` row) and automatic activation through the reseller provider after payment (real
+  balance re-checked, `rc_order_attempt` row unique per order before the reseller provider call: never buys twice). Not covered
   or balance unreadable → `fulfillment_mode=pending_balance` with a fixed es-BO activation notice; the QR is
   refused (`balance_notice_not_accepted`) until `accept_activation_notice` records the customer's acceptance
   (also via the "Mi cuenta" quote page). USD caps `OT_RC_MAX_ORDER_USD` and `OT_RC_MAX_DAY_USD` (La Paz day;
@@ -108,10 +134,10 @@ cancelled`), counted as paid. Entering it sends a finance e-mail (`OT_FINANCE_AL
   per 12 h. Append-only `rc_ledger` (reservations, attempts, debits, failures, balance snapshots).
 - Ports/adapters: `ResellerProviderClient` (HTTP adapter with configurable base URL for the allow-listed egress IP;
   fake for tests/dev), `WorkspaceWholesaler` on top of it, `FinanceWebhookSender`, no-op WhatsApp licence hook.
-- reseller provider calls egress through a forward proxy with a fixed IP: `OT_RC_PROXY_URL` (secret,
-  `http://user:pass@host:3128`) is used only by the RC HTTP adapter through its own undici `ProxyAgent` dispatcher
+- Reseller provider calls egress through a forward proxy with a fixed IP: `OT_RC_PROXY_URL` (secret,
+  `http://user:pass@host:3128`) is used only by the reseller provider HTTP adapter through its own undici `ProxyAgent` dispatcher
   (new dependency `undici ~7.30.5`); no global dispatcher or `HTTP(S)_PROXY`. In production without it the app
-  boots but RC calls fail closed (`rc_proxy_not_configured`, no direct call; orders stay pending/awaiting) and an
+  boots but reseller provider calls fail closed (`rc_proxy_not_configured`, no direct call; orders stay pending/awaiting) and an
   `rc.proxy.missing` alert (e-mail, webhook, `escalation` board task) is raised at most once per 12 h.
 - Migration `008_rc_balance.sql` (additive, after 007 SIAT invoicing; the runner tolerates
   gaps, the unit test now requires unique increasing numbers instead of contiguous ones). Docs:
@@ -260,7 +286,7 @@ no_paid_charge`),
   over the raw body (constant time, 30 min tolerance, rotation secret), agent allow-list, idempotent by
   conversation id. Stores a usage row only (never transcript or audio, never `handoff_token`); a linked
   lead gets the redacted summary as an internal CRM note.
-- Voice limits and flags (approved defaults: 400 min/month, 8 min per call with a warning at 7, chat 20 min,
+- Voice limits and flags (approved defaults: monthly voice minutes set per deployment, 8 min per call with a warning at 7, chat 20 min,
   inactivity 45 s / 5 min, 3 voice calls per browser per day, kill switch) with the pure
   `voiceAvailability` rule (≥ 80 % → business hours Mon–Fri 09:00–18:00 La Paz; ≥ 100 % → voice off).
 - Public `GET /public/web-agent/status?sid=…` for the widget: availability and limits only, CORS allow-list

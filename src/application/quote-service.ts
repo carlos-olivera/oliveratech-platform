@@ -199,7 +199,8 @@ export class QuoteService {
     if (eligibility.requiresHuman) capReasons.push('eligibility_requires_review');
 
     // Wholesaler balance gate: only for the gated product and when nothing else already holds the quote.
-    // The RC balance is read here, outside the transaction; the reservation is decided inside it.
+    // The reseller provider balance is read here, outside the transaction; the reservation is decided inside
+    // it.
     const gate = capReasons.length === 0 && this.rc?.appliesTo(plugin.type) ? this.rc : null;
     const prep = gate
       ? await gate.prepareQuote({

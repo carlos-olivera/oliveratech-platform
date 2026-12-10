@@ -1,9 +1,9 @@
 import { RATE_SCALE, usdToAccountMinorFloor } from './rc-balance.js';
 
 /**
- * DB-backed RC purchase caps (USD, business policy) and the USD→account-currency FX rate used to convert
- * them (docs/reseller-provider-balance.md §13). Pure rules: exact decimal parsing (no floats), validation and
- * the append-only audit shape. Every change is audited; dry runs are not stored.
+ * DB-backed reseller provider purchase caps (USD, business policy) and the USD→account-currency FX rate used
+ * to convert them (docs/reseller-provider-balance.md §13). Pure rules: exact decimal parsing (no floats),
+ * validation and the append-only audit shape. Every change is audited; dry runs are not stored.
  */
 
 /** Current caps row (`rc_limits`, single row). USD minor units. */
@@ -33,7 +33,7 @@ export interface RcFxRateRow {
 
 export const RC_ADMIN_AUDIT_KINDS = ['limits', 'fx_rate', 'limits_revert_expired'] as const;
 export type RcAdminAuditKind = (typeof RC_ADMIN_AUDIT_KINDS)[number];
-/** `migration`: the seeded rate; `system`: the automatic revert of an expired temporary raise. */
+/** `migration`: a rate seeded by an older migration (existing rows only); `system`: the automatic revert of an expired temporary raise. */
 export const RC_ADMIN_ACTORS = ['admin_endpoint', 'cli', 'migration', 'system'] as const;
 export type RcAdminActor = (typeof RC_ADMIN_ACTORS)[number];
 
@@ -56,21 +56,10 @@ export interface RcAdminAuditEntry {
   createdAt: Date;
 }
 
-/** The seeded rate (migration 009 and the in-memory adapter): BCB official rate of 2026-12-10. */
-export const SEED_FX = {
-  pair: 'USD/BOB',
-  rate: '10.00',
-  rateMicros: 12_050_000n,
-  sourceUrl: 'https://www.bcb.gob.bo/',
-  rateDate: '2026-12-10',
-  auditId: 'rcadm_seed_fx_usd_bob',
-  requestId: 'seed:fx_rate:USD/BOB:2026-12-10',
-} as const;
-
 // ---------------------------------------------------------------- exact decimal parsing
 
 /**
- * A positive USD amount with at most 2 decimals (`"300"`, `"300.5"`, `300.25`) in minor units. Rejects
+ * A positive USD amount with at most 2 decimals (`"100"`, `"100.5"`, `100.25`) in minor units. Rejects
  * exponents, signs, NaN, zero and more than 2 decimals (no rounding). Null when invalid.
  */
 export function parsePositiveUsdMinor(v: unknown): number | null {
@@ -82,7 +71,7 @@ export function parsePositiveUsdMinor(v: unknown): number | null {
   return minor > 0 ? minor : null;
 }
 
-/** A positive rate with at most 6 decimals (`"10.00"`, `10.00`) as micros. Null when invalid. */
+/** A positive rate with at most 6 decimals (`"10.5"`, `10.5`) as micros. Null when invalid. */
 export function parseRateMicros6(v: unknown): bigint | null {
   const s =
     typeof v === 'number' ? (Number.isFinite(v) ? String(v) : '') : typeof v === 'string' ? v.trim() : '';
@@ -92,7 +81,7 @@ export function parseRateMicros6(v: unknown): bigint | null {
   return micros > 0n ? micros : null;
 }
 
-/** `12050000n` → `"10.00"` (trailing zeros trimmed, at least 2 decimals). */
+/** `10500000n` → `"10.50"` (trailing zeros trimmed, at least 2 decimals). */
 export function rateToString(micros: bigint): string {
   const whole = micros / RATE_SCALE;
   const frac = String(micros % RATE_SCALE)
@@ -101,12 +90,12 @@ export function rateToString(micros: bigint): string {
   return `${whole}.${frac.padEnd(2, '0')}`;
 }
 
-/** `12050000n` → `"10.000000"` (exact, for numeric(12,6)). */
+/** `10500000n` → `"10.500000"` (exact, for numeric(12,6)). */
 export function rateToFixed6(micros: bigint): string {
   return `${micros / RATE_SCALE}.${String(micros % RATE_SCALE).padStart(6, '0')}`;
 }
 
-/** Signed change in hundredths of a percent, truncated toward zero: 10.00 → 12.65 = 498 (4.98 %). */
+/** Signed change in hundredths of a percent, truncated toward zero: 10.00 → 10.4999 = 499 (4.99 %). */
 export function changeBasisPoints(oldMicros: bigint, newMicros: bigint): bigint {
   return ((newMicros - oldMicros) * 10_000n) / oldMicros;
 }

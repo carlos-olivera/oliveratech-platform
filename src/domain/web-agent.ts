@@ -45,7 +45,7 @@ export interface VoiceLimits {
 }
 
 export const DEFAULT_VOICE_LIMITS: VoiceLimits = {
-  monthlyCapMinutes: 400,
+  monthlyCapMinutes: 120,
   maxCallSeconds: 480,
   warnAtSeconds: 420,
   chatMaxSessionSeconds: 1200,

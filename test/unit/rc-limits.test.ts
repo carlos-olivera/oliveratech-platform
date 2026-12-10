@@ -19,25 +19,26 @@ import {
   type HttpOptions,
 } from '../../src/http/server.js';
 import { AgentTokenAuthenticator } from '../../src/mcp/auth.js';
-import { createHarness, type Harness, payQuote, TEST_FINANCE_EMAIL } from '../helpers/harness.js';
+import { createHarness, type Harness, payQuote, TEST_FINANCE_EMAIL, TEST_FX } from '../helpers/harness.js';
 
 /**
- * DB-backed RC caps (USD) and the USD→BOB FX rate (docs/reseller-provider-balance.md §13). The harness clock
- * starts 2026-03-10T12:00Z (08:00 La Paz); the seeded rate is 10.00 (BCB, stored at harness creation).
+ * DB-backed reseller provider caps (USD) and the USD→BOB FX rate (docs/reseller-provider-balance.md §13). The
+ * harness clock starts 2026-03-10T12:00Z (08:00 La Paz); the stored rate is the fictitious TEST_FX 10.00
+ * (stored at harness creation). Caps and figures are fictitious examples.
  */
 const LIMITS_TOKEN = 'limits-admin-token-fixture-not-a-real-secret-00';
 const RELEASE_TOKEN = 'release-token-fixture-not-a-real-secret-0000';
 const TODAY = '2026-03-10';
 const BCB = 'https://www.bcb.gob.bo/?q=cotizaciones';
-const who = { reason: 'El propietario lo pidió en el chat', requestedBy: 'Owner via OliveraTech CEO' };
+const who = { reason: 'El propietario lo pidió en el chat', requestedBy: 'Owner (test) via OliveraTech CEO' };
 
-/** Harness with the production default caps (USD 100 / 400). */
+/** Harness with the example env caps (USD 100 / 400, as in .env.example). */
 const prodCaps = (o: { balanceMinor?: number; accountCurrency?: string } = {}) =>
   createHarness({
     rc: {
       balanceMinor: o.balanceMinor ?? 0,
       maxOrderUsdMinor: 100_00,
-      maxDayUsdMinor: 1000_00,
+      maxDayUsdMinor: 400_00,
       ...(o.accountCurrency ? { accountCurrency: o.accountCurrency } : {}),
     },
   });
@@ -73,10 +74,10 @@ async function quote(h: Harness, o: { sku?: string; quantity?: number; termMonth
 
 describe('caps/FX: exact decimal rules', () => {
   it('USD amounts: positive, ≤ 2 decimals, no exponent/sign/NaN', () => {
-    expect(parsePositiveUsdMinor('300')).toBe(30_000);
-    expect(parsePositiveUsdMinor('300.00')).toBe(30_000);
-    expect(parsePositiveUsdMinor(1000)).toBe(100_000);
-    expect(parsePositiveUsdMinor(299.99)).toBe(29_999);
+    expect(parsePositiveUsdMinor('100')).toBe(10_000);
+    expect(parsePositiveUsdMinor('100.00')).toBe(10_000);
+    expect(parsePositiveUsdMinor(400)).toBe(40_000);
+    expect(parsePositiveUsdMinor(99.99)).toBe(9_999);
     for (const bad of [
       '0',
       '0.00',
@@ -96,35 +97,36 @@ describe('caps/FX: exact decimal rules', () => {
   });
 
   it('rates: ≤ 6 decimals as exact micros; caps = floor(USD × rate) with integer math', () => {
-    expect(parseRateMicros6('10.00')).toBe(12_050_000n);
-    expect(parseRateMicros6(10.00)).toBe(12_050_000n);
-    expect(parseRateMicros6('12.0500001')).toBeNull();
+    expect(parseRateMicros6('10.25')).toBe(10_250_000n);
+    expect(parseRateMicros6(10.25)).toBe(10_250_000n);
+    expect(parseRateMicros6('10.2500001')).toBeNull();
     expect(parseRateMicros6('0')).toBeNull();
-    expect(rateToString(12_050_000n)).toBe('10.00');
+    expect(rateToString(10_250_000n)).toBe('10.25');
+    expect(rateToString(10_000_000n)).toBe('10.00');
     expect(rateToString(12_345_678n)).toBe('12.345678');
-    expect(convertCaps({ maxOrderUsdMinor: 100_00, maxDayUsdMinor: 1000_00 }, 12_050_000n)).toEqual({
-      maxOrderMinor: 361_500,
-      maxDayMinor: 1_205_000,
+    expect(convertCaps({ maxOrderUsdMinor: 100_00, maxDayUsdMinor: 400_00 }, 10_000_000n)).toEqual({
+      maxOrderMinor: 100_000,
+      maxDayMinor: 400_000,
     });
-    // 300 × 12.345678 = 3703.7034 → 3703.70 (floored, no float drift).
+    // 100 × 12.345678 = 1234.5678 → 1234.56 (floored, no float drift).
     expect(convertCaps({ maxOrderUsdMinor: 100_00, maxDayUsdMinor: 100_00 }, 12_345_678n).maxOrderMinor).toBe(
-      370_370,
+      123_456,
     );
     expect(convertCaps({ maxOrderUsdMinor: 1, maxDayUsdMinor: 1 }, 6_960_000n).maxOrderMinor).toBe(6);
   });
 
   it('±10 % guard is exact at the boundary', () => {
-    expect(exceedsChange(12_050_000n, 13_255_000n, 10)).toBe(false); // +10.00 %
-    expect(exceedsChange(12_050_000n, 13_255_001n, 10)).toBe(true);
-    expect(exceedsChange(12_050_000n, 10_845_000n, 10)).toBe(false); // −10.00 %
-    expect(exceedsChange(12_050_000n, 10_844_999n, 10)).toBe(true);
-    expect(bpsToPct(changeBasisPoints(12_050_000n, 12_650_000n))).toBe('4.97');
-    expect(bpsToPct(changeBasisPoints(12_050_000n, 10_845_000n))).toBe('-10.00');
+    expect(exceedsChange(10_000_000n, 11_000_000n, 10)).toBe(false); // +10.00 %
+    expect(exceedsChange(10_000_000n, 11_000_001n, 10)).toBe(true);
+    expect(exceedsChange(10_000_000n, 9_000_000n, 10)).toBe(false); // −10.00 %
+    expect(exceedsChange(10_000_000n, 8_999_999n, 10)).toBe(true);
+    expect(bpsToPct(changeBasisPoints(10_000_000n, 10_497_999n))).toBe('4.97'); // truncated
+    expect(bpsToPct(changeBasisPoints(10_000_000n, 9_000_000n))).toBe('-10.00');
   });
 });
 
 describe('RcLimitsService: caps (USD) converted with the stored FX rate', () => {
-  it('env defaults USD 300 / 1000 → Bs 1000 / Bs 4000 at the seeded BCB rate; GET view', async () => {
+  it('env caps USD 100 / 400 → Bs 1000 / Bs 4000 at the stored rate 10.00; GET view', async () => {
     const h = await prodCaps();
     const v = await rcOf(h).limits.limitsView();
     expect(v).toMatchObject({
@@ -141,29 +143,29 @@ describe('RcLimitsService: caps (USD) converted with the stored FX rate', () => 
         pair: 'USD/BOB',
         rate: '10.00',
         source: 'db',
-        source_url: 'https://www.bcb.gob.bo/',
-        rate_date: '2026-12-10',
+        source_url: TEST_FX.sourceUrl,
+        rate_date: TEST_FX.rateDate,
         stale: false,
       },
-      caps: { currency: 'BOB', order_cap_account_currency: '400.00', day_cap_account_currency: '4000.00' },
+      caps: { currency: 'BOB', order_cap_account_currency: '1000.00', day_cap_account_currency: '4000.00' },
       ceilings: { currency: 'USD', max_order_usd: '900.00', max_day_usd: '1900.00' },
       audit: [],
     });
   });
 
   it('a change applies at once (no restart), is audited and notified once; dry run writes nothing', async () => {
-    const h = await createHarness({ rc: { balanceMinor: 1_000_000_00 } }); // USD 15 / 25 → Bs 150.00 / 250.00
-    const held = await quote(h, { sku: 'ws-standard', quantity: 9 }); // Bs 226.80
+    const h = await createHarness({ rc: { balanceMinor: 1_000_000_00 } }); // USD 15 / 25 → Bs 150 / 250
+    const held = await quote(h, { sku: 'ws-standard', quantity: 9 }); // Bs 237.60
     expect(held.data.hold_reason).toBe('rc_order_usd_cap_exceeded');
     const rc = rcOf(h);
 
-    const dry = await rc.limits.setLimits({ orderUsd: '20', ...who, dryRun: true, actor: 'admin_endpoint' });
+    const dry = await rc.limits.setLimits({ orderUsd: '24', ...who, dryRun: true, actor: 'admin_endpoint' });
     expect(dry).toMatchObject({
       status: 'dry_run',
       audit_id: null,
       old: { max_order_usd: '15.00', max_day_usd: '25.00', source: 'env_default' },
-      new: { max_order_usd: '20.00', max_day_usd: '25.00', effective_until: null },
-      effective_caps: { currency: 'BOB', fx_rate: '10.00', order_cap: '241.00', day_cap: '250.00' },
+      new: { max_order_usd: '24.00', max_day_usd: '25.00', effective_until: null },
+      effective_caps: { currency: 'BOB', fx_rate: '10.00', order_cap: '240.00', day_cap: '250.00' },
     });
     await rc.flush();
     expect(await h.repos.rc.getLimits()).toBeNull();
@@ -171,7 +173,7 @@ describe('RcLimitsService: caps (USD) converted with the stored FX rate', () => 
     expect(tags(h, 'rc_limits_changed')).toEqual([]);
 
     const r = await rc.limits.setLimits({
-      orderUsd: 20,
+      orderUsd: 24,
       ...who,
       requestId: 'lim-1',
       actor: 'admin_endpoint',
@@ -188,7 +190,7 @@ describe('RcLimitsService: caps (USD) converted with the stored FX rate', () => 
       requestId: 'lim-1',
       kind: 'limits',
       oldValue: { currency: 'USD', max_order_usd: '15.00', max_day_usd: '25.00', source: 'env_default' },
-      newValue: { currency: 'USD', max_order_usd: '20.00', max_day_usd: '25.00' },
+      newValue: { currency: 'USD', max_order_usd: '24.00', max_day_usd: '25.00' },
       forced: false,
       requestedBy: who.requestedBy,
       reason: who.reason,
@@ -198,9 +200,9 @@ describe('RcLimitsService: caps (USD) converted with the stored FX rate', () => 
     const [mail] = tags(h, 'rc_limits_changed');
     expect(mail?.to).toBe(TEST_FINANCE_EMAIL);
     for (const line of [
-      'Tope por pedido: USD 15.00 → USD 20.00',
+      'Tope por pedido: USD 15.00 → USD 24.00',
       'Tope por día: USD 25.00 → USD 25.00',
-      'BOB 241.00 por pedido, BOB 250.00 por día',
+      'BOB 240.00 por pedido, BOB 250.00 por día',
       `Pedido por: ${who.requestedBy}`,
       `Motivo: ${who.reason}`,
       'Request id: lim-1',
@@ -215,8 +217,8 @@ describe('RcLimitsService: caps (USD) converted with the stored FX rate', () => 
       limits: {
         kind: 'limits',
         old: { max_order_usd: '15.00', max_day_usd: '25.00', effective_until: null },
-        new: { max_order_usd: '20.00', max_day_usd: '25.00', effective_until: null },
-        order_cap: '241.00',
+        new: { max_order_usd: '24.00', max_day_usd: '25.00', effective_until: null },
+        order_cap: '240.00',
         day_cap: '250.00',
         fx_rate: '10.00',
         request_id: 'lim-1',
@@ -225,7 +227,7 @@ describe('RcLimitsService: caps (USD) converted with the stored FX rate', () => 
     });
 
     // Idempotent replay: same id + same payload → the original result, nothing new.
-    const again = await rc.limits.setLimits({ orderUsd: '20.00', ...who, requestId: 'lim-1', actor: 'cli' });
+    const again = await rc.limits.setLimits({ orderUsd: '24.00', ...who, requestId: 'lim-1', actor: 'cli' });
     expect(again).toMatchObject({ status: 'ok', replayed: true, audit_id: r.audit_id, new: r.new });
     // Same id, different payload → 409.
     await rejects(
@@ -239,7 +241,7 @@ describe('RcLimitsService: caps (USD) converted with the stored FX rate', () => 
     expect(events(h, 'rc.limits.changed')).toHaveLength(1);
     // Rollback = POST the previous values.
     await rc.limits.setLimits({ orderUsd: '15', ...who, actor: 'admin_endpoint' });
-    expect((await rc.limits.effective()).caps.maxOrderMinor).toBe(18_075);
+    expect((await rc.limits.effective()).caps.maxOrderMinor).toBe(15_000);
   });
 
   it('validation matrix', async () => {
@@ -249,8 +251,8 @@ describe('RcLimitsService: caps (USD) converted with the stored FX rate', () => 
     for (const v of ['1e3', '-1', '0', '1.234', 'abc', Number.NaN])
       await rejects(l.setLimits({ ...base, orderUsd: v }), 'invalid_amount', 400);
     await rejects(l.setLimits({ ...base }), 'amount_required');
-    await rejects(l.setLimits({ ...base, orderUsd: '1500' }), 'order_exceeds_day'); // merged with day 400
-    await rejects(l.setLimits({ ...base, orderUsd: '900.01', dayUsd: '4000' }), 'above_ceiling');
+    await rejects(l.setLimits({ ...base, orderUsd: '500' }), 'order_exceeds_day'); // merged with day 400
+    await rejects(l.setLimits({ ...base, orderUsd: '900.01', dayUsd: '1100' }), 'above_ceiling');
     await rejects(l.setLimits({ ...base, dayUsd: '1900.01' }), 'above_ceiling');
     await rejects(l.setLimits({ ...base, orderUsd: '100', dayUsd: '400' }), 'no_change');
     await rejects(
@@ -280,28 +282,28 @@ describe('RcLimitsService: caps (USD) converted with the stored FX rate', () => 
     await rejects(l.setLimits({ ...base, orderUsd: '400', requestId: 'has spaces' }), 'invalid_request_id');
     expect(await h.repos.rc.listAdminAudit(['limits'], 10)).toEqual([]);
     // Exactly at the ceilings is fine.
-    const ok = await l.setLimits({ ...base, orderUsd: '2000', dayUsd: '5000' });
-    expect(ok.effective_caps).toMatchObject({ order_cap: '24100.00', day_cap: '60250.00' });
+    const ok = await l.setLimits({ ...base, orderUsd: '900', dayUsd: '1900' });
+    expect(ok.effective_caps).toMatchObject({ order_cap: '9000.00', day_cap: '19000.00' });
   });
 
   it('temporary raise: auto-reverts on read once (one audit row, one notification), even with concurrent reads', async () => {
     const h = await prodCaps();
     const rc = rcOf(h);
-    await rc.limits.setLimits({ orderUsd: '350', ...who, actor: 'cli' });
+    await rc.limits.setLimits({ orderUsd: '150', ...who, actor: 'cli' });
     const t = await rc.limits.setLimits({
-      orderUsd: '600',
-      dayUsd: '1500',
+      orderUsd: '250',
+      dayUsd: '800',
       effectiveUntil: '2026-03-10T14:00:00.000Z',
       ...who,
       actor: 'cli',
     });
     expect(t.new).toEqual({
-      max_order_usd: '600.00',
-      max_day_usd: '1500.00',
+      max_order_usd: '250.00',
+      max_day_usd: '800.00',
       effective_until: '2026-03-10T14:00:00.000Z',
     });
     expect((await rc.limits.limitsView()).limits.reverts_to).toEqual({
-      max_order_usd: '350.00',
+      max_order_usd: '150.00',
       max_day_usd: '400.00',
     });
     // A second temporary change keeps the permanent values to return to.
@@ -312,7 +314,7 @@ describe('RcLimitsService: caps (USD) converted with the stored FX rate', () => 
       actor: 'cli',
     });
     expect((await rc.limits.limitsView()).limits.reverts_to).toEqual({
-      max_order_usd: '350.00',
+      max_order_usd: '150.00',
       max_day_usd: '400.00',
     });
     h.clock.advanceHours(4);
@@ -320,9 +322,9 @@ describe('RcLimitsService: caps (USD) converted with the stored FX rate', () => 
       rc.limits.effective({ fresh: true }),
       rc.limits.effective({ fresh: true }),
     ]);
-    expect(a.maxOrderUsdMinor).toBe(350_00);
-    expect(b.maxOrderUsdMinor).toBe(350_00);
-    expect(a.caps.maxOrderMinor).toBe(421_750);
+    expect(a.maxOrderUsdMinor).toBe(150_00);
+    expect(b.maxOrderUsdMinor).toBe(150_00);
+    expect(a.caps.maxOrderMinor).toBe(150_000);
     await rc.limits.effective({ fresh: true });
     await rc.flush();
     const reverts = await h.repos.rc.listAdminAudit(['limits_revert_expired'], 10);
@@ -330,7 +332,7 @@ describe('RcLimitsService: caps (USD) converted with the stored FX rate', () => 
     expect(reverts[0]).toMatchObject({ actor: 'system', requestedBy: 'system' });
     expect(events(h, 'rc.limits.reverted')).toHaveLength(1);
     expect(tags(h, 'rc_limits_reverted')).toHaveLength(1);
-    expect(await h.repos.rc.getLimits()).toMatchObject({ maxOrderUsdMinor: 350_00, effectiveUntil: null });
+    expect(await h.repos.rc.getLimits()).toMatchObject({ maxOrderUsdMinor: 150_00, effectiveUntil: null });
   });
 
   it('ceilings clamp stored values (logged)', async () => {
@@ -359,7 +361,7 @@ describe('RcLimitsService: caps (USD) converted with the stored FX rate', () => 
       auditId: 'rcadm_fixture',
     });
     const e = await rcOf(h).limits.effective({ fresh: true });
-    expect(e).toMatchObject({ maxOrderUsdMinor: 2000_00, maxDayUsdMinor: 5000_00, clamped: true });
+    expect(e).toMatchObject({ maxOrderUsdMinor: 900_00, maxDayUsdMinor: 1900_00, clamped: true });
     expect(h.logLines.some((l) => l.includes('rc_limits_clamped_to_ceiling'))).toBe(true);
   });
 });
@@ -367,7 +369,7 @@ describe('RcLimitsService: caps (USD) converted with the stored FX rate', () => 
 describe('RcLimitsService: FX rate (USD/BOB)', () => {
   const fx = (o: Partial<Parameters<ReturnType<typeof rcOf>['limits']['setFx']>[0]> = {}) => ({
     currencyPair: 'USD/BOB',
-    rate: '12.65',
+    rate: '10.50',
     sourceUrl: BCB,
     rateDate: TODAY,
     ...who,
@@ -378,35 +380,35 @@ describe('RcLimitsService: FX rate (USD/BOB)', () => {
   it('a new rate changes the converted caps at once; audited; notified once with old → new', async () => {
     const h = await prodCaps();
     const rc = rcOf(h);
-    expect((await rc.limits.effective()).caps.maxOrderMinor).toBe(361_500);
+    expect((await rc.limits.effective()).caps.maxOrderMinor).toBe(100_000);
     const r = await rc.limits.setFx(fx({ requestId: 'fx-2026-03-10' }));
     expect(r).toMatchObject({
       status: 'ok',
       pair: 'USD/BOB',
-      old: { rate: '10.00', source: 'db', source_url: 'https://www.bcb.gob.bo/', rate_date: '2026-12-10' },
-      new: { rate: '12.65', source_url: BCB, rate_date: TODAY },
-      change_pct: '4.97',
+      old: { rate: '10.00', source: 'db', source_url: TEST_FX.sourceUrl, rate_date: TEST_FX.rateDate },
+      new: { rate: '10.50', source_url: BCB, rate_date: TODAY },
+      change_pct: '5.00',
       forced: false,
-      effective_caps: { order_cap: '3795.00', day_cap: '12650.00' },
+      effective_caps: { order_cap: '1050.00', day_cap: '4200.00' },
     });
-    expect((await rc.limits.effective()).caps).toEqual({ maxOrderMinor: 379_500, maxDayMinor: 1_265_000 });
+    expect((await rc.limits.effective()).caps).toEqual({ maxOrderMinor: 105_000, maxDayMinor: 420_000 });
     // Retry of the same daily request id is idempotent.
     expect(await rc.limits.setFx(fx({ requestId: 'fx-2026-03-10' }))).toMatchObject({ replayed: true });
     await rc.flush();
     const [mail] = tags(h, 'rc_fx_rate_changed');
-    expect(mail?.subject).toBe('[RC] Tipo de cambio USD/BOB actualizado: 10.00 → 12.65');
-    expect(mail?.text).toContain('Tipo de cambio: 10.00 → 12.65 (4.97 %)');
+    expect(mail?.subject).toBe('[RC] Tipo de cambio USD/BOB actualizado: 10.00 → 10.50');
+    expect(mail?.text).toContain('Tipo de cambio: 10.00 → 10.50 (5.00 %)');
     expect(mail?.text).toContain(`Fuente: ${BCB}`);
     expect(events(h, 'rc.fx_rate.changed')).toHaveLength(1);
     expect(events(h, 'rc.fx_rate.changed')[0]?.payload.fx).toMatchObject({
       pair: 'USD/BOB',
       old_rate: '10.00',
-      rate: '12.65',
+      rate: '10.50',
       forced: false,
       request_id: 'fx-2026-03-10',
     });
     const audit = await h.repos.rc.listAdminAudit(['fx_rate'], 10);
-    expect(audit.map((a) => a.requestId)).toEqual(['fx-2026-03-10', 'seed:fx_rate:USD/BOB:2026-12-10']);
+    expect(audit.map((a) => a.requestId)).toEqual(['fx-2026-03-10', TEST_FX.requestId]);
     // Same rate again (daily confirmation): audited, age refreshed, no notification.
     h.clock.advanceHours(24);
     await rc.limits.setFx(fx({ rateDate: '2026-03-11', requestId: 'fx-2026-03-11' }));
@@ -418,23 +420,23 @@ describe('RcLimitsService: FX rate (USD/BOB)', () => {
   it('±10 % guard vs the stored rate, force + reason ≥ 20 chars; absolute bounds even with force', async () => {
     const h = await prodCaps();
     const l = rcOf(h).limits;
-    await rejects(l.setFx(fx({ rate: '13.26' })), 'fx_change_too_large', 409);
-    await rejects(l.setFx(fx({ rate: '10.84' })), 'fx_change_too_large', 409);
+    await rejects(l.setFx(fx({ rate: '11.01' })), 'fx_change_too_large', 409);
+    await rejects(l.setFx(fx({ rate: '8.99' })), 'fx_change_too_large', 409);
     await rejects(
-      l.setFx(fx({ rate: '13.26', force: true, reason: 'corto' })),
+      l.setFx(fx({ rate: '11.01', force: true, reason: 'corto' })),
       'force_reason_too_short',
       400,
     );
     await rejects(l.setFx(fx({ rate: '21', force: true })), 'rate_out_of_bounds', 400);
     await rejects(l.setFx(fx({ rate: '2.99', force: true })), 'rate_out_of_bounds', 400);
-    expect(await l.setFx(fx({ rate: '13.255', dryRun: true }))).toMatchObject({
+    expect(await l.setFx(fx({ rate: '11.00', dryRun: true }))).toMatchObject({
       status: 'dry_run',
       forced: false,
     });
     const forced = await l.setFx(
-      fx({ rate: '13.26', force: true, reason: 'Devaluación oficial anunciada por el BCB' }),
+      fx({ rate: '11.01', force: true, reason: 'Devaluación oficial anunciada por el BCB' }),
     );
-    expect(forced).toMatchObject({ status: 'ok', forced: true, change_pct: '10.04' });
+    expect(forced).toMatchObject({ status: 'ok', forced: true, change_pct: '10.10' });
     expect((await h.repos.rc.listAdminAudit(['fx_rate'], 1))[0]?.forced).toBe(true);
     await rcOf(h).flush();
     expect(tags(h, 'rc_fx_rate_changed')[0]?.text).toContain('FORZADO');
@@ -444,7 +446,7 @@ describe('RcLimitsService: FX rate (USD/BOB)', () => {
     const h = await prodCaps();
     const l = rcOf(h).limits;
     await rejects(l.setFx(fx({ currencyPair: 'USD/EUR' })), 'invalid_pair');
-    for (const rate of ['0', '-12', '12.0500001', '1e1', 'doce'])
+    for (const rate of ['0', '-12', '10.0000001', '1e1', 'doce'])
       await rejects(l.setFx(fx({ rate })), 'invalid_rate');
     for (const sourceUrl of [
       'http://www.bcb.gob.bo/',
@@ -458,8 +460,8 @@ describe('RcLimitsService: FX rate (USD/BOB)', () => {
     await rejects(l.setFx(fx({ reason: '' })), 'invalid_reason');
     await rejects(l.setFx(fx({ requestedBy: '' })), 'invalid_requested_by');
     expect(await l.setFx(fx({ rateDate: '2026-03-03', dryRun: true }))).toMatchObject({ status: 'dry_run' });
-    expect(await h.repos.rc.listAdminAudit(['fx_rate'], 10)).toHaveLength(1); // the seed only
-    expect((await h.repos.rc.getFxRate('USD/BOB'))?.rateMicros).toBe(12_050_000n);
+    expect(await h.repos.rc.listAdminAudit(['fx_rate'], 10)).toHaveLength(1); // the stored test rate only
+    expect((await h.repos.rc.getFxRate('USD/BOB'))?.rateMicros).toBe(TEST_FX.rateMicros);
   });
 
   it('stale rate (> 72 h): still applied, sales continue, alert at most once per 12 h', async () => {
@@ -484,14 +486,27 @@ describe('RcLimitsService: FX rate (USD/BOB)', () => {
 
   it('fallback rate before any stored rate; first ±10 % check against it', async () => {
     const h = await prodCaps();
-    // Simulate a fresh database without the seed for another account currency.
     const rc = rcOf(h);
     expect((await rc.limits.effective()).fx.source).toBe('db');
+    // A new install stores no rate (migration 009 seeds none): the env fallback applies.
+    const fresh = await createHarness({
+      rc: { maxOrderUsdMinor: 100_00, maxDayUsdMinor: 400_00, seedFx: false },
+    });
+    expect((await rcOf(fresh).limits.effective()).fx).toMatchObject({
+      pair: 'USD/BOB',
+      source: 'env_fallback',
+      rateMicros: TEST_FX.rateMicros,
+    });
+    expect(await fresh.repos.rc.listAdminAudit(['fx_rate'], 10)).toEqual([]);
+    await rejects(rcOf(fresh).limits.setFx({ ...fx(), rate: '11.01' }), 'fx_change_too_large', 409);
+    expect(await rcOf(fresh).limits.setFx(fx({ requestId: 'fx-first' }))).toMatchObject({ status: 'ok' });
+    expect((await rcOf(fresh).limits.effective({ fresh: true })).fx.source).toBe('db');
+    // Another account currency: no stored rate for its pair either.
     const inr = await createHarness({
-      rc: { maxOrderUsdMinor: 100_00, maxDayUsdMinor: 1000_00, accountCurrency: 'INR' },
+      rc: { maxOrderUsdMinor: 100_00, maxDayUsdMinor: 400_00, accountCurrency: 'INR' },
     });
     const e = await rcOf(inr).limits.effective();
-    expect(e.fx).toMatchObject({ pair: 'USD/INR', source: 'env_fallback', rateMicros: 12_050_000n });
+    expect(e.fx).toMatchObject({ pair: 'USD/INR', source: 'env_fallback', rateMicros: TEST_FX.rateMicros });
     await rejects(
       rcOf(inr).limits.setFx({ ...fx(), currencyPair: 'USD/INR', rate: '84' }),
       'rate_out_of_bounds',
@@ -504,13 +519,13 @@ describe('RcLimitsService: FX rate (USD/BOB)', () => {
     expect(l.fxApplies).toBe(false);
     const e = await l.effective();
     expect(e.fx).toMatchObject({ source: 'identity', rateMicros: 1_000_000n });
-    expect(e.caps).toEqual({ maxOrderMinor: 30_000, maxDayMinor: 100_000 });
+    expect(e.caps).toEqual({ maxOrderMinor: 10_000, maxDayMinor: 40_000 });
     await rejects(l.fxRateView(), 'fx_not_applicable', 404);
     await rejects(l.setFx({ ...fx(), currencyPair: 'USD/USD' }), 'fx_not_applicable', 404);
   });
 });
 
-describe('RC balance currency and auto-renew safety', () => {
+describe('Reseller provider balance currency and auto-renew safety', () => {
   it('a balance in another currency than the account currency fails closed (rc_currency_mismatch)', async () => {
     const h = await createHarness({ rc: { balanceMinor: 1_000_00 } });
     if (h.rcClient) h.rcClient.currency = 'USD';
@@ -519,7 +534,7 @@ describe('RC balance currency and auto-renew safety', () => {
     expect(h.logLines.some((l) => l.includes('rc_currency_mismatch'))).toBe(true);
   });
 
-  it('RC reporting auto-renew ON: board task per order, finance alert ≤ 1 per 12 h; the order stays active', async () => {
+  it('the reseller provider reporting auto-renew ON: board task per order, finance alert ≤ 1 per 12 h; the order stays active', async () => {
     const h = await createHarness({ rc: { balanceMinor: 1_000_00 } });
     if (h.rcClient) h.rcClient.reportAutoRenew = true;
     const paid = async () => {
@@ -640,10 +655,10 @@ describe('admin endpoints /admin/rc/limits and /admin/rc/fx-rate', () => {
       ...(body !== undefined ? { body: typeof body === 'string' ? body : JSON.stringify(body) } : {}),
     });
   const limitsBody = {
-    max_order_usd: '350.00',
+    max_order_usd: '150.00',
     max_day_usd: 400,
     reason: 'El propietario lo pidió en el chat',
-    requested_by: 'Owner via OliveraTech CEO',
+    requested_by: 'Owner (test) via OliveraTech CEO',
     request_id: 'lim-http-1',
   };
 
@@ -660,7 +675,7 @@ describe('admin endpoints /admin/rc/limits and /admin/rc/fx-rate', () => {
       const dry = await call(`${s.base}${RC_LIMITS_ROUTE}`, 'POST', {
         max_order_usd: '20',
         reason: 'prueba',
-        requested_by: 'Owner via OliveraTech CEO',
+        requested_by: 'Owner (test) via OliveraTech CEO',
         dry_run: true,
       });
       expect(dry.status).toBe(200);
@@ -715,11 +730,11 @@ describe('admin endpoints /admin/rc/limits and /admin/rc/fx-rate', () => {
         stale_after_hours: 72,
         max_change_pct: 10,
         bounds: { min: '3.00', max: '20.00' },
-        audit: [{ request_id: 'seed:fx_rate:USD/BOB:2026-12-10', requested_by: 'seed', actor: 'migration' }],
+        audit: [{ request_id: TEST_FX.requestId, requested_by: 'seed', actor: 'migration' }],
       });
       const fxBody = {
         currency_pair: 'USD/BOB',
-        rate: '12.10',
+        rate: '10.04',
         source_url: BCB,
         rate_date: TODAY,
         reason: 'Actualización diaria BCB',
@@ -728,10 +743,10 @@ describe('admin endpoints /admin/rc/limits and /admin/rc/fx-rate', () => {
       };
       const fxPost = await call(`${s.base}${RC_FX_ROUTE}`, 'POST', fxBody);
       expect(fxPost.status).toBe(200);
-      expect(await fxPost.json()).toMatchObject({ status: 'ok', new: { rate: '12.10' }, change_pct: '0.41' });
+      expect(await fxPost.json()).toMatchObject({ status: 'ok', new: { rate: '10.04' }, change_pct: '0.40' });
       const big = await call(`${s.base}${RC_FX_ROUTE}`, 'POST', {
         ...fxBody,
-        rate: 14,
+        rate: 12,
         request_id: 'fx-big',
       });
       expect(big.status).toBe(409);
@@ -805,9 +820,9 @@ describe('CLI arguments (rc:limits / rc:fx)', () => {
     expect(
       limitsSetInput([
         '--order',
-        '300',
+        '100',
         '--day',
-        '1000',
+        '400',
         '--reason',
         'r',
         '--requested-by',

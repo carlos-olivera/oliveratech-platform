@@ -1,4 +1,5 @@
-import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
@@ -23,6 +24,38 @@ function files(dir: string): string[] {
 }
 
 const all = files(ROOT).map((p) => ({ path: relative(ROOT, p), text: readFileSync(p, 'utf8') }));
+
+/** Every git-tracked text file (binary files skipped), except the lockfile. Falls back to the scan above. */
+function trackedTextFiles(): Array<{ path: string; text: string }> {
+  let list: string[];
+  try {
+    list = execFileSync('git', ['ls-files', '-z'], { cwd: ROOT, encoding: 'utf8' })
+      .split('\0')
+      .filter(Boolean);
+  } catch {
+    return all;
+  }
+  return list
+    .filter((p) => !SKIP_FILES.has(p) && !p.split('/').includes('node_modules'))
+    .filter((p) => existsSync(join(ROOT, p)))
+    .map((p) => ({ path: p, buf: readFileSync(join(ROOT, p)) }))
+    .filter((f) => !f.buf.includes(0))
+    .map((f) => ({ path: f.path, text: f.buf.toString('utf8') }));
+}
+const tracked = trackedTextFiles();
+
+/**
+ * Names and figures that must never appear in the public repo. Built from fragments so this file does not
+ * contain them: the old payment gateway provider, the wholesaler's brand, the owner's surname pair, and the
+ * real FX figures.
+ */
+const FORBIDDEN: Array<[string, RegExp]> = [
+  ['old payment gateway provider name', new RegExp(['tes', 'abiz'].join(''), 'i')],
+  ['wholesaler brand name', new RegExp(['reseller', ' ?', 'club'].join(''), 'i')],
+  ['owner surname pair', new RegExp(['Olivera', 'Terrazas'].join('\\s+'), 'i')],
+  ['real FX figure', new RegExp(['12', '05'].join('\\.'))],
+  ['real FX figure', new RegExp(['13', '09'].join('\\.'))],
+];
 
 describe('repository hygiene (public repo)', () => {
   it('never references the legacy provider host', () => {
@@ -74,5 +107,13 @@ describe('repository hygiene (public repo)', () => {
     );
     expect(kb.length).toBeGreaterThan(5);
     for (const f of kb) expect(f.text).toMatch(/EJEMPLO|EXAMPLE|FICTICIO|FICTITIOUS/);
+  });
+
+  it('never names the providers or the owner, nor quotes the real FX figures (content and file names)', () => {
+    expect(tracked.length).toBeGreaterThan(100);
+    for (const [label, re] of FORBIDDEN) {
+      const hits = tracked.filter((f) => re.test(f.path) || re.test(f.text)).map((f) => f.path);
+      expect({ label, hits }).toEqual({ label, hits: [] });
+    }
   });
 });

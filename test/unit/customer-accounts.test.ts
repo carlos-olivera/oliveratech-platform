@@ -475,7 +475,7 @@ describe('privacy: erasure and retention cover the account tables', () => {
     });
     expect(await h.repos.contacts.listForCustomer(r.customer.id)).toHaveLength(1);
     expect(await h.repos.customers.get(r.customer.id)).toMatchObject({ status: 'active', erasedAt: null });
-    // A human cancelled at reseller provider and records it; erasure then completes.
+    // A human cancelled at the reseller provider and records it; erasure then completes.
     await h.services.accounts.cancelSubscription(r.subscription!.id, 'board:t');
     expect(await h.services.privacy.eraseSubject(r.leadId)).toMatchObject({
       deleted: false,

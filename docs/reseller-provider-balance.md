@@ -1,27 +1,27 @@
-# reseller provider balance gate
+# Reseller provider balance gate
 
 [English](reseller-provider-balance.md) · [Español](reseller-provider-balance.es.md)
 
-reseller provider ("RC") is the wholesaler of the `workspace` product. Licences are bought from a prepaid RC
-balance. This feature buys automatically only when the balance covers the order and the order is inside the
+The reseller provider is the wholesaler of the `workspace` product. Licences are bought from a prepaid balance held
+at the provider. This feature buys automatically only when the balance covers the order and the order is inside the
 caps; everything else goes to humans. It never moves money: no top-ups, no refunds through any API —
 a refund is a board task, decided and executed by people outside the system.
 
-**Inert by default.** With `OT_RC_ENABLED=false` (default) nothing here runs: no RC call, no rows in the
+**Inert by default.** With `OT_RC_ENABLED=false` (default) nothing here runs: no call to the provider, no rows in the
 `rc_*` tables, no new fields in tool results, the release endpoint answers 404. Provisioning goes through the
 configured `WorkspaceWholesaler` as before.
 
 ## 0. Currency model (read first)
 
-- **The RC account currency is BOB.** A live read-only balance call (through the proxy) answers with
-  `sellingcurrencysymbol` = `"BOB"` plus the `sellingcurrencybalance` and `sellingcurrencylockedbalance` fields: RC
-  keeps our wallet (accounting and selling currency) in bolivianos. Every RC-side amount — balance,
+- **The reseller provider account currency is BOB.** A live read-only balance call (through the proxy) answers with
+  `sellingcurrencysymbol` = `"BOB"` plus the `sellingcurrencybalance` and `sellingcurrencylockedbalance` fields: the provider
+  keeps our wallet (accounting and selling currency) in bolivianos. Every provider-side amount — balance,
   reservations, ledger, cost, `required`, the converted caps, the low-balance threshold, webhook/e-mail amounts,
   release and reconciliation responses — is an integer number of minor units (centavos) of
   `OT_RC_ACCOUNT_CURRENCY` (default `BOB`). `rc_order_gates` and `rc_ledger` record the currency per row, as it
   was at the time (never restated).
-- **RC's internal rate.** RC bills the BOB wallet at its own USD→BOB rate, which differs from the official
-  BCB rate (and from any fixed historical rate). So the cost table is taken directly in BOB centavos from RC's `reseller-price.json` (account-currency price), never
+- **The provider's internal rate.** The provider bills the BOB wallet at its own USD→BOB rate, which differs from the official
+  BCB rate (and from any fixed historical rate). So the cost table is taken directly in BOB centavos from the provider's `reseller-price.json` (account-currency price), never
   converted from USD by us.
 - **Caps are business policy in USD** (`OT_RC_MAX_ORDER_USD` / `_DAY_USD`, or the DB row of §13) and are
   converted to the account currency at each check with the **stored USD/BOB FX rate** (BCB official rate,
@@ -39,7 +39,7 @@ configured `WorkspaceWholesaler` as before.
 create_quote (workspace)
   │ cost = cost table (BOB) or the quote amount in BOB → required = cost × (1 + margin)
   │ caps (USD × stored FX → BOB): required > order cap, or today's total + required > day cap ──► awaiting_human (cap_review)
-  │ available = live RC balance − active reservations            [balance-state row locked]
+  │ available = live provider balance − active reservations      [balance-state row locked]
   ├─ required ≤ available ─► fulfillment_mode=reserved, reservation (expires with the quote, then the QR)
   └─ otherwise / balance unreadable ─► fulfillment_mode=pending_balance + activation_notice
                                        (agent reads it; accept_activation_notice before issue_charge)
@@ -47,7 +47,7 @@ issue_charge ── pending_balance without accepted notice ─► balance_notic
 verified charge.paid (PaymentEventService)
   │ tax invoice enqueued IN the payment transaction (enqueueInvoiceInTx) — both paths, once per charge
   ├─ reserved: reservation pinned; after data confirmation:
-  │     live balance − other reservations ≥ required ? ─► provisioning: rc_order_attempt row, RC add order
+  │     live balance − other reservations ≥ required ? ─► provisioning: rc_order_attempt row, provider add order
   │                                                         ├─ ok ─► active, reservation consumed, rc_debit
   │                                                         └─ fail ─► failed (+ board task), reservation released
   │                                                  : no ─► awaiting_balance (alerts)
@@ -76,7 +76,7 @@ activación". Provisioning data can still be confirmed while waiting.
 - **Margin**: `required = ceil(cost × (1 + OT_RC_BALANCE_MARGIN_PCT/100))` to the centavo. Caps compare
   `required`, not cost.
 - **Term**: `workspace` is sold for **12 months only** (`termsMonths: [12]`; any other term →
-  `term_not_supported` at `create_quote`). A 1-month term was priced at the annual per-month price, below RC's
+  `term_not_supported` at `create_quote`). A 1-month term was priced at the annual per-month price, below the provider's
   monthly cost; it comes back only with real monthly pricing.
 - **Balance unreadable at quote time → pending_balance** (logged `rc_balance_unavailable`): the customer is
   told the delayed ETA instead of being refused; nothing is bought until a later real read covers it. At
@@ -85,12 +85,12 @@ activación". Provisioning data can still be confirmed while waiting.
 - **Daily cap** (USD day cap × FX, America/La_Paz day): sum of `required` of the gate rows created that day
   that still count — reservations (active or consumed), pending-balance sales and awaiting orders. A gate
   stops counting when its unpaid reservation expires, its activation fails, or its unpaid pending order
-  expires/is cancelled. The release run additionally keeps the RC debits recorded today plus the run itself
+  expires/is cancelled. The release run additionally keeps the provider debits recorded today plus the run itself
   under the same cap (spend brake).
 - **Over-cap holds** (`rc_order_usd_cap_exceeded`, `rc_day_usd_cap_exceeded`, `rc_cost_unknown`) are not
-  releasable by `pnpm board release-order`: humans handle them (buy at RC by hand, or cancel).
+  releasable by `pnpm board release-order`: humans handle them (buy at the provider by hand, or cancel).
 - **Reservation lifetime**: quote validity, then the QR expiry once the charge is issued; pinned (no expiry)
-  once paid; consumed on RC success, released on failure or when the order goes to `awaiting_balance`.
+  once paid; consumed when the provider order succeeds, released on failure or when the order goes to `awaiting_balance`.
   Expired reservations are swept on every quote/claim/release and every 5 minutes.
 - **Pending orders go to `awaiting_balance` at payment**, even before data confirmation (finance needs the
   alert and the SLA starts at payment). The release skips orders whose data is not confirmed
@@ -115,7 +115,7 @@ social):
 "Sin factura" orders (NIT and razón social left blank: no invoice is issued) drop the invoice sentence:
 
 > Tu licencia se activa dentro de las 2 horas hábiles siguientes al pago (lunes a viernes y sábados hasta las
-> 16:00). ¿Querés continuar?
+> 16:00). ¿Deseas continuar?
 
 Outside business hours "dentro de las 2 horas hábiles siguientes al pago" becomes "el próximo día hábil antes
 de las 10:00" (both variants). The invoice sentence follows the same rule as invoicing at payment
@@ -140,15 +140,15 @@ or `closed`), Sunday closed, America/La_Paz. `addBusinessHours(Sat 15:30, 2) = M
 
 ## 4. Endpoints, tools and CLIs
 
-| Surface                                                  | Who                              | What                                                                     |
-| -------------------------------------------------------- | -------------------------------- | ------------------------------------------------------------------------ |
-| `POST /admin/rc/release-pending`                         | finance agent (Bearer)           | release run; body optional `{ "dry_run": boolean, "max_orders": 1–200 }` |
-| `pnpm rc:release [--dry-run] [--max-orders N]`           | board (BOARD_TOKEN)              | same service                                                             |
-| `pnpm rc:sla-check`                                      | scheduler / ops                  | sweep + SLA check (also every 5 min in the server)                       |
-| `pnpm rc:reconcile`, MCP `get_wholesaler_reconciliation` | ops; `finance_supervisor`, `ceo` | live balance vs reservations, awaiting totals, RC ledger totals, caps    |
-| MCP `accept_activation_notice`                           | `sales`, `web_attention`         | records the customer's acceptance of the pending-balance notice          |
-| `GET/POST /admin/rc/limits`, `pnpm rc:limits`            | CEO agent (own Bearer) / board   | USD caps (§13)                                                           |
-| `GET/POST /admin/rc/fx-rate`, `pnpm rc:fx`               | CEO agent (own Bearer) / board   | USD/BOB rate (§13)                                                       |
+| Surface                                                  | Who                              | What                                                                                 |
+| -------------------------------------------------------- | -------------------------------- | ------------------------------------------------------------------------------------ |
+| `POST /admin/rc/release-pending`                         | finance agent (Bearer)           | release run; body optional `{ "dry_run": boolean, "max_orders": 1–200 }`             |
+| `pnpm rc:release [--dry-run] [--max-orders N]`           | board (BOARD_TOKEN)              | same service                                                                         |
+| `pnpm rc:sla-check`                                      | scheduler / ops                  | sweep + SLA check (also every 5 min in the server)                                   |
+| `pnpm rc:reconcile`, MCP `get_wholesaler_reconciliation` | ops; `finance_supervisor`, `ceo` | live balance vs reservations, awaiting totals, reseller provider ledger totals, caps |
+| MCP `accept_activation_notice`                           | `sales`, `web_attention`         | records the customer's acceptance of the pending-balance notice                      |
+| `GET/POST /admin/rc/limits`, `pnpm rc:limits`            | CEO agent (own Bearer) / board   | USD caps (§13)                                                                       |
+| `GET/POST /admin/rc/fx-rate`, `pnpm rc:fx`               | CEO agent (own Bearer) / board   | USD/BOB rate (§13)                                                                   |
 
 The endpoint exists only with `OT_RC_ENABLED=true` **and** `OT_FINANCE_RELEASE_TOKEN` set (else 404). Token:
 ≥ 32 chars, compared in constant time (sha256 of both sides); 401 on a missing/wrong token; per-IP rate limit
@@ -179,7 +179,7 @@ fx_stale, order_cap, day_cap }`.
 
 `status: "rc_unavailable"` (HTTP 503) when the balance cannot be read. `remaining[].blocked` is
 `data_not_confirmed` or `day_cap` when something other than the balance stops an order; `held` lists orders
-moved to humans (over the per-order cap, an RC attempt already recorded, or a gate in another currency).
+moved to humans (over the per-order cap, a reseller provider attempt already recorded, or a gate in another currency).
 
 ## 5. Finance webhook
 
@@ -217,9 +217,9 @@ Headers: `X-OT-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256(secret, "<t>.<raw
 }
 ```
 
-`order` is `null` for every event but `rc.order.*`. Amounts are decimal strings in `currency` (the RC
+`order` is `null` for every event but `rc.order.*`. Amounts are decimal strings in `currency` (the reseller provider
 account currency). `rc.limits.changed` / `rc.limits.reverted` add a `limits` object and `rc.fx_rate.*` an `fx`
-object (§13); those events do not read the RC balance (`rc_balance`, `available`, `shortfall` are null).
+object (§13); those events do not read the reseller provider balance (`rc_balance`, `available`, `shortfall` are null).
 
 ```json
 "limits": {
@@ -256,14 +256,15 @@ export function verify(secret, header, rawBody, nowSeconds = Math.floor(Date.now
 ## 6. Alerts
 
 - **awaiting_balance** (every entry): e-mail to `OT_FINANCE_ALERT_EMAIL` through the existing Resend notices
-  sender (`NOTICES_EMAIL_FROM`): order ref, SKU, quantity, term, required (incl. margin, cost source), RC
+  sender (`NOTICES_EMAIL_FROM`): order ref, SKU, quantity, term, required (incl. margin, cost source), reseller provider
   balance, reserved, available, shortfall — in BOB with the USD equivalent at the stored rate for readability
   (`BOB <amount> (≈ USD <amount>)`) — razón social, paid at, SLA. Plus the webhook. Unset address →
   warn log, skipped.
 - **Low balance**: when the available balance (balance − reservations) read after a quote, activation or
-  release is below `OT_RC_LOW_BALANCE` (account currency) — by default derived from the cost table (a multiple
-  of the 12-month cost of one `ws-standard` seat, new price), else the BOB equivalent at the stored rate of a
-  fixed USD fallback defined in code (`src/application/rc-balance-service.ts`). At most once per
+  release is below `OT_RC_LOW_BALANCE` (account currency; required in production, an example value outside it).
+  A threshold derived from the cost table (a multiple of the 12-month cost of one `ws-standard` seat, new price,
+  else the equivalent of a fictitious USD fallback, `src/domain/rc-balance.ts`) exists only for settings built
+  without it (tests). At most once per
   12 h, persisted (`rc_alert_state`, atomic claim).
 - **SLA breached**: once per order (`sla_breached_at` set atomically): finance e-mail + webhook, customer
   delay e-mail offering a refund, board task `refund_option`.
@@ -285,7 +286,7 @@ the SIAT invoicing integration ([siat-invoicing.md](siat-invoicing.md)). `Paymen
 verified payment, for every paid outcome — reserved (→ automatic activation), pending-balance (→
 `awaiting_balance`), held for review, paid in an unexpected state — before the gate pins the reservation.
 So both gate paths share one mechanism and the order's later fate (activation, `awaiting_balance`, finance
-release, a failed RC order) never creates or skips an invoice. After the commit the invoicing worker is
+release, a failed reseller provider order) never creates or skips an invoice. After the commit the invoicing worker is
 kicked (`services.invoicing`).
 
 - Exactly once per charge: one `invoice_jobs` row (seq 0, unique per charge); a replayed or redelivered
@@ -312,8 +313,8 @@ kicked (`services.invoicing`).
   `autorenew_on`).
 - `rc_ledger` — append-only (UPDATE/DELETE/TRUNCATE rejected by trigger), `currency` + `amount_minor`,
   `balance_before_minor`, `balance_after_minor`: `reservation`,
-  `reservation_release`, `rc_order_attempt` (unique per order, written before calling RC), `rc_debit` (unique
-  per order; RC-reported amount, else the estimated cost — see `detail`), `rc_debit_failed`,
+  `reservation_release`, `rc_order_attempt` (unique per order, written before calling the reseller provider), `rc_debit` (unique
+  per order; amount reported by the provider, else the estimated cost — see `detail`), `rc_debit_failed`,
   `balance_snapshot`, `manual_adjustment` (reserved for future board corrections).
 
 Numbering: 008 was written while `007` was reserved by another branch (since merged as
@@ -323,50 +324,57 @@ and increase. 008 does not depend on 007. `009_rc_limits.sql` (caps, FX, audit �
 
 ## 9. Configuration
 
-| Variable                                                  | Default                      | Notes                                                                                                        |
-| --------------------------------------------------------- | ---------------------------- | ------------------------------------------------------------------------------------------------------------ |
-| `OT_RC_ENABLED`                                           | `false`                      | master switch                                                                                                |
-| `OT_RC_API_BASE_URL`                                      | `https://httpapi.com`        | https                                                                                                        |
-| `OT_RC_PROXY_URL`                                         | —                            | secret; forward proxy with the fixed IP, required in production §9a                                          |
-| `OT_RC_AUTH_USERID`, `OT_RC_API_KEY`                      | —                            | secrets manager; required in production when enabled                                                         |
-| `OT_RC_RESELLER_ID`                                       | `OT_RC_AUTH_USERID`          | `reseller-id` of the balance read (required by RC)                                                           |
-| `OT_RC_ACCOUNT_CURRENCY`                                  | `BOB`                        | RC wallet currency; every RC amount uses it (§0)                                                             |
-| `OT_RC_REGION`                                            | `gbl`                        | path segment of `/api/gapps/{region}/add.json`                                                               |
-| `OT_RC_CUSTOMER_ID`                                       | —                            | RC customer the orders are placed under; required in production                                              |
-| `OT_RC_PLAN_MAP_JSON`                                     | —                            | SKU → RC plan id, e.g. `{"ws-starter":"<rc-plan-id>"}` (ids from RC's gbl catalogue); required in production |
-| `OT_RC_COST_TABLE_JSON`                                   | `{}`                         | BOB centavos per seat-month, `n` or `{new,renewal}`; never committed                                         |
-| `OT_RC_BALANCE_MARGIN_PCT`                                | in code                      | safety margin over the cost (§2)                                                                             |
-| `OT_RC_MAX_ORDER_USD`, `OT_RC_MAX_DAY_USD`                | in code                      | USD; defaults while no DB row (§13); order ≤ day ≤ ceilings; set per deployment                              |
-| `OT_RC_LIMITS_CEILING_ORDER_USD`, `…_DAY_USD`             | in code                      | USD hard ceilings of runtime changes; set per deployment                                                     |
-| `OT_RC_FX_USD_BOB_FALLBACK`                               | in code                      | USD→account rate until a stored rate exists                                                                  |
-| `OT_RC_FX_MIN`, `OT_RC_FX_MAX`                            | in code                      | absolute bounds (also with `force`)                                                                          |
-| `OT_RC_LIMITS_ADMIN_TOKEN`                                | —                            | ≥ 32 chars, ≠ release token; unset → §13 endpoints 404                                                       |
-| `OT_RC_LIMITS_RATE_PER_MINUTE`                            | `10`                         | per client IP, before auth                                                                                   |
-| `OT_RC_LOW_BALANCE`                                       | derived                      | account currency; see §6                                                                                     |
-| `OT_BUSINESS_HOURS_WEEKDAY`, `OT_BUSINESS_HOURS_SATURDAY` | `08:00-18:00`, `08:00-16:00` | `closed` allowed for Saturday                                                                                |
-| `OT_FINANCE_ALERT_EMAIL`                                  | —                            | e.g. `finanzas@example.com`; unset → e-mails skipped                                                         |
-| `OT_GROKBOT_FINANCE_WEBHOOK_URL`, `…_SECRET`              | —                            | set together; secret ≥ 32 chars                                                                              |
-| `OT_FINANCE_RELEASE_TOKEN`                                | —                            | ≥ 32 chars; unset → endpoint 404                                                                             |
-| `OT_FINANCE_RELEASE_RATE_PER_MINUTE`                      | `6`                          | per client IP                                                                                                |
+| Variable                                                  | Default                      | Notes                                                                                                                                             |
+| --------------------------------------------------------- | ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `OT_RC_ENABLED`                                           | `false`                      | master switch                                                                                                                                     |
+| `OT_RC_API_BASE_URL`                                      | `https://httpapi.com`        | https                                                                                                                                             |
+| `OT_RC_PROXY_URL`                                         | —                            | secret; forward proxy with the fixed IP, required in production §9a                                                                               |
+| `OT_RC_AUTH_USERID`, `OT_RC_API_KEY`                      | —                            | secrets manager; required in production when enabled                                                                                              |
+| `OT_RC_RESELLER_ID`                                       | `OT_RC_AUTH_USERID`          | `reseller-id` of the balance read (required by the provider)                                                                                      |
+| `OT_RC_ACCOUNT_CURRENCY`                                  | `BOB`                        | Reseller provider wallet currency; every provider amount uses it (§0)                                                                             |
+| `OT_RC_REGION`                                            | `gbl`                        | path segment of `/api/gapps/{region}/add.json`                                                                                                    |
+| `OT_RC_CUSTOMER_ID`                                       | —                            | Reseller provider customer the orders are placed under; required in production                                                                    |
+| `OT_RC_PLAN_MAP_JSON`                                     | —                            | SKU → reseller provider plan id, e.g. `{"ws-starter":"<rc-plan-id>"}` (ids from the provider's catalogue for your region); required in production |
+| `OT_RC_COST_TABLE_JSON`                                   | `{}`                         | BOB centavos per seat-month, `n` or `{new,renewal}`; never committed                                                                              |
+| `OT_RC_BALANCE_MARGIN_PCT`                                | required in prod (below)     | safety margin over the cost (§2)                                                                                                                  |
+| `OT_RC_MAX_ORDER_USD`, `OT_RC_MAX_DAY_USD`                | required in prod (below)     | USD; defaults while no DB row (§13); order ≤ day ≤ ceilings; set per deployment                                                                   |
+| `OT_RC_LIMITS_CEILING_ORDER_USD`, `…_DAY_USD`             | required in prod (below)     | USD hard ceilings of runtime changes; set per deployment                                                                                          |
+| `OT_RC_FX_USD_BOB_FALLBACK`                               | required in prod (below)     | USD→account rate until a stored rate exists                                                                                                       |
+| `OT_RC_FX_MIN`, `OT_RC_FX_MAX`                            | in code                      | absolute bounds (also with `force`)                                                                                                               |
+| `OT_RC_LIMITS_ADMIN_TOKEN`                                | —                            | ≥ 32 chars, ≠ release token; unset → §13 endpoints 404                                                                                            |
+| `OT_RC_LIMITS_RATE_PER_MINUTE`                            | `10`                         | per client IP, before auth                                                                                                                        |
+| `OT_RC_LOW_BALANCE`                                       | required in prod (below)     | account currency; see §6                                                                                                                          |
+| `OT_BUSINESS_HOURS_WEEKDAY`, `OT_BUSINESS_HOURS_SATURDAY` | `08:00-18:00`, `08:00-16:00` | `closed` allowed for Saturday                                                                                                                     |
+| `OT_FINANCE_ALERT_EMAIL`                                  | —                            | e.g. `finanzas@example.com`; unset → e-mails skipped                                                                                              |
+| `OT_GROKBOT_FINANCE_WEBHOOK_URL`, `…_SECRET`              | —                            | set together; secret ≥ 32 chars                                                                                                                   |
+| `OT_FINANCE_RELEASE_TOKEN`                                | —                            | ≥ 32 chars; unset → endpoint 404                                                                                                                  |
+| `OT_FINANCE_RELEASE_RATE_PER_MINUTE`                      | `6`                          | per client IP                                                                                                                                     |
 
 With `OT_RC_ENABLED=true` and no credentials outside production, the in-memory fake client (balance 0) is
 used with a warning, so every order is pending_balance and nothing is bought.
 
+**Business-policy figures have no production default.** With `NODE_ENV=production` and `OT_RC_ENABLED=true`,
+boot fails naming each unset variable: `OT_RC_BALANCE_MARGIN_PCT`, `OT_RC_MAX_ORDER_USD`, `OT_RC_MAX_DAY_USD`,
+`OT_RC_LIMITS_CEILING_ORDER_USD`, `OT_RC_LIMITS_CEILING_DAY_USD`, `OT_RC_LOW_BALANCE`, and
+`OT_RC_FX_USD_BOB_FALLBACK` unless the account currency is USD. Outside production they default to the
+fictitious values of `.env.example` (`NON_PRODUCTION_DEFAULTS` in `src/config/env.ts`); the real figures live
+only in the deployment configuration.
+
 ## 9a. Fixed egress IP: forward proxy (`OT_RC_PROXY_URL`)
 
-RC accepts API calls only from allow-listed IPs, so RC traffic leaves through an HTTP(S) forward proxy with a
+The reseller provider accepts API calls only from allow-listed IPs, so its traffic leaves through an HTTP(S) forward proxy with a
 fixed IP: `OT_RC_PROXY_URL=http://user:pass@host:3128` (secret).
 
-- **Only the RC adapter uses it.** `HttpResellerProviderClient` builds its own undici `ProxyAgent` and passes it as
+- **Only the reseller provider adapter uses it.** `HttpResellerProviderClient` builds its own undici `ProxyAgent` and passes it as
   the `dispatcher` of its own requests (undici's `fetch`, pinned `undici ~7.30.5`). Nothing sets
   `setGlobalDispatcher`, `HTTP_PROXY` or `HTTPS_PROXY`: Kaia Pay, Resend, PostHog, ElevenLabs, Google, the
   embeddings provider and the finance webhook keep going direct (tested, including a source scan that only
   `src/adapters/reseller-provider/http-client.ts` references undici/dispatchers).
-- HTTPS targets are tunnelled (CONNECT), so the proxy sees only `host:443`, not the URL that carries the RC
+- HTTPS targets are tunnelled (CONNECT), so the proxy sees only `host:443`, not the URL that carries the provider
   credentials. The proxy credentials are taken out of the URI and sent as a Basic `Proxy-Authorization` token.
 - **Secret handling**: validated as an `http(s)://[user:password@]host:port` URL at boot (errors name the
   variable, never the value); redacted by key (`proxy`) and by the URL-credentials pattern; never logged — on a
-  proxy/network failure only the error name is logged and the error is `reseller provider unavailable: network`.
+  proxy/network failure only the error name is logged and the error is `Reseller provider unavailable: network`.
 - **Missing in production** (`NODE_ENV=production`, `OT_RC_ENABLED=true`, HTTP adapter): the app still boots
   (the rest of the platform keeps running; boot logs `rc_proxy_not_configured`), but the adapter never makes a
   direct call. Balance reads fail with `rc_proxy_not_configured` → quotes become `pending_balance`, paid orders
@@ -378,66 +386,66 @@ fixed IP: `OT_RC_PROXY_URL=http://user:pass@host:3128` (secret).
 - **Outside production** (or with the fake client) calls may go direct; with `OT_RC_PROXY_URL` set they use
   the proxy there too.
 
-## 10. reseller provider API (to verify before enabling)
+## 10. Reseller provider API (to verify before enabling)
 
 - `GET {base}/api/billing/reseller-balance.json?auth-userid=…&api-key=…&reseller-id=…` (**confirmed live**;
   `reseller-id` is required, same value as `auth-userid`) → `{"sellingcurrencysymbol":"<currency>",
 "sellingcurrencybalance":<number>,"sellingcurrencylockedbalance":<number>}`. Available = balance − locked, clamped at
   0, computed in exact 1e-6 units and rounded DOWN to the centavo; all three fields are required (anything else
   fails closed). The currency is compared with `OT_RC_ACCOUNT_CURRENCY` (`rc_currency_mismatch`). The
-  credentials travel in the query string (as documented by RC): URLs and query strings are never logged (logs
+  credentials travel in the query string (as documented by the provider): URLs and query strings are never logged (logs
   carry `op`, HTTP status and a reason code only — tested on the success, HTTP-error, timeout and parse-failure
   paths), and the forward proxy (§9a) only sees the CONNECT target.
 - `POST {base}/api/gapps/{region}/add.json` (form body: `auth-userid`, `api-key`, `domain-name`, `months`,
   `no-of-accounts`, `customer-id`, `plan-id`, `invoice-option=NoInvoice`, **`auto-renew=false`** — §14) →
-  `entityid` (or `orderid`) as the RC order id; `sellingamount` (absolute value, account currency) as the reported
+  `entityid` (or `orderid`) as the provider order id; `sellingamount` (absolute value, account currency) as the reported
   debit when present; `status: ERROR` /
   `actionstatus: Failed` → `rc_rejected`. No answer, 5xx or an unparseable body → `rc_unavailable`: the order
-  may exist at RC, so the order fails to a board task and humans check RC before anything else.
+  may exist at the provider, so the order fails to a board task and humans check the provider before anything else.
 - **Still to verify** on the first real order (the balance read is confirmed): that POST form parameters
   are accepted, what `sellingamount` means (sign, currency) and whether/how the answer reports the auto-renew
   state. Adjust `parseRcAddOrder` if needed before setting `OT_RC_ENABLED=true` in production.
 
 ## 11. Failure modes
 
-| Failure                                 | Behaviour                                                                                  |
-| --------------------------------------- | ------------------------------------------------------------------------------------------ |
-| RC balance unreadable (quote)           | pending_balance + notice; logged `rc_balance_unavailable`                                  |
-| RC balance unreadable (activation)      | awaiting_balance + alerts                                                                  |
-| RC balance unreadable (release)         | nothing activated, HTTP 503 / `status: rc_unavailable`                                     |
-| RC refuses / times out on the order     | `failed` + `provisioning_failure` task, reservation released, `rc_debit_failed`            |
-| Second webhook / advance / release      | guarded transitions + unique `rc_order_attempt`: never a second RC order                   |
-| Attempt row exists, order back in queue | held (`rc_order_already_attempted`), never re-bought automatically                         |
-| Concurrent quotes / releases            | serialized on the balance-state row (`FOR UPDATE`), orders locked `FOR UPDATE SKIP LOCKED` |
-| Webhook endpoint down                   | one retry, then logged; money path unaffected                                              |
-| Finance e-mail unset / Resend down      | warn log; the order still waits; the SLA check still runs                                  |
-| Alert storms                            | low balance ≤ 1 per 12 h; SLA once per order; awaiting alert once per entry                |
-| Proxy unset in production               | no direct call; `rc_proxy_not_configured`; pending/awaiting; alert ≤ 1 per 12 h            |
-| Proxy down / wrong credentials          | `rc_unavailable` (network): same fail-closed paths; nothing about the proxy is logged      |
-| Balance in another currency             | `rc_currency_mismatch`: treated as unreadable (pending/awaiting), logged                   |
-| Stored FX rate older than 72 h          | still applied (sales continue); `rc.fx_rate.stale` e-mail + webhook ≤ 1 per 12 h           |
-| RC reports auto-renew ON                | order stays active; `escalation` task per order; alert ≤ 1 per 12 h; humans turn it off    |
-| Caps change notification fails          | logged; the change stays committed (notifications are detached)                            |
+| Failure                                                | Behaviour                                                                                  |
+| ------------------------------------------------------ | ------------------------------------------------------------------------------------------ |
+| Reseller provider balance unreadable (quote)           | pending_balance + notice; logged `rc_balance_unavailable`                                  |
+| Reseller provider balance unreadable (activation)      | awaiting_balance + alerts                                                                  |
+| Reseller provider balance unreadable (release)         | nothing activated, HTTP 503 / `status: rc_unavailable`                                     |
+| The reseller provider refuses / times out on the order | `failed` + `provisioning_failure` task, reservation released, `rc_debit_failed`            |
+| Second webhook / advance / release                     | guarded transitions + unique `rc_order_attempt`: never a second provider order             |
+| Attempt row exists, order back in queue                | held (`rc_order_already_attempted`), never re-bought automatically                         |
+| Concurrent quotes / releases                           | serialized on the balance-state row (`FOR UPDATE`), orders locked `FOR UPDATE SKIP LOCKED` |
+| Webhook endpoint down                                  | one retry, then logged; money path unaffected                                              |
+| Finance e-mail unset / Resend down                     | warn log; the order still waits; the SLA check still runs                                  |
+| Alert storms                                           | low balance ≤ 1 per 12 h; SLA once per order; awaiting alert once per entry                |
+| Proxy unset in production                              | no direct call; `rc_proxy_not_configured`; pending/awaiting; alert ≤ 1 per 12 h            |
+| Proxy down / wrong credentials                         | `rc_unavailable` (network): same fail-closed paths; nothing about the proxy is logged      |
+| Balance in another currency                            | `rc_currency_mismatch`: treated as unreadable (pending/awaiting), logged                   |
+| Stored FX rate older than 72 h                         | still applied (sales continue); `rc.fx_rate.stale` e-mail + webhook ≤ 1 per 12 h           |
+| The reseller provider reports auto-renew ON            | order stays active; `escalation` task per order; alert ≤ 1 per 12 h; humans turn it off    |
+| Caps change notification fails                         | logged; the change stays committed (notifications are detached)                            |
 
 ## 12. Open gaps and assumptions
 
 - The add-order response format is unverified (see §10); the balance read is confirmed.
-- No RC endpoint is called to switch auto-renew off after the fact (no verified documented form): humans do it
-  in the RC panel (§14).
-- The cost table and RC's internal USD→BOB rate can drift from the BCB rate used for the caps: the
-  caps are a USD spend brake converted at the official rate, not a statement of RC's prices. Admin/customer account setup at RC, the IP allow-list and
+- No reseller provider endpoint is called to switch auto-renew off after the fact (no verified documented form): humans do it
+  in the provider panel (§14).
+- The cost table and the reseller provider's internal USD→BOB rate can drift from the BCB rate used for the caps: the
+  caps are a USD spend brake converted at the official rate, not a statement of the provider's prices. Admin/customer account setup at the provider, the IP allow-list and
   running the forward proxy itself are out of scope; the proxy must not log request lines or bodies.
-- One RC customer id for every order (`OT_RC_CUSTOMER_ID`); per-customer RC accounts are not modelled.
+- One reseller provider customer id for every order (`OT_RC_CUSTOMER_ID`); per-customer provider accounts are not modelled.
 - Public holidays are not in the business calendar.
-- No automatic retry of failed RC orders; no reconciliation against RC invoices/transactions beyond the ledger
-  totals (the RC statement remains the source of truth).
+- No automatic retry of failed reseller provider orders; no reconciliation against provider invoices/transactions beyond the ledger
+  totals (the provider statement remains the source of truth).
 - The notice text says "sábados hasta las 16:00" verbatim even if `OT_BUSINESS_HOURS_SATURDAY` changes.
 - WhatsApp licence-active notice needs an approved Meta template (hook is a no-op).
 - `manual_adjustment` ledger rows have no board command yet.
 
 ## 13. Caps and FX administration (DB-backed, audited)
 
-The caps are business policy in **USD**; the RC wallet is in **BOB**. The stored USD/BOB rate (official BCB
+The caps are business policy in **USD**; the reseller provider wallet is in **BOB**. The stored USD/BOB rate (official BCB
 rate, updated once per business day by the CEO agent — runbook
 [docs/runbooks/cambiar-limites-rc.en.md](runbooks/cambiar-limites-rc.en.md)) converts them at every check.
 
@@ -575,21 +583,22 @@ UNIQUE, `kind` (`limits | fx_rate | limits_revert_expired`), `old_value` / `new_
 `requested_by` (≤ 120), `reason` (≤ 500, required), `actor` (`admin_endpoint | cli | migration | system`),
 `request_hash` (sha256 of the normalized request, replay detection), `created_at`. Dry runs are never stored.
 `rc_limits` (single row, USD minor, CHECK order ≤ day, previous permanent values while temporary) and
-`rc_fx_rate` (one row per pair, `numeric(12,6)`) point to the audit row of their last change. 009 seeds an
-initial `USD/BOB` rate (Banco Central de Bolivia, `https://www.bcb.gob.bo/`) with its audit row
-(`requested_by=seed`, `reason=initial BCB rate`, `actor=migration`), idempotently.
+`rc_fx_rate` (one row per pair, `numeric(12,6)`) point to the audit row of their last change. 009 seeds no
+rate: a new install uses `OT_RC_FX_USD_BOB_FALLBACK` (required in production) until the first `rc:fx set`.
+Installs migrated before the public-repo scrub keep the rate row an earlier version of 009 seeded (audit row
+with `requested_by=seed`, `actor=migration`); see CHANGELOG ("superseded checksums").
 
 **Rollback**: POST the previous values (they are in `GET` → `audit[].old_value`), or use `effective_until` for
 changes meant to be temporary. Nothing is ever edited in place in the audit.
 
 ## 14. Auto-renew is always off
 
-RC auto-renews Workspace orders by default, drawing on our wallet before expiry (7 days before for terms under
-3 months, 30 days before otherwise). That would buy without a paid order. Therefore **every RC order call
+The reseller provider auto-renews Workspace orders by default, drawing on our wallet before expiry (7 days before for terms under
+3 months, 30 days before otherwise). That would buy without a paid order. Therefore **every provider order call
 sends `auto-renew=false`** (tested on the request body; the gapps `add.json` call is the only order-creating
-or modifying call the adapter makes). If an RC answer reports the auto-renew state (`autorenew`, `auto-renew`,
+or modifying call the adapter makes). If a provider answer reports the auto-renew state (`autorenew`, `auto-renew`,
 `isautorenew`, `auto_renew`, any case) and it is not clearly false, it is treated as ON: the order stays active (it was paid
 and bought), an `escalation` board task with reason `rc_autorenew_on` is recorded per order in the provisioning
 transaction, and finance gets an e-mail + `rc.order.autorenew_on` webhook (≤ 1 per 12 h). The system does not
-call any RC endpoint to change the setting (none with a verified, documented form): humans switch it off in the
-RC panel. Our own subscriptions table keeps `auto_renew = false` by constraint (customer accounts).
+call any provider endpoint to change the setting (none with a verified, documented form): humans switch it off in the
+provider panel. Our own subscriptions table keeps `auto_renew = false` by constraint (customer accounts).

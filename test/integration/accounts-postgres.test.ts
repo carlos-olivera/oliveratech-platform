@@ -128,7 +128,8 @@ describe.skipIf(!DATABASE_URL)('customer accounts on Postgres (integration)', ()
        VALUES ('ses_pre6', $1, 'cus_pre6', NULL, 'google', 'example-customer.test', $2, $2, $3)`,
       [sessionTokenHash(legacyToken), at, new Date('2099-01-01T00:00:00Z')],
     );
-    // 007 (SIAT invoicing) and 008/009 (RC balance gate and caps, independent of accounts) apply with it.
+    // 007 (SIAT invoicing) and 008/009 (reseller provider balance gate and caps, independent of accounts)
+    // apply with it.
     expect(await migrate(pool)).toEqual([
       '006_invoice_billing_identity.sql',
       '007_siat_invoicing.sql',

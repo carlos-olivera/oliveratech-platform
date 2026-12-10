@@ -44,7 +44,7 @@ flowchart LR
   CORE --> PH[PostHog EU - optional, pseudonymous events]
   FIN[Finance agent + OT_FINANCE_RELEASE_TOKEN] -- Bearer --> REL[/POST /admin/rc/release-pending/]
   REL --> CORE
-  CORE -- RC adapter only, via forward proxy - fixed IP --> RCP[Egress proxy] --> RC[reseller provider HTTP API - optional]
+  CORE -- reseller provider adapter only, via forward proxy - fixed IP --> RCP[Egress proxy] --> RESP[Reseller provider HTTP API - optional]
   CORE -- HMAC-signed JSON --> FWH[Finance webhook - optional]
   CORE --> INV[Invoicing provider - e-mail via Resend, fixed address]
   RIN[Resend Inbound - provider replies] -- Svix-signed webhook --> EIW[/webhooks/email/resend/]
@@ -128,7 +128,7 @@ herramientas._
 - `pnpm-lock.yaml` versionado; las instalaciones deben ser congeladas (`pnpm install --frozen-lockfile`).
 - `pnpm audit`, actualizaciones de Dependabot y análisis CodeQL en CI; GitHub Actions fijadas a versiones mayores.
 - Conjunto pequeño de dependencias (`@modelcontextprotocol/sdk`, `zod`, `pg`, `jose`, `yaml`, y `undici` solo para
-  el dispatcher del proxy de proveedor reseller); sin framework web ni ORM.
+  el dispatcher del proxy del proveedor reseller); sin framework web ni ORM.
 - `pnpm.onlyBuiltDependencies` limita los scripts de instalación.
 
 ### 8. Discrepancia de monto con el proveedor (T)
@@ -328,7 +328,7 @@ _Nueva superficie pública `/cuenta` e inicio de sesión sin contraseña. Detall
   cliente, pero solo puede renovar (pagando) o leer; cambiar el correo de administrador, los contactos, los roles,
   los datos legales o el dominio, y cerrar la cuenta / borrar datos, solo abre un caso para que una persona lo
   verifique por otro canal. El borrado en sí nunca se ejecuta mientras una suscripción no esté cancelada (la persona
-  cancela primero en proveedor reseller), así que una toma de control no puede cortar un servicio en marcha. El correo de
+  cancela primero en el proveedor reseller), así que una toma de control no puede cortar un servicio en marcha. El correo de
   administrador confirmado por escrito en la compra (doble confirmación) cuenta como verificado; el identificador
   propio del lead no.
 - **Ruta del dinero:** las renovaciones usan los mismos servicios de cotización/términos/cobro; no se acepta ningún
@@ -338,7 +338,7 @@ _Nueva superficie pública `/cuenta` e inicio de sesión sin contraseña. Detall
   seguridad, sin marketing; aprobados por el propietario el 6 dic 2026 como excepción documentada,
   `AUTH_OTP_DIRECT_SEND`); los demás envíos directos son correos fijos, generados por el código, descritos en §20
   (solicitudes de factura al proveedor y, con `INVOICE_EMAIL_DIRECT_SEND=true`, la entrega de la factura) y §21
-  (avisos de proveedor reseller de licencia activa y de demora en la activación); los recordatorios son elementos del
+  (avisos del proveedor reseller de licencia activa y de demora en la activación); los recordatorios son elementos del
   outbox aprobados por el directorio por defecto y se vuelven a comprobar como obsoletos al entregarlos.
 
 ### 20. Facturación SIAT por correo: doble emisión, cliente equivocado, montos, webhooks, SSRF, PDF (S, T, R, I, E, D)
@@ -353,8 +353,8 @@ mediante Resend Inbound; documentos fiscales entregados por correo y en "Mi cuen
   texto plano generado por el código (un campo por línea, caracteres de control eliminados), y solo para un cobro
   pagado verificado. Ningún agente puede enviarle ni cambiarla. Los correos dirigidos al cliente mantienen la regla
   de aprobación, salvo la entrega de la factura (el valor por defecto del código `INVOICE_EMAIL_DIRECT_SEND=false`
-  espera la aprobación; producción fija `true`, decisión del propietario: entrega automática) y los avisos de
-  reseller provider de §21.
+  espera la aprobación; producción fija `true`, decisión del propietario: entrega automática) y los avisos del
+  proveedor reseller de §21.
 - **Doble emisión:** un job por cobro y secuencia, como máximo un job vivo por cobro (índices únicos), una
   referencia por job; la referencia y nuestro Message-ID se guardan antes del primer envío y se reutilizan, con la
   misma clave de idempotencia de Resend, en cada reintento y después de la caída de un worker (lease con
@@ -412,12 +412,12 @@ mediante Resend Inbound; documentos fiscales entregados por correo y en "Mi cuen
 - **Disponibilidad:** caídas de Resend o del proveedor → reintentos y tareas de SLA en el horario hábil del
   proveedor; rebotes → tarea; nada se pierde en silencio (el job y la fila entrante son durables).
 
-### 21. Control de saldo del mayorista: clave de proveedor reseller, endpoint de liberación, doble compra, carreras, alertas (S, T, I, E, D)
+### 21. Control de saldo del mayorista: clave del proveedor reseller, endpoint de liberación, doble compra, carreras, alertas (S, T, I, E, D)
 
 Solo con `OT_RC_ENABLED=true` (detalles: [reseller-provider-balance.es.md](reseller-provider-balance.es.md)).
 
 - **Dinero movido por agentes**: imposible por construcción. Ninguna herramienta recibe montos ni saldos; el costo
-  de RC proviene de la configuración del despliegue (`OT_RC_COST_TABLE_JSON`) o de la cotización; la compra ocurre
+  del proveedor reseller proviene de la configuración del despliegue (`OT_RC_COST_TABLE_JSON`) o de la cotización; la compra ocurre
   solo en el código después de un pago verificado, dentro de los topes por pedido/día (política en USD convertida a
   la moneda de la billetera en BOB con el tipo de cambio guardado); no existe ninguna ruta de código de recarga ni
   de reembolso. Las nuevas herramientas MCP son `accept_activation_notice` (registra una aceptación del cliente,
@@ -426,30 +426,30 @@ Solo con `OT_RC_ENABLED=true` (detalles: [reseller-provider-balance.es.md](resel
 - **Doble compra** (webhook reentregado, avance repetido, ejecuciones de liberación concurrentes, réplicas): las
   transiciones del pedido están protegidas (`data_confirmed`/`awaiting_balance → provisioning` tiene éxito una sola
   vez) y una fila `rc_order_attempt` del libro mayor, con un índice único por pedido, se escribe en la misma
-  transacción ANTES de llamar a RC. Un pedido que ya tiene un intento nunca se vuelve a comprar automáticamente
-  (queda retenido para personas). Un timeout de RC se trata como "puede existir" (tarea del directorio), nunca se
+  transacción ANTES de llamar al proveedor reseller. Un pedido que ya tiene un intento nunca se vuelve a comprar automáticamente
+  (queda retenido para personas). Un timeout del proveedor reseller se trata como "puede existir" (tarea del directorio), nunca se
   reintenta.
 - **Carreras de reservas**: cada reserva, reclamo de activación y ejecución de liberación bloquea la única fila
   `rc_balance_state` (`SELECT … FOR UPDATE`) y calcula `available = balance − active reservations` bajo ese
   bloqueo; los pedidos en espera se bloquean además con `FOR UPDATE SKIP LOCKED`. Probado con dos instancias del
-  servicio sobre una misma base de datos. El saldo en sí se lee antes del bloqueo (nunca se llama a RC mientras se
+  servicio sobre una misma base de datos. El saldo en sí se lee antes del bloqueo (nunca se llama al proveedor reseller mientras se
   lo mantiene); una lectura obsoleta solo puede hacer el control más conservador respecto de reservas más nuevas, y
-  el saldo real se vuelve a leer justo antes de cada pedido a RC.
+  el saldo real se vuelve a leer justo antes de cada pedido al proveedor reseller.
 - **Endpoint de liberación** (S, E, D): deshabilitado (404) sin `OT_FINANCE_RELEASE_TOKEN` (≥ 32 caracteres) o con
   el control apagado; comparación en tiempo constante de digests sha256; límite de tasa por IP antes de la
   autenticación; cuerpo estricto de 1 KiB. Un token robado solo puede disparar lo que finanzas puede hacer de todos
   modos: activar pedidos pagados que cubren el saldo real y los topes; no puede elegir pedidos, montos ni
   destinatarios. Las respuestas contienen solo ids de pedido y cifras en la moneda de la cuenta. No abre los
   endpoints de topes/tipo de cambio (token separado, abajo).
-- **Clave API de RC** (I): secreta, redactada por nombre de clave y por el patrón de valor
-  `api-key=`/`auth-userid=`; nunca aparece en mensajes de error; la URL de saldo la lleva tal como documenta RC, así
+- **Clave API del proveedor reseller** (I): secreta, redactada por nombre de clave y por el patrón de valor
+  `api-key=`/`auth-userid=`; nunca aparece en mensajes de error; la URL de saldo la lleva tal como documenta el proveedor reseller, así
   que nosotros nunca la registramos; a través del proxy de reenvío HTTPS se tuneliza (CONNECT), de modo que el proxy
   solo ve `host:443`. La URL base es solo https.
 - **Proxy de reenvío** (S, I, D): `OT_RC_PROXY_URL` (con credenciales) es un secreto: se valida al arrancar sin
   mostrarlo, se redacta por clave y por el patrón de credenciales en URL, y nunca se registra (los errores del proxy
-  se reducen a su nombre). Solo el adaptador de RC tiene el dispatcher del proxy (no hay dispatcher global ni
+  se reducen a su nombre). Solo el adaptador del proveedor reseller tiene el dispatcher del proxy (no hay dispatcher global ni
   `HTTP(S)_PROXY`), así que un proxy comprometido o que registre tráfico no puede observar el tráfico de ningún otro
-  proveedor (probado). Producción sin el proxy nunca recurre a una llamada directa (que RC rechazaría desde una IP
+  proveedor (probado). Producción sin el proxy nunca recurre a una llamada directa (que el proveedor reseller rechazaría desde una IP
   no permitida y que podría filtrar la clave por una ruta inesperada): las llamadas fallan cerradas
   (`rc_proxy_not_configured`), los pedidos quedan pendientes/en espera y las alertas `rc.proxy.missing` (correo,
   webhook, tarea del directorio) se limitan a una cada 12 h.
@@ -467,10 +467,10 @@ Solo con `OT_RC_ENABLED=true` (detalles: [reseller-provider-balance.es.md](resel
   activa y de demora en la activación al cliente también son textos fijos generados por el código, disparados solo
   por el código (activación, incumplimiento del SLA) y enviados directamente al correo del cliente registrado, sin
   aprobación del directorio.
-- **Confusión de monedas** (T): la billetera de RC está en BOB. Cada monto de RC lleva o implica la moneda de la
+- **Confusión de monedas** (T): la billetera del proveedor reseller está en BOB. Cada monto del proveedor lleva o implica la moneda de la
   cuenta; un saldo informado en otra moneda nunca se compara (falla cerrado como ilegible, `rc_currency_mismatch`);
   los controles y las filas del libro mayor guardan su moneda; los topes (USD) se convierten con aritmética entera
-  exacta. Los costos reales de RC se quedan en la configuración del despliegue, nunca en el repositorio.
+  exacta. Los costos reales del proveedor reseller se quedan en la configuración del despliegue, nunca en el repositorio.
 - **Superficie de administración de topes / tipo de cambio** (S, T, E, R, D): `GET/POST /admin/rc/limits` y
   `/admin/rc/fx-rate` existen solo con el control encendido y `OT_RC_LIMITS_ADMIN_TOKEN` (≥ 32 caracteres) definido,
   un token **separado**: el token de liberación se rechaza ahí y este token lo rechaza el endpoint de liberación (la
@@ -489,12 +489,12 @@ Solo con `OT_RC_ENABLED=true` (detalles: [reseller-provider-balance.es.md](resel
   agente CEO cambia los topes solo a pedido explícito del propietario y actualiza el tipo de cambio una vez por día
   hábil, únicamente desde la página oficial del BCB.
 - **Tipo de cambio obsoleto** (T, D): una tasa de más de 72 h sigue aplicándose (bloquear las ventas sería peor) y
-  genera una alerta `rc.fx_rate.stale` limitada; la migración siembra la tasa del BCB para que el sistema nunca
-  arranque sin una.
-- **Renovación automática de RC** (T): RC renueva automáticamente por defecto y debitaría la billetera antes del
+  genera una alerta `rc.fx_rate.stale` limitada; sin una tasa guardada se aplica la de respaldo del entorno, y
+  producción no arranca sin ella (`OT_RC_FX_USD_BOB_FALLBACK`), así que el sistema nunca arranca sin una.
+- **Renovación automática del proveedor reseller** (T): el proveedor reseller renueva automáticamente por defecto y debitaría la billetera antes del
   vencimiento sin un pedido pagado. Cada llamada de pedido envía `auto-renew=false`; una respuesta que la indique
   encendida crea una tarea `escalation` por pedido y una alerta limitada a finanzas. No se llama a ningún endpoint
-  no verificado de RC para cambiarla (brecha: se apaga a mano en el panel de RC).
+  no verificado del proveedor reseller para cambiarla (brecha: se apaga a mano en el panel del proveedor).
 
 ## Riesgos residuales y puntos abiertos
 
@@ -518,6 +518,6 @@ Solo con `OT_RC_ENABLED=true` (detalles: [reseller-provider-balance.es.md](resel
 | Al proveedor de facturación se llega por correo (sin API): no hay clave de idempotencia del lado del proveedor; las respuestas se asocian por referencia de solicitud y Message-ID                                                                           | Mitigado: un job por cobro, los reintentos reutilizan el mismo Message-ID, nunca un reenvío automático; las respuestas sin correspondencia o inválidas van a una persona (docs/siat-invoicing.es.md §5, §11); valida con la prueba de humo (§16) antes de `INVOICING_ENABLED=true`                                                                                                                                                      |
 | Las herramientas de facturación en una conversación attention/web no vinculada aceptan cualquier id de pedido (como las demás herramientas de pedidos): un agente manipulado que conozca el id de otro pedido podría fijar su correo de factura antes del QR | Aceptado (los ids de pedido son UUID aleatorios; solo antes del QR; el modo de aprobación muestra el destinatario al directorio). Opción: restringirlo al lead de la conversación                                                                                                                                                                                                                                                       |
 | El correo de la factura enviado directamente (`INVOICE_EMAIL_DIRECT_SEND=true`) es otra excepción a la aprobación de salientes                                                                                                                               | Aceptado: el propietario decidió que la entrega de facturas sea automática en producción (`true`); el valor por defecto del código, `false`, mantiene la aprobación del directorio. Plantilla fija, el propio documento fiscal del cliente, sin marketing                                                                                                                                                                               |
-| Los avisos de proveedor reseller al cliente (licencia activa, demora en la activación) se envían directamente sin aprobación del directorio                                                                                                                        | Texto fijo generado por el código, solo al correo del cliente registrado, disparado solo por el código (activación, incumplimiento del SLA una vez por pedido), sin marketing; solo con `OT_RC_ENABLED=true`                                                                                                                                                                                                                            |
-| Los formatos de respuesta de proveedor reseller no están verificados; la lectura del saldo lleva la clave API en su URL (como documenta RC)                                                                                                                        | Verifica con una primera llamada desde la IP permitida antes de habilitarlo; el proxy de reenvío tuneliza HTTPS (CONNECT) y no debe registrar las líneas de solicitud (docs/reseller-provider-balance.es.md §9a, §10)                                                                                                                                                                                                                        |
+| Los avisos del proveedor reseller al cliente (licencia activa, demora en la activación) se envían directamente sin aprobación del directorio                                                                                                                 | Texto fijo generado por el código, solo al correo del cliente registrado, disparado solo por el código (activación, incumplimiento del SLA una vez por pedido), sin marketing; solo con `OT_RC_ENABLED=true`                                                                                                                                                                                                                            |
+| Los formatos de respuesta del proveedor reseller no están verificados; la lectura del saldo lleva la clave API en su URL (como documenta el proveedor reseller)                                                                                              | Verifica con una primera llamada desde la IP permitida antes de habilitarlo; el proxy de reenvío tuneliza HTTPS (CONNECT) y no debe registrar las líneas de solicitud (docs/reseller-provider-balance.es.md §9a, §10)                                                                                                                                                                                                                   |
 | El token de liberación de finanzas es un secreto bearer estático                                                                                                                                                                                             | Rótalo mediante la configuración; el endpoint tiene límite de tasa y se limita a lo que permiten el saldo real y los topes                                                                                                                                                                                                                                                                                                              |

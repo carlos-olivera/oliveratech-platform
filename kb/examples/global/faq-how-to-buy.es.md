@@ -22,8 +22,8 @@ tu propio dominio), tarjetas virtuales prepago, recargas de saldo móvil y suscr
 3. Aceptas las condiciones, nos indicas a nombre de quién emitimos la factura (NIT o CI y razón social) y
    recibes un código QR para pagar desde tu banco.
 4. Cuando el proveedor de pagos confirma el pago, te avisamos y confirmamos contigo los datos de activación
-   antes de activar. La factura (PDF) te llega por correo cuando nuestro sistema de facturación autorizado la
-   emite, y también queda en Mi cuenta.
+   antes de activar. La factura (PDF) te llega por correo cuando nuestro proveedor de facturación la emite,
+   y también queda en Mi cuenta.
 
 ## ¿Puedo comprar sin factura?
 

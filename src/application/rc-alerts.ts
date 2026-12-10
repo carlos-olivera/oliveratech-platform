@@ -31,9 +31,9 @@ export interface RcAlertHooks {
 /**
  * Finance alerts: e-mail to OT_FINANCE_ALERT_EMAIL (existing Resend notices sender) and the signed finance
  * webhook. Never on the money path: callers fire them after commit through `track`, failures are logged by
- * delivery id and never thrown. Content: order ref, SKU, quantity, term, amounts in the RC account currency
- * (with the USD equivalent in e-mails) and the razón social only — never NIT, customer e-mail, phone or
- * any secret.
+ * delivery id and never thrown. Content: order ref, SKU, quantity, term, amounts in the reseller provider
+ * account currency (with the USD equivalent in e-mails) and the razón social only — never NIT, customer
+ * e-mail, phone or any secret.
  */
 export class RcAlerts {
   private readonly pending = new Set<Promise<unknown>>();
@@ -137,7 +137,7 @@ export class RcAlerts {
       `Cantidad: ${order.quantity}`,
       `Plazo: ${order.termMonths ?? '-'} meses`,
       `Costo requerido (incluye margen): ${this.money(gate.requiredMinor)} (${gate.costSource})`,
-      `Saldo RC actual: ${snap.balanceMinor === null ? 'no disponible' : this.money(snap.balanceMinor)}`,
+      `Saldo actual del proveedor reseller: ${snap.balanceMinor === null ? 'no disponible' : this.money(snap.balanceMinor)}`,
       `Reservado: ${this.money(snap.reservedMinor)}`,
       `Disponible: ${available === null ? 'no disponible' : this.money(available)}`,
       `Faltante: ${this.money(Math.max(0, shortfall))}`,
@@ -152,7 +152,7 @@ export class RcAlerts {
     const shortfall = available === null ? gate.requiredMinor : gate.requiredMinor - available;
     await Promise.all([
       this.financeEmail('rc_awaiting_balance', `[RC] Pedido pagado en espera de saldo: ${order.id}`, [
-        'Un pedido pagado espera saldo en proveedor reseller para activarse.',
+        'Un pedido pagado espera saldo en el proveedor reseller para activarse.',
         '',
         ...this.orderLines(order, gate, snap, billingName),
         '',
@@ -188,10 +188,10 @@ export class RcAlerts {
     const available = availableOf(snap);
     const threshold = this.hooks.lowThresholdMinor();
     await Promise.all([
-      this.financeEmail('rc_balance_low', '[RC] Saldo bajo en proveedor reseller', [
-        'El saldo disponible en proveedor reseller bajó del umbral.',
+      this.financeEmail('rc_balance_low', '[RC] Saldo bajo en el proveedor reseller', [
+        'El saldo disponible en el proveedor reseller bajó del umbral.',
         '',
-        `Saldo RC actual: ${snap.balanceMinor === null ? 'no disponible' : this.money(snap.balanceMinor)}`,
+        `Saldo actual del proveedor reseller: ${snap.balanceMinor === null ? 'no disponible' : this.money(snap.balanceMinor)}`,
         `Reservado: ${this.money(snap.reservedMinor)}`,
         `Disponible: ${available === null ? 'no disponible' : this.money(available)}`,
         `Umbral: ${this.money(threshold)}`,
@@ -203,36 +203,47 @@ export class RcAlerts {
     ]);
   }
 
-  /** Production RC calls are refused because OT_RC_PROXY_URL is not configured (no proxy details in it). */
+  /**
+   * Production reseller provider calls are refused because OT_RC_PROXY_URL is not configured (no proxy
+   * details in it).
+   */
   async proxyMissing(snap: BalanceSnapshot) {
     await Promise.all([
-      this.financeEmail('rc_proxy_missing', '[RC] Proxy de salida no configurado: reseller provider bloqueado', [
-        'Las llamadas a proveedor reseller están bloqueadas: falta OT_RC_PROXY_URL (proxy con IP fija).',
-        'No se hace ninguna llamada directa. Los pedidos nuevos quedan en espera de saldo (pending_balance /',
-        'awaiting_balance) hasta que se configure el proxy y se ejecute la liberación.',
-        '',
-        `Reservado: ${this.money(snap.reservedMinor)}`,
-        'Código: rc_proxy_not_configured',
-      ]),
+      this.financeEmail(
+        'rc_proxy_missing',
+        '[RC] Proxy de salida no configurado: proveedor reseller bloqueado',
+        [
+          'Las llamadas al proveedor reseller están bloqueadas: falta OT_RC_PROXY_URL (proxy con IP fija).',
+          'No se hace ninguna llamada directa. Los pedidos nuevos quedan en espera de saldo (pending_balance /',
+          'awaiting_balance) hasta que se configure el proxy y se ejecute la liberación.',
+          '',
+          `Reservado: ${this.money(snap.reservedMinor)}`,
+          'Código: rc_proxy_not_configured',
+        ],
+      ),
       this.webhook('rc.proxy.missing', this.payload('rc.proxy.missing', snap, null, null, null)),
     ]);
   }
 
-  /** RC reported auto-renew ON for an order we placed with auto-renew=false. */
+  /** The reseller provider reported auto-renew ON for an order we placed with auto-renew=false. */
   async autoRenewOn(order: Order, gate: RcOrderGate, rcOrderId: string, snap: BalanceSnapshot) {
     await Promise.all([
-      this.financeEmail('rc_autorenew_on', `[RC] Renovación automática ACTIVA en proveedor reseller: ${order.id}`, [
-        'proveedor reseller informó la renovación automática ACTIVADA para un pedido que creamos con auto-renew=false.',
-        'RC debitaría el saldo antes del vencimiento. Desactivarla a mano en el panel de RC y revisar la tarea',
-        'escalation (rc_autorenew_on) del board. El sistema no llama a ningún endpoint de RC para cambiarla.',
-        '',
-        `Pedido: ${order.id}`,
-        `Pedido RC: ${rcOrderId}`,
-        `Plan: ${order.sku}`,
-        `Cantidad: ${order.quantity}`,
-        `Plazo: ${order.termMonths ?? '-'} meses`,
-        'Código: rc_autorenew_on',
-      ]),
+      this.financeEmail(
+        'rc_autorenew_on',
+        `[RC] Renovación automática ACTIVA en el proveedor reseller: ${order.id}`,
+        [
+          'El proveedor reseller informó la renovación automática ACTIVADA para un pedido que creamos con auto-renew=false.',
+          'El proveedor reseller debitaría el saldo antes del vencimiento. Desactivarla a mano en el panel del proveedor y revisar la tarea',
+          'escalation (rc_autorenew_on) del board. El sistema no llama a ningún endpoint del proveedor reseller para cambiarla.',
+          '',
+          `Pedido: ${order.id}`,
+          `Pedido en el proveedor reseller: ${rcOrderId}`,
+          `Plan: ${order.sku}`,
+          `Cantidad: ${order.quantity}`,
+          `Plazo: ${order.termMonths ?? '-'} meses`,
+          'Código: rc_autorenew_on',
+        ],
+      ),
       this.webhook(
         'rc.order.autorenew_on',
         this.payload('rc.order.autorenew_on', snap, { order, gate }, null, null),
@@ -263,8 +274,8 @@ export class RcAlerts {
           : '[RC] Topes de compra automática modificados',
         [
           reverted
-            ? 'Un aumento temporal de los topes de compra en proveedor reseller venció; rigen otra vez los permanentes.'
-            : 'Se modificaron los topes de compra automática en proveedor reseller (definidos en USD).',
+            ? 'Un aumento temporal de los topes de compra en el proveedor reseller venció; rigen otra vez los permanentes.'
+            : 'Se modificaron los topes de compra automática en el proveedor reseller (definidos en USD).',
           '',
           `Tope por pedido: USD ${limits.old.max_order_usd} → USD ${limits.new.max_order_usd}`,
           `Tope por día: USD ${limits.old.max_day_usd} → USD ${limits.new.max_day_usd}${until(limits.new.effective_until)}`,
@@ -290,7 +301,7 @@ export class RcAlerts {
         'rc_fx_rate_changed',
         `[RC] Tipo de cambio ${fx.pair} actualizado: ${fx.old_rate} → ${fx.rate}`,
         [
-          `Se actualizó el tipo de cambio ${fx.pair} usado para convertir los topes (USD) a la moneda de la cuenta RC.`,
+          `Se actualizó el tipo de cambio ${fx.pair} usado para convertir los topes (USD) a la moneda de la cuenta del proveedor reseller.`,
           '',
           `Tipo de cambio: ${fx.old_rate ?? '-'} → ${fx.rate} (${fx.change_pct ?? '-'} %)${fx.forced ? ' — FORZADO (fuera de ±10 %)' : ''}`,
           `Fuente: ${fx.source_url ?? '-'}`,

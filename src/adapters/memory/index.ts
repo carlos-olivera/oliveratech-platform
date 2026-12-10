@@ -60,12 +60,7 @@ import type {
   RcReservation,
   ReservationStatus,
 } from '../../domain/rc-balance.js';
-import {
-  type RcAdminAuditEntry,
-  type RcFxRateRow,
-  type RcLimitsRow,
-  SEED_FX,
-} from '../../domain/rc-limits.js';
+import { type RcAdminAuditEntry, type RcFxRateRow, type RcLimitsRow } from '../../domain/rc-limits.js';
 import { boliviaDay } from '../../domain/time.js';
 import type { RcBalanceRepo, Repos, TransactionRunner } from '../../ports/repositories.js';
 import { contentTokens, cosine } from '../embeddings/index.js';
@@ -301,8 +296,7 @@ export interface MemoryRepos extends Repos {
   snapshot(): Record<string, unknown>;
 }
 
-/** `seedAt`: time of the seeded FX rate row (migration 009 equivalent); defaults to the real clock. */
-export function createMemoryRepos(opts: { seedAt?: Date } = {}): MemoryRepos {
+export function createMemoryRepos(): MemoryRepos {
   const leads = new Table<Lead>();
   const consents = new Table<Consent>();
   const threads = new Table<Thread>();
@@ -1500,53 +1494,22 @@ export function createMemoryRepos(opts: { seedAt?: Date } = {}): MemoryRepos {
       listForSubscription: async (id) => reminders.all().filter((r) => r.subscriptionId === id),
       deleteForSubscription: async (id) => reminders.deleteWhere((r) => r.subscriptionId === id),
     },
-    rc: createMemoryRcRepo((id) => orders.get(id), opts.seedAt ?? new Date()),
+    rc: createMemoryRcRepo((id) => orders.get(id)),
   };
 }
 
-/** In-memory RC balance repository (same semantics as the Postgres adapter, without row locks). */
-function createMemoryRcRepo(getOrder: (id: string) => Order | null, seedAt: Date): RcBalanceRepo {
+/**
+ * In-memory reseller provider balance repository (same semantics as the Postgres adapter, without row locks).
+ */
+function createMemoryRcRepo(getOrder: (id: string) => Order | null): RcBalanceRepo {
   const gates = new Table<RcOrderGate>();
   const reservations = new Table<RcReservation>();
   const alerts = new Map<string, Date>();
   const entries: RcLedgerEntry[] = [];
-  // Caps/FX (migration 009): same seed as the migration — the BCB rate of 2026-12-10 with its audit row.
-  const audit: RcAdminAuditEntry[] = [
-    {
-      id: SEED_FX.auditId,
-      requestId: SEED_FX.requestId,
-      kind: 'fx_rate',
-      oldValue: null,
-      newValue: {
-        pair: SEED_FX.pair,
-        rate: SEED_FX.rate,
-        source: 'Banco Central de Bolivia',
-        source_url: SEED_FX.sourceUrl,
-        rate_date: SEED_FX.rateDate,
-      },
-      forced: false,
-      effectiveUntil: null,
-      requestedBy: 'seed',
-      reason: 'initial BCB rate',
-      actor: 'migration',
-      requestHash: null,
-      createdAt: new Date(seedAt),
-    },
-  ];
+  // Caps/FX (migration 009): no seeded rate (the env fallback applies until a rate is stored).
+  const audit: RcAdminAuditEntry[] = [];
   let limits: RcLimitsRow | null = null;
-  const fx = new Map<string, RcFxRateRow>([
-    [
-      SEED_FX.pair,
-      {
-        pair: SEED_FX.pair,
-        rateMicros: SEED_FX.rateMicros,
-        sourceUrl: SEED_FX.sourceUrl,
-        rateDate: SEED_FX.rateDate,
-        updatedAt: new Date(seedAt),
-        auditId: SEED_FX.auditId,
-      },
-    ],
-  ]);
+  const fx = new Map<string, RcFxRateRow>();
   const t = (d: Date | null) => d?.getTime() ?? Number.POSITIVE_INFINITY;
   const isLive = (r: RcReservation, at: Date) =>
     r.status === 'active' && (r.expiresAt === null || r.expiresAt.getTime() > at.getTime());
@@ -1655,7 +1618,7 @@ function createMemoryRcRepo(getOrder: (id: string) => Order | null, seedAt: Date
     },
     appendLedger: async (e, at) => {
       if (!Number.isSafeInteger(e.amountMinor))
-        throw new DomainError('invalid_input', 'RC ledger amount must be integer');
+        throw new DomainError('invalid_input', 'Reseller provider ledger amount must be integer');
       if (
         (e.kind === 'rc_order_attempt' || e.kind === 'rc_debit') &&
         entries.some((x) => x.kind === e.kind && x.orderId === e.orderId)

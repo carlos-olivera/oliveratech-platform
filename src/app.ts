@@ -76,14 +76,15 @@ export interface App {
 }
 
 /**
- * reseller provider settings from validated config. Without credentials (non-production only — production
+ * Reseller provider settings from validated config. Without credentials (non-production only — production
  * config requires them) the in-memory fake client is used, with a warning: nothing is ever bought.
  */
 export function buildRcSettings(config: Config, logger: Logger, now: () => Date): RcSettings {
   let client: ResellerProviderClient;
   if (config.OT_RC_AUTH_USERID && config.OT_RC_API_KEY) {
-    // RC calls (and only those) go through the forward proxy with the fixed egress IP. Production without it
-    // boots, but every RC call fails closed (rc_proxy_not_configured) and raises an alert.
+    // Reseller provider calls (and only those) go through the forward proxy with the fixed egress IP.
+    // Production without it boots, but every reseller provider call fails closed (rc_proxy_not_configured)
+    // and raises an alert.
     const requireProxy = config.NODE_ENV === 'production';
     client = new HttpResellerProviderClient({
       baseUrl: config.OT_RC_API_BASE_URL,
@@ -103,7 +104,9 @@ export function buildRcSettings(config: Config, logger: Logger, now: () => Date)
         { errorCode: 'rc_proxy_not_configured' },
       );
   } else {
-    logger.warn('OT_RC_ENABLED without reseller provider credentials: using the fake client (development only)');
+    logger.warn(
+      'OT_RC_ENABLED without reseller provider credentials: using the fake client (development only)',
+    );
     client = new FakeResellerProviderClient(0);
   }
   const costTable = config.OT_RC_COST_TABLE_JSON ?? {};
@@ -122,8 +125,7 @@ export function buildRcSettings(config: Config, logger: Logger, now: () => Date)
     maxDayUsdMinor: amountToMinor(config.OT_RC_MAX_DAY_USD),
     ceilingOrderUsdMinor: amountToMinor(config.OT_RC_LIMITS_CEILING_ORDER_USD),
     ceilingDayUsdMinor: amountToMinor(config.OT_RC_LIMITS_CEILING_DAY_USD),
-    lowBalanceMinor:
-      config.OT_RC_LOW_BALANCE !== undefined ? amountToMinor(Number(config.OT_RC_LOW_BALANCE)) : null,
+    lowBalanceMinor: amountToMinor(Number(config.OT_RC_LOW_BALANCE)),
     lowBalanceAlertIntervalMs: 12 * 3_600_000,
     fx: {
       fallbackRateMicros: rate(config.OT_RC_FX_USD_BOB_FALLBACK),

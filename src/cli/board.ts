@@ -41,10 +41,10 @@ import { parseCreateAgentArgs } from './create-agent-args.js';
  *   pnpm board customer-contact-remove <contactId>
  *   pnpm board subscription-apply-order <orderId>           # after reviewing a payment held for review
  *   pnpm board subscription-activate <subscriptionId> [--vendor-ref <reseller provider order id>]
- *   pnpm board subscription-cancel <subscriptionId>          # AFTER cancelling it at reseller provider (no vendor call)
+ *   pnpm board subscription-cancel <subscriptionId>          # AFTER cancelling it at the reseller provider (no vendor call)
  *
  * Erasure of a customer (request from Mi cuenta / web agent, or erase-subject directly) is a human case:
- *   1. cancel the service at reseller provider (vendor order refs are on the erasure board task),
+ *   1. cancel the service at the reseller provider (vendor order refs are on the erasure board task),
  *   2. pnpm board subscription-cancel <subscriptionId> for each subscription,
  *   3. pnpm board erase-subject <leadId>. While any subscription is not cancelled it returns
  *      { deferred: true, reason: 'vendor_subscription_active', caseId, … } and erases nothing.
@@ -79,7 +79,7 @@ Commands: approve-draft, reject-draft, list-drafts, list-tasks, resolve-task, re
           invoice-jobs, invoice-run, invoice-retry, invoice-resend, invoice-void, invoice-void-confirm,
           invoice-reissue, invoice-request-late, invoice-add-users, invoice-inbound, invoice-accept-inbound,
           invoice-nit-exception, invoice-health, invoice-smoke-test, invoice-smoke-status
-Erasure of a customer: cancel at reseller provider first, then subscription-cancel each subscription, then
+Erasure of a customer: cancel at the reseller provider first, then subscription-cancel each subscription, then
           erase-subject (it defers and opens/reuses the erasure case while any subscription is not cancelled).
 Roles for create-agent: attention, web_attention (ElevenLabs web agent), sales, support, marketing,
           finance_supervisor, ceo, qa, channel_gateway`;

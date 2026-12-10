@@ -1,7 +1,8 @@
 -- 009_rc_limits.sql — ADDITIVE ONLY (depends on 008; 007 is reserved by another branch). DB-backed,
--- audited reseller provider purchase caps (USD, business policy) and the USD→account-currency FX rate used to
--- convert them (docs/reseller-provider-balance.md §13). Re-runnable (IF NOT EXISTS / DROP … IF EXISTS /
--- CREATE OR REPLACE / ON CONFLICT DO NOTHING). Without a `rc_limits` row the env defaults apply.
+-- audited reseller provider purchase caps (USD, business policy) and the USD→account-currency FX rate used
+-- to convert them (docs/reseller-provider-balance.md §13). Re-runnable (IF NOT EXISTS / DROP … IF EXISTS /
+-- CREATE OR REPLACE). Without a `rc_limits` row the env defaults apply; without a `rc_fx_rate` row the env
+-- fallback rate (OT_RC_FX_USD_BOB_FALLBACK) applies.
 
 -- ---------------------------------------------------------------- append-only audit (caps and FX)
 -- One row per real change (dry runs are never stored). `request_id` is the idempotency key: the same
@@ -12,7 +13,7 @@ CREATE TABLE IF NOT EXISTS rc_admin_audit (
   seq              bigint GENERATED ALWAYS AS IDENTITY UNIQUE,
   request_id       text NOT NULL UNIQUE CHECK (char_length(request_id) BETWEEN 1 AND 100),
   kind             text NOT NULL CHECK (kind IN ('limits','fx_rate','limits_revert_expired')),
-  -- Caps: {"currency":"USD","max_order_usd":"100.00",…}; FX: {"pair":"USD/BOB","rate":"10.00",…}.
+  -- Caps: {"currency":"USD","max_order_usd":"<amount>",…}; FX: {"pair":"USD/BOB","rate":"<rate>",…}.
   old_value        jsonb,
   new_value        jsonb NOT NULL,
   forced           boolean NOT NULL DEFAULT false,
@@ -66,15 +67,3 @@ CREATE TABLE IF NOT EXISTS rc_fx_rate (
   updated_at  timestamptz NOT NULL,
   audit_id    text NOT NULL REFERENCES rc_admin_audit(id)
 );
-
--- ---------------------------------------------------------------- seed: official BCB rate of 2026-12-10
--- Banco Central de Bolivia: Bs 10.00 per USD. Used only when the account currency is BOB; idempotent.
-INSERT INTO rc_admin_audit (id, request_id, kind, old_value, new_value, forced, effective_until, requested_by,
-                            reason, actor, request_hash, created_at)
-VALUES ('rcadm_seed_fx_usd_bob', 'seed:fx_rate:USD/BOB:2026-12-10', 'fx_rate', NULL,
-        '{"pair":"USD/BOB","rate":"10.00","source":"Banco Central de Bolivia","source_url":"https://www.bcb.gob.bo/","rate_date":"2026-12-10"}'::jsonb,
-        false, NULL, 'seed', 'initial BCB rate', 'migration', NULL, now())
-ON CONFLICT DO NOTHING;
-INSERT INTO rc_fx_rate (pair, rate, source_url, rate_date, updated_at, audit_id)
-VALUES ('USD/BOB', 10.000000, 'https://www.bcb.gob.bo/', DATE '2026-12-10', now(), 'rcadm_seed_fx_usd_bob')
-ON CONFLICT DO NOTHING;

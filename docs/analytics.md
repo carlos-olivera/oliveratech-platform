@@ -49,16 +49,16 @@ Guarantees:
 
 ## 2. Configuration
 
-| Variable                          | Default                                | Notes                                                                                                                               |
-| --------------------------------- | -------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| `POSTHOG_API_KEY`                 | —                                      | project API key `phc_…`. Set **together** with `POSTHOG_HOST`; only one of the two = boot error                                     |
-| `POSTHOG_HOST`                    | —                                      | https only, e.g. `https://eu.i.posthog.com`                                                                                         |
-| `ANALYTICS_PSEUDONYM_KEY`         | —                                      | secret, ≥ 32 chars, HMAC key for pseudonymous ids. If PostHog is configured without it, analytics stays **off** (1 warning at boot) |
-| `ANALYTICS_SWEEP_SECONDS`         | `300`                                  | abandonment sweep interval (30–86400); the sweep runs only while analytics is enabled                                               |
-| `ANALYTICS_RELAY_ENABLED`         | `true`                                 | landing relay (§6); active only when `POSTHOG_API_KEY` + `POSTHOG_HOST` are set (does **not** need the pseudonym key)               |
-| `ANALYTICS_RELAY_ORIGINS`         | the public site's apex + `www` origins | exact bare https origins allowed to call the relay (no pattern, independent of `WEB_ALLOWED_ORIGINS`)                               |
-| `ANALYTICS_RELAY_RATE_PER_MINUTE` | `120`                                  | per client IP (1–10000); the IP is an in-memory limiter key only                                                                    |
-| `ANALYTICS_RELAY_MAX_BODY_BYTES`  | `4096`                                 | request body cap (256–65536); larger = 413                                                                                          |
+| Variable                          | Default                               | Notes                                                                                                                               |
+| --------------------------------- | ------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `POSTHOG_API_KEY`                 | —                                     | project API key `phc_…`. Set **together** with `POSTHOG_HOST`; only one of the two = boot error                                     |
+| `POSTHOG_HOST`                    | —                                     | https only, e.g. `https://eu.i.posthog.com`                                                                                         |
+| `ANALYTICS_PSEUDONYM_KEY`         | —                                     | secret, ≥ 32 chars, HMAC key for pseudonymous ids. If PostHog is configured without it, analytics stays **off** (1 warning at boot) |
+| `ANALYTICS_SWEEP_SECONDS`         | `300`                                 | abandonment sweep interval (30–86400); the sweep runs only while analytics is enabled                                               |
+| `ANALYTICS_RELAY_ENABLED`         | `true`                                | landing relay (§6); active only when `POSTHOG_API_KEY` + `POSTHOG_HOST` are set (does **not** need the pseudonym key)               |
+| `ANALYTICS_RELAY_ORIGINS`         | required in production (relay active) | exact bare https origins allowed to call the relay (no pattern, independent of `WEB_ALLOWED_ORIGINS`)                               |
+| `ANALYTICS_RELAY_RATE_PER_MINUTE` | `120`                                 | per client IP (1–10000); the IP is an in-memory limiter key only                                                                    |
+| `ANALYTICS_RELAY_MAX_BODY_BYTES`  | `4096`                                | request body cap (256–65536); larger = 413                                                                                          |
 
 **Disable:** unset `POSTHOG_API_KEY` and `POSTHOG_HOST` (empty values count as unset). The platform then
 uses the no-op sink: no network, no errors. Conversation insights, the KB-gap list and all MCP metrics

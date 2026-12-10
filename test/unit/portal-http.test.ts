@@ -283,7 +283,7 @@ describe('Mi cuenta over HTTP', () => {
     const r = await b.post('/cuenta/agente', { csrf: csrfOf(dash.body) });
     expect(r.res.status).toBe(303);
     const url = new URL(r.res.headers.get('location')!);
-    expect(url.origin).toBe('https://www.oliveratech.com');
+    expect(url.origin).toBe('https://www.example.com');
     expect([...url.searchParams.keys()]).toEqual(['h']);
     expect(url.searchParams.get('h')).toMatch(/^[A-Za-z0-9_-]{43}$/);
     expect(r.res.headers.get('referrer-policy')).toBe('same-origin');
@@ -392,7 +392,7 @@ describe('Mi cuenta over HTTP', () => {
     expect(fromPortal.status).toBe(302);
     expect(fromPortal.headers.get('location')).toBe('/cuenta');
     expect(fromPortal.headers.get('cache-control')).toBe('no-store');
-    const fromApi = await rawGet(base, '/', { host: 'api.oliveratech.com' });
+    const fromApi = await rawGet(base, '/', { host: 'api.example.com' });
     expect(fromApi.status).toBe(404);
     expect(JSON.parse(fromApi.body)).toEqual({ error: 'not_found' });
     const implicit = await rawGet(base, '/');
