@@ -58,7 +58,7 @@ const jsonRes = (status: number, body: unknown) =>
 /** Shape of the real `reseller-balance.json` answer (confirmed by a live read-only call); fictitious figures. */
 const BOB_BALANCE = {
   sellingcurrencysymbol: 'BOB',
-  sellingcurrencybalance: 9.46,
+  sellingcurrencybalance: 123.45,
   sellingcurrencylockedbalance: 0.0,
 };
 
@@ -80,10 +80,10 @@ describe('ResellerClub HTTP client (fake fetch; never the real API)', () => {
     expect(rcDecimalToMinorFloor('-12.6')).toBe(-1260);
     expect(rcDecimalToMinorFloor('1e5')).toBeNull();
     expect(rcDecimalToMinorFloor(null)).toBeNull();
-    expect(rcDecimalToMicros(9.46)).toBe(9_460_000n);
+    expect(rcDecimalToMicros(123.45)).toBe(123_450_000n);
     expect(rcDecimalToMicros('0.000001')).toBe(1n);
     // The real shape: available = balance − locked, in the reported currency.
-    expect(parseRcBalance(BOB_BALANCE)).toEqual({ availableMinor: 946, currency: 'BOB' });
+    expect(parseRcBalance(BOB_BALANCE)).toEqual({ availableMinor: 12345, currency: 'BOB' });
     expect(
       parseRcBalance({
         ...BOB_BALANCE,
@@ -95,7 +95,7 @@ describe('ResellerClub HTTP client (fake fetch; never the real API)', () => {
       parseRcBalance({ ...BOB_BALANCE, sellingcurrencybalance: '1.999999', sellingcurrencylockedbalance: 0 }),
     ).toEqual({ availableMinor: 199, currency: 'BOB' });
     // More locked than the balance: clamped at 0, never negative.
-    expect(parseRcBalance({ ...BOB_BALANCE, sellingcurrencylockedbalance: 20 })).toEqual({
+    expect(parseRcBalance({ ...BOB_BALANCE, sellingcurrencylockedbalance: 500 })).toEqual({
       availableMinor: 0,
       currency: 'BOB',
     });
@@ -149,7 +149,7 @@ describe('ResellerClub HTTP client (fake fetch; never the real API)', () => {
   it('balance: GET with auth-userid, api-key and reseller-id; currency reported; logs carry no URL or credentials', async () => {
     const { lines, logger } = recordingLogger();
     const ok = fakeFetch([() => jsonRes(200, BOB_BALANCE)]);
-    expect(await client(ok.impl, logger).getBalance()).toEqual({ availableMinor: 946, currency: 'BOB' });
+    expect(await client(ok.impl, logger).getBalance()).toEqual({ availableMinor: 12345, currency: 'BOB' });
     const u = new URL(ok.calls[0]?.url as string);
     expect(`${u.origin}${u.pathname}`).toBe('https://rc-proxy.example.bo/api/billing/reseller-balance.json');
     expect(u.searchParams.get('auth-userid')).toBe(RC_USER);

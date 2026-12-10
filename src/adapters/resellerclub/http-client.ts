@@ -22,7 +22,7 @@ import {
  * reason code only.
  *
  * The balance shape was confirmed by a live read-only call (docs/resellerclub-balance.md §10):
- * `{"sellingcurrencysymbol":"BOB","sellingcurrencybalance":9.46,"sellingcurrencylockedbalance":0.0}`.
+ * `{"sellingcurrencysymbol":"BOB","sellingcurrencybalance":123.45,"sellingcurrencylockedbalance":0.0}`.
  * Anything unexpected fails closed.
  */
 export interface HttpResellerClubOptions {
