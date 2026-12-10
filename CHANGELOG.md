@@ -50,6 +50,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   with our Message-ID and a Resend idempotency key, `SKIP LOCKED` leases and backoff; SLA counted in the
   provider's business hours (`INVOICE_PROVIDER_BUSINESS_HOURS`, `_TIMEZONE`, `_HOLIDAYS`, `_SLA_MINUTES`) with one
   `provider_sla_exceeded` task and no automatic resend; `needs_review` with reason-coded `invoice_due` tasks.
+- Trigger at confirmed payment, not activation: `enqueueInvoiceInTx` (used inside the payment transaction) and
+  `services.invoicing.enqueueInvoice(orderId)` (entry point for other flows, e.g. the wholesaler-balance flow) —
+  one code path, idempotent (`enqueued | already_enqueued | human_task | already_invoiced | no_paid_charge`),
+  verified paid charge required, independent of fulfillment; held/late payments are invoiced too.
 - `InvoiceInboundService` and `POST /webhooks/email/resend`: Svix signature (±5 min, replay-safe, async), Resend
   Inbound fetch with an SSRF-guarded, size-capped attachment download, sender allow-list plus DMARC or aligned DKIM,
   matching

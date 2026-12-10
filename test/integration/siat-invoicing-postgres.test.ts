@@ -130,6 +130,16 @@ describe.skipIf(!DATABASE_URL)('SIAT invoicing on Postgres (integration)', () =>
     const charge = (await h.repos.charges.getByQuote(r.quoteId))!;
     const [job] = await h.repos.invoiceJobs.listForCharge(charge.id);
     expect(job).toMatchObject({ seq: 0, status: 'sent_to_provider', idempotencyKey: charge.id });
+    // The entry point for other flows (wholesaler balance) is idempotent, also concurrently.
+    const again = await Promise.all([
+      h.services.invoicing.enqueueInvoice(r.orderId),
+      h.services.invoicing.enqueueInvoice(r.orderId),
+    ]);
+    expect(again.map((x) => [x.status, x.jobId])).toEqual([
+      ['already_enqueued', job!.id],
+      ['already_enqueued', job!.id],
+    ]);
+    expect(await h.repos.invoiceJobs.listForCharge(charge.id)).toHaveLength(1);
     expect(await h.repos.invoiceJobs.getByReference(job!.providerReference!)).toMatchObject({ id: job!.id });
     expect(
       (await h.repos.invoiceJobs.findByMessageIds([job!.requestMessageId!.toUpperCase()])).map((j) => j.id),
