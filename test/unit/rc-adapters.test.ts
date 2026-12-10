@@ -386,7 +386,7 @@ describe('RC configuration', () => {
 
 describe('POST /admin/rc/release-pending', () => {
   async function start(o: { rc?: boolean; release?: HttpOptions['rcRelease'] } = {}) {
-    const h = await createHarness(o.rc === false ? {} : { rc: { balanceUsdMinor: 0 } });
+    const h = await createHarness(o.rc === false ? {} : { rc: { balanceMinor: 0 } });
     const server = createHttpServer({
       services: h.services,
       executor: h.executor,

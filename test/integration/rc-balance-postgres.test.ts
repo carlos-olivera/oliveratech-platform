@@ -75,7 +75,7 @@ describe.skipIf(!DATABASE_URL)('reseller provider balance gate on Postgres (inte
       product_type: 'workspace',
       sku: 'ws-starter',
       quantity: 2,
-      term_months: 1,
+      term_months: 12,
       facts: { domain: 'example-customer.test' },
     });
     if (!q.ok) throw new Error(JSON.stringify(q.error));

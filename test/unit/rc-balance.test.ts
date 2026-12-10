@@ -2,11 +2,12 @@ import { describe, expect, it } from 'vitest';
 import { pendingBalanceNoticeEs } from '../../src/domain/customer-copy.js';
 import { quotePage } from '../../src/http/portal-views.js';
 import {
-  checkUsdCaps,
-  defaultLowBalanceUsdMinor,
-  quoteUsdEquivalentMinor,
+  amountToMinor,
+  checkCaps,
+  costPerSeatMonth,
+  defaultLowBalanceMinor,
+  quoteAccountEquivalentMinor,
   requiredWithMargin,
-  usdToMinor,
   wholesaleCost,
 } from '../../src/domain/rc-balance.js';
 import {
@@ -18,9 +19,11 @@ import {
 } from '../helpers/harness.js';
 
 /**
- * reseller provider balance gate (docs/reseller-provider-balance.md). Fixture figures: ws-starter costs USD 1.00 per
- * seat-month, ws-standard USD 2.00; margin 5 %; caps USD 150 per order / USD 250 per day; low-balance
- * threshold USD 48. The harness clock starts Tuesday 2026-03-10 08:00 in La Paz (open).
+ * reseller provider balance gate (docs/reseller-provider-balance.md). The RC account currency is BOB. Fixture figures
+ * (fictitious): ws-starter costs Bs 1.00 per seat-month, ws-standard Bs 2.00; margin 5 %; workspace is sold
+ * for 12 months only, so the default quote (ws-starter × 2 × 12) costs Bs 24.00 and requires Bs 25.20; caps
+ * USD 15 per order / USD 25 per day = Bs 150.00 / Bs 250.00 at the seeded rate 10.00; low-balance threshold
+ * Bs 48. The harness clock starts Tuesday 2026-03-10 08:00 in La Paz (open).
  */
 
 const NOTICE_HOURS =
@@ -46,7 +49,7 @@ async function newQuote(
     product_type: 'workspace',
     sku: o.sku ?? 'ws-starter',
     quantity: o.quantity ?? 2,
-    term_months: o.termMonths ?? 1,
+    term_months: o.termMonths ?? 12,
     facts: { domain: 'example-customer.test' },
   });
   if (!q.ok) throw new Error(JSON.stringify(q.error));
@@ -96,51 +99,74 @@ const tags = (h: Harness, tag: string) => h.email.sent.filter((m) => m.tag === t
 const events = (h: Harness, event: string) => (h.financeWebhook?.sent ?? []).filter((d) => d.event === event);
 
 describe('RC gate: pure rules', () => {
-  it('margin math rounds up to the cent', () => {
+  it('margin math rounds up to the centavo', () => {
     expect(requiredWithMargin(200, 5)).toBe(210);
     expect(requiredWithMargin(199, 5)).toBe(209); // 208.95 → 209
     expect(requiredWithMargin(1000, 2.5)).toBe(1025);
     expect(requiredWithMargin(1234, 0)).toBe(1234);
-    expect(usdToMinor(150)).toBe(15_000);
-    expect(usdToMinor(12.5)).toBe(1250);
+    expect(amountToMinor(300)).toBe(30_000);
+    expect(amountToMinor(12.5)).toBe(1250);
   });
 
-  it('cost from the cost table (seat × month), else the quote USD equivalent (fallback_quote)', () => {
-    const table = { 'ws-starter': 100 };
-    expect(wholesaleCost(table, { sku: 'ws-starter', quantity: 3, termMonths: 12 }, 9999)).toEqual({
-      costUsdMinor: 3600,
+  it('cost table: a number for every operation, or { new, renewal }; else the quote amount (fallback_quote)', () => {
+    const table = { 'ws-starter': 100, 'ws-plus': { new: 900, renewal: 800 } };
+    const o = { sku: 'ws-starter', quantity: 3, termMonths: 12, operation: 'new' as const };
+    expect(wholesaleCost(table, o, 9999)).toEqual({ costMinor: 3600, costSource: 'cost_table' });
+    expect(wholesaleCost(table, { ...o, operation: 'renewal' }, 9999)).toEqual({
+      costMinor: 3600,
       costSource: 'cost_table',
     });
-    expect(wholesaleCost(table, { sku: 'ws-standard', quantity: 3, termMonths: 12 }, 7992)).toEqual({
-      costUsdMinor: 7992,
+    expect(wholesaleCost(table, { ...o, sku: 'ws-plus' }, null)).toEqual({ costMinor: 32_400, costSource: 'cost_table' });
+    expect(wholesaleCost(table, { ...o, sku: 'ws-plus', operation: 'renewal' }, null)).toEqual({
+      costMinor: 28_800,
+      costSource: 'cost_table',
+    });
+    expect(costPerSeatMonth({ new: 5, renewal: 4 }, 'renewal')).toBe(4);
+    expect(wholesaleCost(table, { ...o, sku: 'ws-standard' }, 7992)).toEqual({
+      costMinor: 7992,
       costSource: 'fallback_quote',
     });
-    expect(wholesaleCost(table, { sku: 'ws-standard', quantity: 1, termMonths: 1 }, null)).toBeNull();
-    const base = { amountMinor: 1600, currency: 'BOB', billableUnits: 2 };
-    expect(quoteUsdEquivalentMinor({ ...base, listCurrency: 'USD', listUnitPriceMinor: 111, fx: null })).toBe(
-      222,
-    );
-    // BOB list price: charged amount converted back at the table rate (no buffer), rounded up.
+    expect(wholesaleCost(table, { ...o, sku: 'ws-standard' }, null)).toBeNull();
+  });
+
+  it('fallback: the quote amount in the account currency (exact integer conversion)', () => {
+    const rate = 12_050_000n;
+    const base = { amountMinor: 1600, currency: 'BOB', billableUnits: 2, listCurrency: 'USD', listUnitPriceMinor: 111, fx: null };
+    // Charged in BOB (the account currency): the charged amount as is.
+    expect(quoteAccountEquivalentMinor(base, 'BOB', rate)).toBe(1600);
+    // Charged in USD: × 10.00, rounded up (222 × 10.00 = 2675.1 → 2676).
+    expect(quoteAccountEquivalentMinor({ ...base, currency: 'USD', amountMinor: 222 }, 'BOB', rate)).toBe(2676);
+    // USD account: the old rule (USD list total, or BOB charged amount converted back at the table rate).
+    expect(quoteAccountEquivalentMinor(base, 'USD', 1_000_000n)).toBe(222);
     expect(
-      quoteUsdEquivalentMinor({
-        ...base,
-        listCurrency: 'BOB',
-        listUnitPriceMinor: 800,
-        fx: { from: 'USD', to: 'BOB', rateMicros: '7000000', bufferBps: 250 },
-      }),
+      quoteAccountEquivalentMinor(
+        {
+          ...base,
+          listCurrency: 'BOB',
+          listUnitPriceMinor: 800,
+          fx: { from: 'USD', to: 'BOB', rateMicros: '7000000', bufferBps: 250 },
+        },
+        'USD',
+        1_000_000n,
+      ),
     ).toBe(229);
     expect(
-      quoteUsdEquivalentMinor({ ...base, listCurrency: 'EUR', listUnitPriceMinor: 800, fx: null }),
+      quoteAccountEquivalentMinor({ ...base, listCurrency: 'BOB', listUnitPriceMinor: 800, currency: 'EUR' }, 'BOB', rate),
+    ).toBe(1600);
+    expect(
+      quoteAccountEquivalentMinor({ ...base, listCurrency: 'EUR', currency: 'GBP' }, 'BOB', rate),
     ).toBeNull();
   });
 
-  it('caps per order and per day; low-balance default', () => {
-    const caps = { maxOrderUsdMinor: 15_000, maxDayUsdMinor: 25_000 };
-    expect(checkUsdCaps(15_000, 0, caps)).toEqual({ ok: true });
-    expect(checkUsdCaps(15_001, 0, caps)).toEqual({ ok: false, reason: 'rc_order_usd_cap_exceeded' });
-    expect(checkUsdCaps(12_600, 12_600, caps)).toEqual({ ok: false, reason: 'rc_day_usd_cap_exceeded' });
-    expect(defaultLowBalanceUsdMinor({ 'ws-standard': 600 })).toBe(14_400);
-    expect(defaultLowBalanceUsdMinor({})).toBe(10_000);
+  it('caps per order and per day (account currency); low-balance default', () => {
+    const caps = { maxOrderMinor: 361_500, maxDayMinor: 1_205_000 };
+    expect(checkCaps(361_500, 0, caps)).toEqual({ ok: true });
+    expect(checkCaps(361_501, 0, caps)).toEqual({ ok: false, reason: 'rc_order_usd_cap_exceeded' });
+    expect(checkCaps(100_000, 905_001, caps)).toEqual({ ok: false, reason: 'rc_day_usd_cap_exceeded' });
+    expect(defaultLowBalanceMinor({ 'ws-standard': 600 }, 12_050_000n)).toBe(14_400);
+    expect(defaultLowBalanceMinor({ 'ws-standard': { new: 600, renewal: 500 } }, 12_050_000n)).toBe(14_400);
+    // No ws-standard entry: USD 100 at the rate (Bs 1205.00).
+    expect(defaultLowBalanceMinor({}, 12_050_000n)).toBe(120_500);
   });
 
   it('pending-balance notice: exact text, ETA phrase depends on business hours', () => {
@@ -175,12 +201,12 @@ describe('RC gate disabled (OT_RC_ENABLED=false): previous behaviour', () => {
 
 describe('RC gate: fits path (reservation → automatic activation)', () => {
   it('reserves at quote, pins at payment, buys once at RC, consumes the reservation and writes the ledger', async () => {
-    const h = await createHarness({ rc: { balanceUsdMinor: 100_00 } });
+    const h = await createHarness({ rc: { balanceMinor: 100_00 } });
     const q = await newQuote(h);
     expect(q.data.fulfillment_mode).toBe('reserved');
     expect(q.data.activation_notice).toBeNull();
     let r = await h.repos.rc.getReservation(q.orderId);
-    expect(r).toMatchObject({ amountUsdMinor: 210, status: 'active' });
+    expect(r).toMatchObject({ amountMinor: 2520, status: 'active' });
     const quote = await h.repos.quotes.get(q.quoteId);
     expect(r?.expiresAt).toEqual(quote?.validUntil);
 
@@ -200,12 +226,12 @@ describe('RC gate: fits path (reservation → automatic activation)', () => {
         orderId: q.orderId,
         domain: 'example-customer.test',
         seats: 2,
-        months: 1,
+        months: 12,
         planId: 'plan-fx-1',
         customerId: TEST_RC_CUSTOMER_ID,
       },
     ]);
-    expect(h.rcClient?.balance).toBe(9800);
+    expect(h.rcClient?.balance).toBe(7600);
     expect((await h.repos.rc.getReservation(q.orderId))?.status).toBe('consumed');
     const gate = await h.repos.rc.getGate(q.orderId);
     expect(gate?.paidAt).not.toBeNull();
@@ -219,12 +245,14 @@ describe('RC gate: fits path (reservation → automatic activation)', () => {
     ]);
     const debit = ledger.find((e) => e.kind === 'rc_debit');
     expect(debit).toMatchObject({
-      amountUsdMinor: 200,
+      currency: 'BOB',
+      amountMinor: 2400,
       rcOrderId: 'rc-fake-1',
       detail: 'amount:rc_reported',
     });
-    expect(debit?.balanceBeforeUsdMinor).toBe(10_000);
-    expect(ledger.find((e) => e.kind === 'balance_snapshot')?.balanceAfterUsdMinor).toBe(9800);
+    expect(debit?.balanceBeforeMinor).toBe(10_000);
+    expect(ledger.find((e) => e.kind === 'balance_snapshot')?.balanceAfterMinor).toBe(7600);
+    expect(gate?.currency).toBe('BOB');
     // Invoice hook at payment confirmation, exactly once.
     expect(h.invoices.orderIds).toEqual([q.orderId]);
     // No finance alert on the happy path.
@@ -238,7 +266,7 @@ describe('RC gate: fits path (reservation → automatic activation)', () => {
   });
 
   it('re-checks the real balance before buying: no longer fits → awaiting_balance, no RC call', async () => {
-    const h = await createHarness({ rc: { balanceUsdMinor: 10_00 } });
+    const h = await createHarness({ rc: { balanceMinor: 100_00 } });
     const q = await newQuote(h);
     expect(q.data.fulfillment_mode).toBe('reserved');
     expect((await charge(h, q.quoteId)).ok).toBe(true);
@@ -254,7 +282,7 @@ describe('RC gate: fits path (reservation → automatic activation)', () => {
   });
 
   it('RC refuses the order → failed + provisioning_failure task, reservation released, rc_debit_failed', async () => {
-    const h = await createHarness({ rc: { balanceUsdMinor: 10_00 } });
+    const h = await createHarness({ rc: { balanceMinor: 100_00 } });
     if (h.rcClient) h.rcClient.failOrdersWith = 'rc_rejected';
     const q = await paidOrder(h);
     expect(await state(h, q.orderId)).toBe('failed');
@@ -270,17 +298,18 @@ describe('RC gate: fits path (reservation → automatic activation)', () => {
   });
 
   it('an order with an RC attempt already recorded is never bought again (held for humans)', async () => {
-    const h = await createHarness({ rc: { balanceUsdMinor: 10_00 } });
+    const h = await createHarness({ rc: { balanceMinor: 100_00 } });
     const q = await newQuote(h);
     await h.repos.rc.appendLedger(
       {
         id: 'rcl_manual_fixture',
         orderId: q.orderId,
         kind: 'rc_order_attempt',
-        amountUsdMinor: 210,
+        currency: 'BOB',
+        amountMinor: 2520,
         rcOrderId: null,
-        balanceBeforeUsdMinor: null,
-        balanceAfterUsdMinor: null,
+        balanceBeforeMinor: null,
+        balanceAfterMinor: null,
         detail: null,
         createdBy: 'test',
       },
@@ -298,10 +327,11 @@ describe('RC gate: fits path (reservation → automatic activation)', () => {
           id: 'rcl_manual_fixture_2',
           orderId: q.orderId,
           kind: 'rc_order_attempt',
-          amountUsdMinor: 1,
+          currency: 'BOB',
+          amountMinor: 1,
           rcOrderId: null,
-          balanceBeforeUsdMinor: null,
-          balanceAfterUsdMinor: null,
+          balanceBeforeMinor: null,
+          balanceAfterMinor: null,
           detail: null,
           createdBy: 'test',
         },
@@ -313,7 +343,7 @@ describe('RC gate: fits path (reservation → automatic activation)', () => {
 
 describe('RC gate: pending-balance path', () => {
   it('does not fit → pending_balance with the exact notice; no QR before the acceptance is recorded', async () => {
-    const h = await createHarness({ rc: { balanceUsdMinor: 100 } });
+    const h = await createHarness({ rc: { balanceMinor: 100 } });
     const q = await newQuote(h);
     expect(q.data.fulfillment_mode).toBe('pending_balance');
     expect(q.data.activation_notice).toBe(NOTICE_HOURS);
@@ -350,7 +380,7 @@ describe('RC gate: pending-balance path', () => {
   });
 
   it('outside business hours the ETA becomes "el próximo día hábil antes de las 10:00"', async () => {
-    const h = await createHarness({ rc: { balanceUsdMinor: 0 } });
+    const h = await createHarness({ rc: { balanceMinor: 0 } });
     h.clock.set('2026-03-15T15:00:00.000Z'); // Sunday 11:00 La Paz
     const q = await newQuote(h);
     expect(q.data.activation_notice).toBe(NOTICE_NEXT_DAY);
@@ -358,7 +388,7 @@ describe('RC gate: pending-balance path', () => {
   });
 
   it('unreadable RC balance at quote → pending_balance (fail closed), logged as rc_balance_unavailable', async () => {
-    const h = await createHarness({ rc: { balanceUsdMinor: 1_000_00 } });
+    const h = await createHarness({ rc: { balanceMinor: 1_000_00 } });
     if (h.rcClient) h.rcClient.unavailable = true;
     const q = await newQuote(h);
     expect(q.data.fulfillment_mode).toBe('pending_balance');
@@ -366,7 +396,7 @@ describe('RC gate: pending-balance path', () => {
   });
 
   it('paid → awaiting_balance at once; finance e-mail + signed webhook payload; invoice hook once; SLA set', async () => {
-    const h = await createHarness({ rc: { balanceUsdMinor: 50 } });
+    const h = await createHarness({ rc: { balanceMinor: 50 } });
     const q = await newQuote(h, { handle: 'cliente@example.com' });
     await acceptNotice(h, q.orderId, q.quoteId);
     expect((await charge(h, q.quoteId)).ok).toBe(true);
@@ -386,12 +416,12 @@ describe('RC gate: pending-balance path', () => {
       `Pedido: ${q.orderId}`,
       'Plan: ws-starter',
       'Cantidad: 2',
-      'Plazo: 1 meses',
-      'Costo requerido (incluye margen): USD 2.10 (cost_table)',
-      'Saldo RC actual: USD 0.50',
-      'Reservado: USD 0.00',
-      'Disponible: USD 0.50',
-      'Faltante: USD 1.60',
+      'Plazo: 12 meses',
+      'Costo requerido (incluye margen): BOB 25.20 (≈ USD 2.09) (cost_table)',
+      'Saldo RC actual: BOB 0.50 (≈ USD 0.04)',
+      'Reservado: BOB 0.00 (≈ USD 0.00)',
+      'Disponible: BOB 0.50 (≈ USD 0.04)',
+      'Faltante: BOB 24.70 (≈ USD 2.04)',
       'Razón social: (pendiente)',
     ])
       expect(mail?.text).toContain(line);
@@ -402,22 +432,23 @@ describe('RC gate: pending-balance path', () => {
       event: 'rc.order.awaiting_balance',
       delivery_id: expect.stringMatching(/^[0-9a-f-]{36}$/),
       occurred_at: expect.any(String),
+      currency: 'BOB',
       order: {
         ref: q.orderId,
         sku: 'ws-starter',
         quantity: 2,
-        term_months: 1,
-        required_usd: '2.10',
+        term_months: 12,
+        required: '25.20',
         cost_source: 'cost_table',
         paid_at: gate?.paidAt?.toISOString(),
         sla_due_at: '2026-03-10T14:00:00.000Z',
       },
       balance: {
-        rc_balance_usd: '0.50',
-        reserved_usd: '0.00',
-        available_usd: '0.50',
-        shortfall_usd: '1.60',
-        low_threshold_usd: '48.00',
+        rc_balance: '0.50',
+        reserved: '0.00',
+        available: '0.50',
+        shortfall: '24.70',
+        low_threshold: '48.00',
       },
       billing_name: null,
     });
@@ -428,7 +459,7 @@ describe('RC gate: pending-balance path', () => {
   });
 
   it('alerts skipped gracefully when the finance e-mail and webhook are not configured', async () => {
-    const h = await createHarness({ rc: { balanceUsdMinor: 0, webhook: false, financeAlertEmail: null } });
+    const h = await createHarness({ rc: { balanceMinor: 0, webhook: false, financeAlertEmail: null } });
     const q = await paidOrder(h);
     expect(await state(h, q.orderId)).toBe('awaiting_balance');
     expect(tags(h, 'rc_awaiting_balance')).toEqual([]);
@@ -437,7 +468,7 @@ describe('RC gate: pending-balance path', () => {
   });
 
   it('the razón social (only) reaches finance alerts once the board recorded it', async () => {
-    const h = await createHarness({ rc: { balanceUsdMinor: 10_00 } });
+    const h = await createHarness({ rc: { balanceMinor: 100_00 } });
     const first = await paidOrder(h, { handle: 'cliente@example.com' });
     expect(await state(h, first.orderId)).toBe('active');
     const customer = await h.repos.customers.getByLead(first.leadId);
@@ -460,7 +491,7 @@ describe('RC gate: pending-balance path', () => {
 
 describe('RC gate: "Mi cuenta" renewal quotes', () => {
   it('the portal shows the exact notice and its checkbox records the acceptance before the QR', async () => {
-    const h = await createHarness({ rc: { balanceUsdMinor: 10_00 } });
+    const h = await createHarness({ rc: { balanceMinor: 100_00 } });
     const first = await paidOrder(h, { handle: 'cliente@example.com' });
     const customer = await h.repos.customers.getByLead(first.leadId);
     h.rcClient?.setBalance(0);
@@ -470,7 +501,7 @@ describe('RC gate: "Mi cuenta" renewal quotes', () => {
       product_type: 'workspace',
       sku: 'ws-starter',
       quantity: 2,
-      term_months: 1,
+      term_months: 12,
       facts: { domain: 'example-customer.test' },
     });
     expect(q.data.fulfillment_mode).toBe('pending_balance');
@@ -508,8 +539,8 @@ describe('RC gate: "Mi cuenta" renewal quotes', () => {
 
 describe('RC gate: caps (never auto-buy outside them)', () => {
   it('over the per-order USD cap → awaiting_human + cap_review, no reservation', async () => {
-    const h = await createHarness({ rc: { balanceUsdMinor: 1_000_000_00 } });
-    const q = await newQuote(h, { sku: 'ws-standard', quantity: 7, termMonths: 12 }); // required USD 176.40
+    const h = await createHarness({ rc: { balanceMinor: 1_000_000_00 } });
+    const q = await newQuote(h, { sku: 'ws-standard', quantity: 9, termMonths: 12 }); // Bs 226.80 > Bs 150.00
     expect(q.data.order_state).toBe('awaiting_human');
     expect(q.data.hold_reason).toBe('rc_order_usd_cap_exceeded');
     expect(await h.repos.rc.getGate(q.orderId)).toBeNull();
@@ -518,36 +549,36 @@ describe('RC gate: caps (never auto-buy outside them)', () => {
   });
 
   it('over the daily USD cap (La Paz day) → held; the next day fits again', async () => {
-    const h = await createHarness({ rc: { balanceUsdMinor: 1_000_000_00 } });
-    const a = await newQuote(h, { sku: 'ws-standard', quantity: 5, termMonths: 12 }); // USD 126.00
+    const h = await createHarness({ rc: { balanceMinor: 1_000_000_00 } });
+    const a = await newQuote(h, { sku: 'ws-standard', quantity: 7, termMonths: 12 }); // Bs 176.40 ≤ Bs 150.00
     expect(a.data.fulfillment_mode).toBe('reserved');
-    const b = await newQuote(h, { sku: 'ws-standard', quantity: 5, termMonths: 12 });
+    const b = await newQuote(h, { sku: 'ws-standard', quantity: 7, termMonths: 12 });
     expect(b.data.hold_reason).toBe('rc_day_usd_cap_exceeded');
     h.clock.advanceHours(24);
-    const c = await newQuote(h, { sku: 'ws-standard', quantity: 5, termMonths: 12 });
+    const c = await newQuote(h, { sku: 'ws-standard', quantity: 7, termMonths: 12 });
     expect(c.data.fulfillment_mode).toBe('reserved');
   });
 
   it('pending-balance orders count toward the day cap too', async () => {
-    const h = await createHarness({ rc: { balanceUsdMinor: 0 } });
-    const a = await newQuote(h, { sku: 'ws-standard', quantity: 5, termMonths: 12 });
+    const h = await createHarness({ rc: { balanceMinor: 0 } });
+    const a = await newQuote(h, { sku: 'ws-standard', quantity: 7, termMonths: 12 });
     expect(a.data.fulfillment_mode).toBe('pending_balance');
-    const b = await newQuote(h, { sku: 'ws-standard', quantity: 5, termMonths: 12 });
+    const b = await newQuote(h, { sku: 'ws-standard', quantity: 7, termMonths: 12 });
     expect(b.data.hold_reason).toBe('rc_day_usd_cap_exceeded');
   });
 });
 
 describe('RC gate: reservations are race-safe and expire', () => {
   it('two concurrent quotes cannot both reserve the last dollars', async () => {
-    const h = await createHarness({ rc: { balanceUsdMinor: 300 } });
+    const h = await createHarness({ rc: { balanceMinor: 30_00 } });
     const quotes = await Promise.all([newQuote(h), newQuote(h), newQuote(h)]);
     const modes = quotes.map((q) => q.data.fulfillment_mode).sort();
     expect(modes).toEqual(['pending_balance', 'pending_balance', 'reserved']);
-    expect(await h.repos.rc.sumActiveReservations(h.clock.now())).toBe(210);
+    expect(await h.repos.rc.sumActiveReservations(h.clock.now())).toBe(2520);
   });
 
   it('an expired reservation is released (ledger) and frees the balance for the next quote', async () => {
-    const h = await createHarness({ rc: { balanceUsdMinor: 300 } });
+    const h = await createHarness({ rc: { balanceMinor: 30_00 } });
     const a = await newQuote(h);
     expect(a.data.fulfillment_mode).toBe('reserved');
     expect((await newQuote(h)).data.fulfillment_mode).toBe('pending_balance');
@@ -558,7 +589,7 @@ describe('RC gate: reservations are race-safe and expire', () => {
     const release = (await h.repos.rc.listLedgerForOrder(a.orderId)).find(
       (e) => e.kind === 'reservation_release',
     );
-    expect(release).toMatchObject({ amountUsdMinor: 210, detail: 'expired' });
+    expect(release).toMatchObject({ amountMinor: 2520, detail: 'expired' });
     expect((await h.repos.rc.getGate(a.orderId))?.releasedAt).not.toBeNull();
   });
 });
@@ -575,17 +606,18 @@ describe('RC release (finance)', () => {
   }
 
   it('FIFO partial release: activates while the real balance fits, notifies customers, reports the rest', async () => {
-    const h = await createHarness({ rc: { balanceUsdMinor: 0 } });
+    const h = await createHarness({ rc: { balanceMinor: 0 } });
     const [a, b, c] = await threeWaiting(h);
-    h.rcClient?.setBalance(450);
+    h.rcClient?.setBalance(5040);
     const r = await h.services.rcRelease!.releasePending();
     await h.services.rc?.flush();
     expect(r.status).toBe('ok');
     expect(r.activated.map((x) => x.ref)).toEqual([a?.orderId, b?.orderId]);
-    expect(r.activated[0]).toMatchObject({ required_usd: '2.10', rc_order_id: 'rc-fake-1' });
-    expect(r.remaining).toEqual([{ ref: c?.orderId, required_usd: '2.10' }]);
-    expect(r.balance_usd).toBe('0.50');
-    expect(r.shortfall_usd).toBe('1.60');
+    expect(r.currency).toBe('BOB');
+    expect(r.activated[0]).toMatchObject({ required: '25.20', rc_order_id: 'rc-fake-1' });
+    expect(r.remaining).toEqual([{ ref: c?.orderId, required: '25.20' }]);
+    expect(r.balance).toBe('2.40');
+    expect(r.shortfall).toBe('22.80');
     expect(await state(h, a!.orderId)).toBe('active');
     expect(await state(h, c!.orderId)).toBe('awaiting_balance');
     // Customer e-mail "licence active" to the e-mail on file; WhatsApp hook (no-op) called.
@@ -598,7 +630,8 @@ describe('RC release (finance)', () => {
     const done = events(h, 'rc.release.completed');
     expect(done).toHaveLength(1);
     expect(done[0]?.payload.order).toBeNull();
-    expect(done[0]?.payload.balance.shortfall_usd).toBe('1.60');
+    expect(done[0]?.payload.balance.shortfall).toBe('22.80');
+    expect(done[0]?.payload.currency).toBe('BOB');
     expect(JSON.stringify(r)).not.toMatch(/example\.com|example-customer/);
 
     // Idempotent: a second run activates nothing more and buys nothing twice.
@@ -609,9 +642,9 @@ describe('RC release (finance)', () => {
   });
 
   it('concurrent release runs never double-activate', async () => {
-    const h = await createHarness({ rc: { balanceUsdMinor: 0 } });
+    const h = await createHarness({ rc: { balanceMinor: 0 } });
     const orders = await threeWaiting(h);
-    h.rcClient?.setBalance(10_00);
+    h.rcClient?.setBalance(100_00);
     const runs = await Promise.all([
       h.services.rcRelease!.releasePending(),
       h.services.rcRelease!.releasePending(),
@@ -624,18 +657,18 @@ describe('RC release (finance)', () => {
   });
 
   it('dry run changes nothing; orders without confirmed data are skipped (FIFO otherwise)', async () => {
-    const h = await createHarness({ rc: { balanceUsdMinor: 0 } });
+    const h = await createHarness({ rc: { balanceMinor: 0 } });
     const noData = await newQuote(h);
     await acceptNotice(h, noData.orderId, noData.quoteId);
     await charge(h, noData.quoteId);
     await payQuote(h, noData.quoteId);
     const ready = await paidOrder(h);
-    h.rcClient?.setBalance(10_00);
+    h.rcClient?.setBalance(100_00);
     const dry = await h.services.rcRelease!.releasePending({ dryRun: true });
     expect(dry.dry_run).toBe(true);
     expect(dry.activated.map((x) => x.ref)).toEqual([ready.orderId]);
     expect(dry.remaining).toEqual([
-      { ref: noData.orderId, required_usd: '2.10', blocked: 'data_not_confirmed' },
+      { ref: noData.orderId, required: '25.20', blocked: 'data_not_confirmed' },
     ]);
     expect(await state(h, ready.orderId)).toBe('awaiting_balance');
     expect(h.rcClient?.calls).toHaveLength(0);
@@ -644,17 +677,17 @@ describe('RC release (finance)', () => {
   });
 
   it('balance unreadable → no activation (503-style result)', async () => {
-    const h = await createHarness({ rc: { balanceUsdMinor: 0 } });
+    const h = await createHarness({ rc: { balanceMinor: 0 } });
     const a = await paidOrder(h);
     if (h.rcClient) h.rcClient.unavailable = true;
     const r = await h.services.rcRelease!.releasePending();
     expect(r.status).toBe('rc_unavailable');
-    expect(r.remaining).toEqual([{ ref: a.orderId, required_usd: '2.10' }]);
+    expect(r.remaining).toEqual([{ ref: a.orderId, required: '25.20' }]);
     expect(await state(h, a.orderId)).toBe('awaiting_balance');
   });
 
   it('board can cancel an awaiting_balance order (refund handled manually)', async () => {
-    const h = await createHarness({ rc: { balanceUsdMinor: 0 } });
+    const h = await createHarness({ rc: { balanceMinor: 0 } });
     const a = await paidOrder(h);
     const o = await h.services.board.decideHeldOrder(a.orderId, 'cancel', 'board:test');
     expect(o.state).toBe('cancelled');
@@ -666,17 +699,17 @@ describe('RC release (finance)', () => {
 
 describe('RC low-balance alert and SLA', () => {
   it('low balance: e-mail + webhook at most once per 12 h', async () => {
-    const h = await createHarness({ rc: { balanceUsdMinor: 50_00 } });
-    await newQuote(h); // available 50.00 − 2.10 = 47.90 < 48.00
+    const h = await createHarness({ rc: { balanceMinor: 50_00 } });
+    await newQuote(h); // available 50.00 − 25.20 = 24.80 < 48.00
     await h.services.rc?.flush();
     expect(tags(h, 'rc_balance_low')).toHaveLength(1);
     expect(events(h, 'rc.balance.low')).toHaveLength(1);
     expect(events(h, 'rc.balance.low')[0]?.payload.balance).toEqual({
-      rc_balance_usd: '50.00',
-      reserved_usd: '2.10',
-      available_usd: '47.90',
-      shortfall_usd: '0.10',
-      low_threshold_usd: '48.00',
+      rc_balance: '50.00',
+      reserved: '25.20',
+      available: '24.80',
+      shortfall: '23.20',
+      low_threshold: '48.00',
     });
     await newQuote(h);
     h.clock.advanceHours(11);
@@ -690,7 +723,7 @@ describe('RC low-balance alert and SLA', () => {
   });
 
   it('SLA breach: once per order — finance alert, customer delay notice with refund option, refund_option task', async () => {
-    const h = await createHarness({ rc: { balanceUsdMinor: 0 } });
+    const h = await createHarness({ rc: { balanceMinor: 0 } });
     const a = await paidOrder(h, { handle: 'cliente@example.com' });
     expect((await h.services.rcRelease!.slaCheck()).notified).toEqual([]);
     h.clock.advanceHours(2); // 10:00 La Paz = due
@@ -719,32 +752,41 @@ describe('RC low-balance alert and SLA', () => {
 
 describe('RC reconciliation and hygiene', () => {
   it('finance read summarizes reservations, debits and awaiting totals vs the live balance', async () => {
-    const h = await createHarness({ rc: { balanceUsdMinor: 10_00 } });
-    await paidOrder(h); // activated: debit 2.00
-    await newQuote(h); // reserved 2.10
+    const h = await createHarness({ rc: { balanceMinor: 100_00 } });
+    await paidOrder(h); // activated: debit 24.00
+    await newQuote(h); // reserved 25.20
     h.rcClient?.setBalance(100);
-    await paidOrder(h); // awaiting 2.10
+    await paidOrder(h); // awaiting 25.20
     const r = await h.call('finance_supervisor', 'get_wholesaler_reconciliation', {});
     expect(r.ok).toBe(true);
     expect(r.data).toMatchObject({
-      rc_balance_usd: '1.00',
+      currency: 'BOB',
+      rc_balance: '1.00',
       balance_source: 'live',
-      reserved_usd: '2.10',
-      available_usd: '-1.10',
-      awaiting_balance: { count: 1, required_usd: '2.10' },
-      shortfall_usd: '3.20',
+      reserved: '25.20',
+      available: '-24.20',
+      awaiting_balance: { count: 1, required: '25.20' },
+      shortfall: '49.40',
+      caps: {
+        max_order_usd: '15.00',
+        max_day_usd: '25.00',
+        fx_rate: '10.00',
+        fx_stale: false,
+        order_cap: '150.00',
+        day_cap: '250.00',
+      },
     });
-    expect(r.data.ledger).toContainEqual({ kind: 'rc_debit', count: 1, usd: '2.00' });
-    expect(r.data.reservations).toContainEqual({ status: 'consumed', count: 1, usd: '2.10' });
+    expect(r.data.ledger).toContainEqual({ kind: 'rc_debit', currency: 'BOB', count: 1, amount: '24.00' });
+    expect(r.data.reservations).toContainEqual({ status: 'consumed', count: 1, amount: '25.20' });
     expect((await h.call('sales', 'get_wholesaler_reconciliation', {})).error.code).toBe('forbidden');
   });
 
   it('logs carry ids, reason codes and amounts only — no e-mails, names, NIT or secrets', async () => {
-    const h = await createHarness({ rc: { balanceUsdMinor: 0 } });
+    const h = await createHarness({ rc: { balanceMinor: 0 } });
     const a = await paidOrder(h, { handle: 'cliente@example.com' });
     h.clock.advanceHours(3);
     await h.services.rcRelease!.slaCheck();
-    h.rcClient?.setBalance(10_00);
+    h.rcClient?.setBalance(100_00);
     await h.services.rcRelease!.releasePending();
     await h.services.rc?.flush();
     const logs = h.logLines.join('\n');

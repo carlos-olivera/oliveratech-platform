@@ -123,7 +123,7 @@ describe.skipIf(!DATABASE_URL)('analytics on Postgres (integration)', () => {
       product_type: 'workspace',
       sku: 'ws-starter',
       quantity: 1,
-      term_months: 1,
+      term_months: 12,
       facts: { domain: 'example-customer.test' },
     });
     h.clock.advanceHours(25);

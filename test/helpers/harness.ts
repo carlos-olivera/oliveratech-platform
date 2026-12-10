@@ -95,7 +95,7 @@ export class RecordingAnalyticsSink implements AnalyticsSink {
 }
 
 /**
- * Fictitious wholesale costs for tests (USD minor per seat per month) and the RC plan ids they map to.
+ * Fictitious wholesale costs for tests (BOB centavos per seat per month) and the RC plan ids they map to.
  * Not real prices of any business.
  */
 export const TEST_RC_COSTS: Record<string, number> = { 'ws-starter': 100, 'ws-standard': 200 };
@@ -179,11 +179,11 @@ export async function createHarness(
       reminders?: Partial<AccountSettings['reminders']>;
     };
     /**
-     * Enables the reseller provider balance gate with a fake RC client (balance in USD minor, default 0), a
+     * Enables the reseller provider balance gate with a fake RC client (balance in BOB centavos, default 0), a
      * recording finance webhook (null = webhook not configured) and fixture costs/plans, plus overrides.
      */
     rc?: Partial<Omit<RcSettings, 'client' | 'webhook'>> & {
-      balanceUsdMinor?: number;
+      balanceMinor?: number;
       webhook?: boolean;
       /** Share one fake RC between harnesses (e.g. two service instances on one database). */
       client?: FakeResellerProviderClient;
@@ -195,7 +195,7 @@ export async function createHarness(
   const clock = opts.clock ?? new ManualClock('2026-03-10T12:00:00.000Z');
   // A shared database outlives each harness: sequential ids would restart at 1 and collide.
   const ids = opts.ids ?? (opts.repos ? uuidIds : new SequentialIds());
-  const memory = opts.repos ? null : createMemoryRepos();
+  const memory = opts.repos ? null : createMemoryRepos({ seedAt: clock.now() });
   const repos = (opts.repos ?? memory) as Repos;
   const tx = opts.tx ?? memoryTx(repos);
   const logLines: string[] = [];
@@ -204,7 +204,7 @@ export async function createHarness(
   const wholesaler = opts.wholesaler ?? new FakeWholesaler();
   const rcClient = opts.rc
     ? (opts.rc.client ??
-      new FakeResellerProviderClient(opts.rc.balanceUsdMinor ?? 0, (req) => {
+      new FakeResellerProviderClient(opts.rc.balanceMinor ?? 0, (req) => {
         const sku = Object.keys(TEST_RC_PLANS).find((k) => TEST_RC_PLANS[k] === req.planId) ?? '';
         return (TEST_RC_COSTS[sku] ?? 0) * req.seats * req.months;
       }))
@@ -307,19 +307,31 @@ export async function createHarness(
         ? {
             client: rcPort,
             productType: 'workspace',
+            accountCurrency: 'BOB',
             costTable: TEST_RC_COSTS,
             marginPct: 5,
-            maxOrderUsdMinor: 150_00,
-            maxDayUsdMinor: 250_00,
-            lowBalanceUsdMinor: 2 * 12 * (TEST_RC_COSTS['ws-standard'] as number),
+            // USD 15 / USD 25 → Bs 150.00 / Bs 250.00 at the seeded 10.00 (small fixtures, same rules).
+            maxOrderUsdMinor: 15_00,
+            maxDayUsdMinor: 25_00,
+            ceilingOrderUsdMinor: 900_00,
+            ceilingDayUsdMinor: 1900_00,
+            lowBalanceMinor: 2 * 12 * (TEST_RC_COSTS['ws-standard'] as number),
             lowBalanceAlertIntervalMs: 12 * 3_600_000,
+            fx: {
+              fallbackRateMicros: 12_050_000n,
+              minRateMicros: 3_000_000n,
+              maxRateMicros: 20_000_000n,
+              staleAfterMs: 72 * 3_600_000,
+              maxChangePct: 10,
+            },
+            limitsCacheMs: 5_000,
             calendar: DEFAULT_BUSINESS_CALENDAR,
             slaBusinessHours: 2,
             financeAlertEmail: TEST_FINANCE_EMAIL,
             whatsappHook: waHook,
             ...Object.fromEntries(
               Object.entries(opts.rc).filter(
-                ([k]) => !['balanceUsdMinor', 'webhook', 'client', 'port'].includes(k),
+                ([k]) => !['balanceMinor', 'webhook', 'client', 'port'].includes(k),
               ),
             ),
             webhook: financeWebhook,
@@ -499,7 +511,7 @@ export async function quoteAndCharge(
     product_type: o.productType ?? 'workspace',
     sku: o.sku ?? 'ws-starter',
     quantity: o.quantity ?? 2,
-    term_months: o.productType && o.productType !== 'workspace' ? undefined : (o.termMonths ?? 1),
+    term_months: o.productType && o.productType !== 'workspace' ? undefined : (o.termMonths ?? 12),
     ...(o.operation ? { operation: o.operation } : {}),
     facts: o.facts ?? { domain: 'example-customer.test' },
   });

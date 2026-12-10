@@ -7,8 +7,8 @@ describe('money path: quote', () => {
   it('computes the amount by code from the price table (FX + buffer), never from input', async () => {
     const h = await createHarness();
     const { quote } = await quoteAndCharge(h);
-    // EXAMPLE table: 111 USD-cents × 2 seats × 1 month × 7.000000 × 1.025 = 1592.85 → ceil 1593
-    expect(quote.data.quote.amount_minor).toBe(1593);
+    // EXAMPLE table: 111 USD-cents × 2 seats × 12 months × 7.000000 × 1.025 = 19114.2 → ceil 19115
+    expect(quote.data.quote.amount_minor).toBe(19115);
     expect(quote.data.quote.currency).toBe('BOB');
   });
 
@@ -20,7 +20,7 @@ describe('money path: quote', () => {
       product_type: 'workspace',
       sku: 'ws-starter',
       quantity: 1,
-      term_months: 1,
+      term_months: 12,
     };
     for (const extra of [
       { amount_minor: 1 },
@@ -54,7 +54,7 @@ describe('money path: quote', () => {
       product_type: 'workspace',
       sku: 'ws-starter',
       quantity: 1,
-      term_months: 1,
+      term_months: 12,
       facts: { domain: 'does-not-exist.test' },
     });
     expect(r.ok).toBe(false);
@@ -70,7 +70,7 @@ describe('money path: quote', () => {
       product_type: 'workspace',
       sku: 'ws-starter',
       quantity: 6,
-      term_months: 1,
+      term_months: 12,
       facts: { domain: 'example-customer.test' },
     });
     expect(r.ok).toBe(true);
@@ -91,7 +91,7 @@ describe('money path: quote', () => {
       product_type: 'workspace',
       sku: 'ws-starter',
       quantity: 1,
-      term_months: 1,
+      term_months: 12,
       facts: { domain: 'example-customer.test' },
     });
     expect(r.error.code).toBe('policy_not_available');
@@ -107,7 +107,7 @@ describe('money path: charge', () => {
       product_type: 'workspace',
       sku: 'ws-starter',
       quantity: 1,
-      term_months: 1,
+      term_months: 12,
       facts: { domain: 'example-customer.test' },
     });
     const early = await h.call('sales', 'issue_charge', { quote_id: q.data.quote.quote_id });
@@ -150,7 +150,7 @@ describe('money path: charge', () => {
       product_type: 'workspace',
       sku: 'ws-starter',
       quantity: 1,
-      term_months: 1,
+      term_months: 12,
       facts: { domain: 'example-customer.test' },
     });
     await h.call('sales', 'accept_quote_terms', {
@@ -187,7 +187,7 @@ describe('money path: charge', () => {
     const h = await createHarness();
     const { quoteId } = await quoteAndCharge(h);
     expect(h.provider.calls[0]?.idempotencyKey).toBe(chargeIdempotencyKey(quoteId));
-    expect(h.provider.calls[0]?.amountMinor).toBe(1593);
+    expect(h.provider.calls[0]?.amountMinor).toBe(19115);
   });
 
   it('IDEMPOTENCY_IN_PROGRESS → retries with the same key, then succeeds', async () => {
@@ -262,7 +262,7 @@ describe('money path: charge', () => {
 
   it('rolling-window remaining exceeded → awaiting_human', async () => {
     const h = await createHarness();
-    h.provider.limits = { perChargeMaxMinor: 10_000, windowRemainingMinor: 1000, source: 'fixture' };
+    h.provider.limits = { perChargeMaxMinor: 100_000, windowRemainingMinor: 1000, source: 'fixture' };
     const { charge } = await quoteAndCharge(h);
     expect(charge.data.reason).toBe('provider_window_limit_exceeded');
   });
@@ -286,7 +286,7 @@ describe('money path: payment confirmation', () => {
       status: 'paid',
       paid: true,
       paidAt: h.clock.now().toISOString(),
-      amountCents: 1593,
+      amountCents: 19115,
       currency: 'BOB',
     };
     const polled = await h.call('sales', 'get_order_status', { order_id: orderId, poll_provider: true });
@@ -316,7 +316,7 @@ describe('money path: payment confirmation', () => {
 
     const ledger = await h.repos.ledgerReader.list({});
     expect(ledger).toHaveLength(1);
-    expect(ledger[0]?.amountMinor).toBe(1593);
+    expect(ledger[0]?.amountMinor).toBe(19115);
     expect(
       (await h.repos.boardTasks.listOpen()).some((t) => t.kind === 'invoice_due' && t.orderId === orderId),
     ).toBe(true);
@@ -429,7 +429,7 @@ describe('money path: web_attention', () => {
       product_type: 'workspace',
       sku: 'ws-starter',
       quantity: 2,
-      term_months: 1,
+      term_months: 12,
       facts,
     };
     const smuggled = await h.call('web_attention', 'create_quote', { ...base, amount_minor: 1 });
@@ -438,7 +438,7 @@ describe('money path: web_attention', () => {
 
     const q = await h.call('web_attention', 'create_quote', base);
     expect(q.ok).toBe(true);
-    expect(q.data.quote.amount_minor).toBe(1593);
+    expect(q.data.quote.amount_minor).toBe(19115);
     expect(q.data.quote.currency).toBe('BOB');
 
     const early = await h.call('web_attention', 'issue_charge', { quote_id: q.data.quote.quote_id });
@@ -469,7 +469,7 @@ describe('money path: web_attention', () => {
     expect(charge.data.status).toBe('charge_issued');
     expect(charge.data.charge.qr_page_url).toBe('https://example.invalid/fake-qr/1');
     expect(charge.data.charge.qr_image_url).toBe('https://example.invalid/fake-qr/1.png');
-    expect(charge.data.charge.amount_minor).toBe(1593);
+    expect(charge.data.charge.amount_minor).toBe(19115);
 
     const status = await h.call('web_attention', 'get_order_status', { order_id: q.data.order_id });
     expect(status.ok).toBe(true);
@@ -497,7 +497,7 @@ describe('money path: web_attention', () => {
       product_type: 'workspace',
       sku: 'ws-starter',
       quantity: 1,
-      term_months: 1,
+      term_months: 12,
       facts,
     });
     expect(q.error.code).toBe('forbidden');

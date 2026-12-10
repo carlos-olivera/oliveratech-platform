@@ -226,7 +226,7 @@ describe.skipIf(!DATABASE_URL)('customer accounts on Postgres (integration)', ()
     const r = await quoteAndCharge(h, {
       lead: { channel: 'email', handle: handle() },
       facts: { domain: 'other-customer.test' },
-      termMonths: 1,
+      termMonths: 12,
     });
     (h.services.paymentEvents as unknown as { accounts: null }).accounts = null;
     await payQuote(h, r.quoteId);
@@ -242,7 +242,7 @@ describe.skipIf(!DATABASE_URL)('customer accounts on Postgres (integration)', ()
 
   it('parity: the same account scenario gives the same results on memory and Postgres', async () => {
     const scenario = async (h: Harness, email: string) => {
-      const c = await paidCustomer(h, { handle: email, termMonths: 1, quantity: 2 });
+      const c = await paidCustomer(h, { handle: email, termMonths: 12, quantity: 2 });
       const contact = (await h.repos.contacts.listForCustomer(c.customer.id))[0]!;
       await h.repos.contacts.markVerified(contact.id, h.clock.now());
       // Billing identity recorded after the first receipt: backfilled there, snapshotted on the renewal's.
@@ -311,7 +311,7 @@ describe.skipIf(!DATABASE_URL)('customer accounts on Postgres (integration)', ()
   it('erasure respects foreign keys: sessions, reminders, outbox, contacts, links go; invoices stay', async () => {
     const h = await pgHarness();
     const email = handle();
-    const c = await paidCustomer(h, { handle: email, termMonths: 1 });
+    const c = await paidCustomer(h, { handle: email, termMonths: 12 });
     await h.services.customerAuth.requestOtp({ email, ip: '192.0.2.40' });
     await h.services.customerAuth.flush();
     const code = /es (\d{6})/.exec(h.email.sent.at(-1)!.text)![1]!;
