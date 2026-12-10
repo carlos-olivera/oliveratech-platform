@@ -161,16 +161,16 @@ describe.skipIf(!DATABASE_URL)('Reseller provider caps and FX rate on Postgres (
     const h2 = await pgHarness(pool, clock);
     expect((await rcOf(h2).limits.effective()).caps.maxOrderMinor).toBe(100_000); // cached on h2
     await rcOf(h1).limits.setLimits({
-      orderUsd: '100',
+      orderUsd: '250',
       dayUsd: '800',
       effectiveUntil: '2026-03-10T13:00:00.000Z',
       ...who,
       actor: 'admin_endpoint',
     });
-    expect((await rcOf(h1).limits.effective()).caps.maxOrderMinor).toBe(100_000); // own process: at once
+    expect((await rcOf(h1).limits.effective()).caps.maxOrderMinor).toBe(250_000); // own process: at once
     expect((await rcOf(h2).limits.effective()).caps.maxOrderMinor).toBe(100_000); // other replica: cached
     clock.advanceMs(5_000);
-    expect((await rcOf(h2).limits.effective()).caps.maxOrderMinor).toBe(100_000); // ≤ 5 s later
+    expect((await rcOf(h2).limits.effective()).caps.maxOrderMinor).toBe(250_000); // ≤ 5 s later
     clock.advanceHours(2);
     await Promise.all([
       rcOf(h1).limits.effective({ fresh: true }),
@@ -220,7 +220,7 @@ describe.skipIf(!DATABASE_URL)('Reseller provider caps and FX rate on Postgres (
       out.push(await l.setLimits({ orderUsd: '133.33', ...who, actor: 'cli', requestId: 'lim-1' }));
       out.push(
         await l
-          .setLimits({ orderUsd: '900.01', dayUsd: '400', ...who, actor: 'cli' })
+          .setLimits({ orderUsd: '900.01', dayUsd: '1100', ...who, actor: 'cli' })
           .catch((e: Error & { code?: string }) => e.code),
       );
       out.push(

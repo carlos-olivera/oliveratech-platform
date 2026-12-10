@@ -126,7 +126,7 @@ describe('caps/FX: exact decimal rules', () => {
 });
 
 describe('RcLimitsService: caps (USD) converted with the stored FX rate', () => {
-  it('env caps USD 100 / 400 → Bs 400 / Bs 4000 at the stored rate 10.00; GET view', async () => {
+  it('env caps USD 100 / 400 → Bs 1000 / Bs 4000 at the stored rate 10.00; GET view', async () => {
     const h = await prodCaps();
     const v = await rcOf(h).limits.limitsView();
     expect(v).toMatchObject({
@@ -147,7 +147,7 @@ describe('RcLimitsService: caps (USD) converted with the stored FX rate', () => 
         rate_date: TEST_FX.rateDate,
         stale: false,
       },
-      caps: { currency: 'BOB', order_cap_account_currency: '400.00', day_cap_account_currency: '4000.00' },
+      caps: { currency: 'BOB', order_cap_account_currency: '1000.00', day_cap_account_currency: '4000.00' },
       ceilings: { currency: 'USD', max_order_usd: '900.00', max_day_usd: '1900.00' },
       audit: [],
     });
@@ -252,7 +252,7 @@ describe('RcLimitsService: caps (USD) converted with the stored FX rate', () => 
       await rejects(l.setLimits({ ...base, orderUsd: v }), 'invalid_amount', 400);
     await rejects(l.setLimits({ ...base }), 'amount_required');
     await rejects(l.setLimits({ ...base, orderUsd: '500' }), 'order_exceeds_day'); // merged with day 400
-    await rejects(l.setLimits({ ...base, orderUsd: '900.01', dayUsd: '400' }), 'above_ceiling');
+    await rejects(l.setLimits({ ...base, orderUsd: '900.01', dayUsd: '1100' }), 'above_ceiling');
     await rejects(l.setLimits({ ...base, dayUsd: '1900.01' }), 'above_ceiling');
     await rejects(l.setLimits({ ...base, orderUsd: '100', dayUsd: '400' }), 'no_change');
     await rejects(
@@ -291,14 +291,14 @@ describe('RcLimitsService: caps (USD) converted with the stored FX rate', () => 
     const rc = rcOf(h);
     await rc.limits.setLimits({ orderUsd: '150', ...who, actor: 'cli' });
     const t = await rc.limits.setLimits({
-      orderUsd: '100',
+      orderUsd: '250',
       dayUsd: '800',
       effectiveUntil: '2026-03-10T14:00:00.000Z',
       ...who,
       actor: 'cli',
     });
     expect(t.new).toEqual({
-      max_order_usd: '100.00',
+      max_order_usd: '250.00',
       max_day_usd: '800.00',
       effective_until: '2026-03-10T14:00:00.000Z',
     });
