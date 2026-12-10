@@ -107,15 +107,18 @@ async function main() {
 
   // Customer accounts: apply paid orders not applied yet (crash-safety net of the post-commit hook) and
   // activate subscriptions of orders that became active. Idempotent.
+  // Same timer: paid orders whose post-payment activation step never ran (crash after the payment commit) are
+  // advanced again (idempotent; never re-runs an order already in `provisioning`).
   const accountTimer = setInterval(() => {
     services.accounts.sync().catch((err: unknown) => logger.warn('account sync failed', { err }));
+    void services.fulfillment.resumeStalled();
   }, 300_000);
   accountTimer.unref();
   services.accounts.sync().catch((err: unknown) => logger.warn('account sync failed', { err }));
 
   // Wholesaler gate housekeeping: expire reservations of lapsed quotes/QRs, run the activation SLA check
-  // (idempotent: once per order), revert expired temporary caps and check the FX rate's age (stale alert
-  // ≤ 1 per 12 h). Also exposed as `pnpm rc:sla-check`.
+  // (idempotent: once per order), revert expired temporary caps, check the FX rate's age (stale alert
+  // ≤ 1 per 12 h) and retry pending licence-active notices. Also exposed as `pnpm rc:sla-check`.
   const rcTimer = services.rcRelease
     ? setInterval(() => {
         const rcRelease = services.rcRelease;
@@ -125,6 +128,8 @@ async function main() {
           .then(() => services.rc?.limits.effective({ fresh: true }))
           .then(() => rcRelease.slaCheck())
           .catch((err: unknown) => logger.warn('rc housekeeping failed', { err }));
+        // Licence-active notices left pending (crash after the activation commit, e-mail down). Never throws.
+        void services.licenseNotices?.sweep();
       }, 300_000)
     : null;
   rcTimer?.unref();

@@ -1,5 +1,12 @@
 import { isAllowedTemplateCategory } from '../../domain/whatsapp.js';
-import type { WhatsAppClient, WhatsAppSendResult, WhatsAppTemplateMessage } from '../../ports/whatsapp.js';
+import type {
+  WhatsAppClient,
+  WhatsAppSendResult,
+  WhatsAppTemplateInfo,
+  WhatsAppTemplateLookup,
+  WhatsAppTemplateMessage,
+  WhatsAppTemplateStatusReader,
+} from '../../ports/whatsapp.js';
 
 /** Test double for the Graph API: records sends and returns fake wamids (or scripted failures). */
 export class FakeWhatsAppClient implements WhatsAppClient {
@@ -30,5 +37,24 @@ export class FakeWhatsAppClient implements WhatsAppClient {
     const r = this.next();
     if (r.ok) this.sent.push({ to, type: 'template', template });
     return r;
+  }
+}
+
+/** Test/dev fake: templates by name (language ignored unless given), plus a forced failure. */
+export class FakeWhatsAppTemplateStatusReader implements WhatsAppTemplateStatusReader {
+  readonly templates = new Map<string, Omit<WhatsAppTemplateInfo, 'name'>>();
+  failWith: 'timeout' | 'network' | 'http_error' | 'invalid_response' | null = null;
+  calls = 0;
+
+  set(name: string, status: string, category = 'UTILITY', language = 'es'): this {
+    this.templates.set(name, { status, category, language });
+    return this;
+  }
+
+  async lookup(name: string, language: string): Promise<WhatsAppTemplateLookup> {
+    this.calls++;
+    if (this.failWith) return { ok: false, reason: this.failWith };
+    const t = this.templates.get(name);
+    return { ok: true, template: t && t.language === language ? { name, ...t } : null };
   }
 }

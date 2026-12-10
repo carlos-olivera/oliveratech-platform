@@ -495,6 +495,17 @@ Solo con `OT_RC_ENABLED=true` (detalles: [reseller-provider-balance.es.md](resel
   vencimiento sin un pedido pagado. Cada llamada de pedido envía `auto-renew=false`; una respuesta que la indique
   encendida crea una tarea `escalation` por pedido y una alerta limitada a finanzas. No se llama a ningún endpoint
   no verificado del proveedor reseller para cambiarla (brecha: se apaga a mano en el panel del proveedor).
+- **Avisos al cliente en la activación** (T, I, R): el aviso de "licencia activa" lo genera el código (sin
+  entrada de agentes), se envía solo para un pedido `active` (también es una regla `never` de la política de envío
+  para la plantilla de WhatsApp), una vez por pedido (fila única `order_notices` escrita en la transacción de la
+  activación, reclamo con lease, clave de idempotencia del correo; el paso de WhatsApp es como máximo una vez):
+  las repeticiones, las liberaciones concurrentes y las réplicas no pueden saturar al cliente. El correo sale sin
+  aprobación del directorio, como ya lo hacía la ruta de liberación (mismo estado documentado que los demás avisos
+  transaccionales del control); la plantilla de WhatsApp pasa por la política de envío normal y se envía solo
+  mientras WhatsApp Manager la reporta APPROVED / UTILITY (llamada de solo lectura a Graph con el token existente,
+  falla cerrada, solo se registran códigos de motivo). Un barrido de recuperación ante caídas vuelve a ejecutar el
+  `advance` protegido para pedidos pagados cuyo paso de activación nunca corrió; nunca toca `provisioning`
+  (posible compra al proveedor reseller) ni pedidos retenidos.
 
 ## Riesgos residuales y puntos abiertos
 

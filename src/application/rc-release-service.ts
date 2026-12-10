@@ -1,4 +1,4 @@
-import { activationDelayEmailEs, licenseActiveEmailEs } from '../domain/customer-copy.js';
+import { activationDelayEmailEs } from '../domain/customer-copy.js';
 import type { Order } from '../domain/model.js';
 import { dec } from '../domain/rc-balance.js';
 import { rateToString } from '../domain/rc-limits.js';
@@ -159,7 +159,7 @@ export class RcReleaseService {
             required: dec(c.required),
             rc_order_id: final.provisioningResult?.externalRef ?? null,
           });
-          this.notifyCustomerActive(final);
+          // The customer notice is sent by the shared activation path (FulfillmentService → notifier).
         } else
           failed.push({ ref: final.id, reason: final.provisioningResult?.reason ?? 'activation_failed' });
       }
@@ -194,37 +194,6 @@ export class RcReleaseService {
       shortfall: dec(shortfall),
       sla,
     };
-  }
-
-  /** Customer e-mail "licence active" + WhatsApp hook (no-op until an approved template exists). */
-  private notifyCustomerActive(order: Order) {
-    this.rc.alerts.track('rc.customer.license_active', async () => {
-      const to = await this.rc.customerEmailOf(order);
-      if (!to) {
-        this.ctx.logger.warn('no customer e-mail on file; licence-active notice skipped', {
-          orderId: order.id,
-        });
-      } else {
-        const plugin = this.ctx.products.get(order.productType);
-        const copy = licenseActiveEmailEs({
-          orderId: order.id,
-          plan: plugin.skus.find((x) => x.sku === order.sku)?.title ?? order.sku,
-          seats: order.quantity,
-          domain: typeof order.facts.domain === 'string' ? order.facts.domain : null,
-        });
-        const r = await accountsOf(this.ctx).email.send({
-          to,
-          ...copy,
-          tag: 'rc_license_active',
-          from: 'notices',
-        });
-        this.ctx.logger.info('licence-active notice', {
-          orderId: order.id,
-          outcome: r.ok ? 'sent' : r.reason,
-        });
-      }
-      await this.rc.settings.whatsappHook.notifyLicenseActive(order.id);
-    });
   }
 
   /**

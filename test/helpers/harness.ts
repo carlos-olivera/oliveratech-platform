@@ -1,6 +1,9 @@
 import { RecordingChannelGateway } from '../../src/adapters/channels.js';
 import { HashingEmbedder } from '../../src/adapters/embeddings/index.js';
-import { FakeWhatsAppClient } from '../../src/adapters/whatsapp/fake-client.js';
+import {
+  FakeWhatsAppClient,
+  FakeWhatsAppTemplateStatusReader,
+} from '../../src/adapters/whatsapp/fake-client.js';
 import { MetaWhatsAppWebhookVerifier, signWhatsAppPayload } from '../../src/adapters/whatsapp/webhook.js';
 import type { WhatsAppSettings } from '../../src/application/whatsapp-outbound.js';
 import { createMemoryRepos, memoryTx, type MemoryRepos } from '../../src/adapters/memory/index.js';
@@ -63,7 +66,11 @@ import { RecordingFinanceWebhookSender } from '../../src/adapters/reseller-provi
 import { ResellerProviderWorkspaceWholesaler } from '../../src/adapters/reseller-provider/workspace-wholesaler.js';
 import type { RcSettings } from '../../src/application/context.js';
 import { DEFAULT_BUSINESS_CALENDAR } from '../../src/domain/business-calendar.js';
-import type { LicenseActiveWhatsAppHook, ResellerProviderClient } from '../../src/ports/reseller-provider.js';
+import type {
+  LicenseActiveWhatsAppHook,
+  LicenseActiveWhatsAppOutcome,
+  ResellerProviderClient,
+} from '../../src/ports/reseller-provider.js';
 import type { WorkspaceWholesaler } from '../../src/products/workspace/index.js';
 
 /** Fixture secret for HMAC tests only — not a real secret of any system. */
@@ -150,11 +157,15 @@ export const TEST_FX = {
 } as const;
 export const TEST_FINANCE_EMAIL = 'finanzas@example.com';
 
-/** Records the (no-op) WhatsApp licence-active hook calls. */
+/** Records the WhatsApp licence-active hook calls (replaces the real hook unless `rcRealWhatsAppHook`). */
 export class RecordingWhatsAppHook implements LicenseActiveWhatsAppHook {
   readonly orderIds: string[] = [];
-  async notifyLicenseActive(orderId: string) {
+  /** Next outcome; `throw` makes the call fail. */
+  next: LicenseActiveWhatsAppOutcome | 'throw' = { status: 'skipped', reason: 'recording_hook' };
+  async notifyLicenseActive(orderId: string): Promise<LicenseActiveWhatsAppOutcome> {
     this.orderIds.push(orderId);
+    if (this.next === 'throw') throw new Error('fixture hook failure');
+    return this.next;
   }
 }
 
@@ -176,6 +187,8 @@ export interface Harness {
   channels: RecordingChannelGateway;
   /** Fake Graph API client when the harness was created with `whatsapp`, else null. */
   wa: FakeWhatsAppClient | null;
+  /** Fake WhatsApp Manager template status (approval gate) when created with `whatsapp`, else null. */
+  waTemplates: FakeWhatsAppTemplateStatusReader | null;
   /** Recorded e-mails (OTP codes, reminders) and in-memory document storage. */
   email: MemoryEmailSender;
   storage: MemoryDocumentStorage;
@@ -238,6 +251,8 @@ export async function createHarness(
       port?: ResellerProviderClient;
       /** Store TEST_FX at creation (default true); false = no stored rate (env fallback). */
       seedFx?: boolean;
+      /** Use the real WhatsApp licence-active hook instead of the recording one (h.waHook = null). */
+      realWhatsAppHook?: boolean;
     };
     /** SIAT invoicing: enabled with the mock provider and fixture issuer, plus overrides. */
     invoicing?: Partial<InvoicingSettings>;
@@ -263,7 +278,7 @@ export async function createHarness(
       }))
     : null;
   const financeWebhook = opts.rc && opts.rc.webhook !== false ? new RecordingFinanceWebhookSender() : null;
-  const waHook = opts.rc ? new RecordingWhatsAppHook() : null;
+  const waHook = opts.rc && !opts.rc.realWhatsAppHook ? new RecordingWhatsAppHook() : null;
   const rcPort: ResellerProviderClient | null = opts.rc?.port ?? rcClient;
   const workspaceWholesaler: WorkspaceWholesaler = rcPort
     ? new ResellerProviderWorkspaceWholesaler({
@@ -295,6 +310,7 @@ export async function createHarness(
   });
   const channels = new RecordingChannelGateway();
   const wa = opts.whatsapp ? new FakeWhatsAppClient() : null;
+  const waTemplates = opts.whatsapp ? new FakeWhatsAppTemplateStatusReader() : null;
   const email = new MemoryEmailSender();
   const storage = new MemoryDocumentStorage();
   const accounts: AccountSettings = {
@@ -359,6 +375,7 @@ export async function createHarness(
             freeServiceWarnAt: 800,
             ...(typeof opts.whatsapp === 'object' ? opts.whatsapp : {}),
           },
+          templateStatus: waTemplates,
         }
       : null,
     web: {
@@ -377,7 +394,7 @@ export async function createHarness(
     },
     accounts,
     rc:
-      opts.rc && rcPort && waHook
+      opts.rc && rcPort
         ? {
             client: rcPort,
             productType: 'workspace',
@@ -405,7 +422,8 @@ export async function createHarness(
             whatsappHook: waHook,
             ...Object.fromEntries(
               Object.entries(opts.rc).filter(
-                ([k]) => !['balanceMinor', 'webhook', 'client', 'port', 'seedFx'].includes(k),
+                ([k]) =>
+                  !['balanceMinor', 'webhook', 'client', 'port', 'seedFx', 'realWhatsAppHook'].includes(k),
               ),
             ),
             webhook: financeWebhook,
@@ -449,6 +467,7 @@ export async function createHarness(
     wholesaler,
     channels,
     wa,
+    waTemplates,
     email,
     storage,
     invoicer,

@@ -50,21 +50,22 @@ webhook no existe (404) y no se envía nada por WhatsApp.
 
 ## 2. Entorno
 
-| Variable                        | Valor por defecto    | Notas                                                                                  |
-| ------------------------------- | -------------------- | -------------------------------------------------------------------------------------- |
-| `WHATSAPP_ENABLED`              | `false`              | `true` requiere cada secreto/id de abajo; el arranque falla si falta alguno            |
-| `WHATSAPP_WEBHOOK_PATH`         | `/webhooks/whatsapp` | debe ser distinto de `/mcp`, `/healthz` y `WEBHOOK_PATH`                               |
-| `WHATSAPP_VERIFY_TOKEN`         | —                    | secreto, ≥ 16 caracteres, handshake GET                                                |
-| `WHATSAPP_APP_SECRET`           | —                    | secreto, clave HMAC para `X-Hub-Signature-256`                                         |
-| `WHATSAPP_ACCESS_TOKEN`         | —                    | secreto, token de usuario del sistema para la Graph API                                |
-| `WHATSAPP_PHONE_NUMBER_ID`      | —                    | numérico; los lotes de otros números se ignoran                                        |
-| `WHATSAPP_WABA_ID`              | —                    | numérico; obligatorio por completitud y para operaciones (no se usa en cada solicitud) |
-| `WHATSAPP_GRAPH_VERSION`        | `v27.0`              | versión de la Graph API (`vNN.0`); v27.0 era la vigente el 2026-12-05                  |
-| `WHATSAPP_GRAPH_TIMEOUT_MS`     | `10000`              | por solicitud, 1000–30000                                                              |
-| `WHATSAPP_TEMPLATE_LANGUAGE`    | `es`                 | código de idioma de las plantillas registradas                                         |
-| `WHATSAPP_MAX_BODY_BYTES`       | `262144`             | límite del cuerpo del webhook (413 por encima)                                         |
-| `WHATSAPP_FREE_SERVICE_MONTHLY` | `1000`               | mensajes de servicio gratuitos por mes calendario                                      |
-| `WHATSAPP_FREE_SERVICE_WARN_AT` | `800`                | umbral de aviso (≤ mensual)                                                            |
+| Variable                        | Valor por defecto    | Notas                                                                                         |
+| ------------------------------- | -------------------- | --------------------------------------------------------------------------------------------- |
+| `WHATSAPP_ENABLED`              | `false`              | `true` requiere cada secreto/id de abajo; el arranque falla si falta alguno                   |
+| `WHATSAPP_WEBHOOK_PATH`         | `/webhooks/whatsapp` | debe ser distinto de `/mcp`, `/healthz` y `WEBHOOK_PATH`                                      |
+| `WHATSAPP_VERIFY_TOKEN`         | —                    | secreto, ≥ 16 caracteres, handshake GET                                                       |
+| `WHATSAPP_APP_SECRET`           | —                    | secreto, clave HMAC para `X-Hub-Signature-256`                                                |
+| `WHATSAPP_ACCESS_TOKEN`         | —                    | secreto, token de usuario del sistema para la Graph API                                       |
+| `WHATSAPP_PHONE_NUMBER_ID`      | —                    | numérico; los lotes de otros números se ignoran                                               |
+| `WHATSAPP_WABA_ID`              | —                    | numérico; también se usa para leer el estado de aprobación de la plantilla de licencia activa |
+| `WHATSAPP_GRAPH_VERSION`        | `v27.0`              | versión de la Graph API (`vNN.0`); v27.0 era la vigente el 2026-12-05                         |
+| `WHATSAPP_GRAPH_TIMEOUT_MS`     | `10000`              | por solicitud, 1000–30000                                                                     |
+| `WHATSAPP_TEMPLATE_LANGUAGE`    | `es`                 | código de idioma de las plantillas registradas                                                |
+| `WHATSAPP_MAX_BODY_BYTES`       | `262144`             | límite del cuerpo del webhook (413 por encima)                                                |
+| `WHATSAPP_FREE_SERVICE_MONTHLY` | `1000`               | mensajes de servicio gratuitos por mes calendario                                             |
+| `WHATSAPP_FREE_SERVICE_WARN_AT` | `800`                | umbral de aviso (≤ mensual)                                                                   |
+| `LICENSE_ACTIVE_WA_TEMPLATE`    | vacío                | nombre de la plantilla de utilidad de licencia activa (p. ej. `service_activated`); ver §4    |
 
 Guarda los secretos en el almacén de secretos del host. El token y los números de los destinatarios nunca se
 registran en los logs.
@@ -130,10 +131,33 @@ Plantillas (regístralas en WhatsApp Manager con estos nombres, categoría **Uti
 | `payment_confirmed`         | id del pedido       |                           |                    |              |           |
 | `purchase_details`          | id del pedido       | producto × cantidad       | estado del pedido  |              |           |
 | recordatorio de renovación¹ | dominio             | fecha de vencimiento      | enlace a Mi cuenta |              |           |
+| licencia activa²            | nombre              | dominio                   | título del plan    | usuarios     |           |
 
 ¹ Nombre configurado en `RENEWAL_REMINDER_WA_TEMPLATE` (utilidad), enviado solo por el trabajo de
 recordatorios 1 día antes del vencimiento y, por defecto, solo después de la aprobación del directorio
 ([customer-accounts.es.md](customer-accounts.es.md)).
+
+² Nombre configurado en `LICENSE_ACTIVE_WA_TEMPLATE` (regístrala como `service_activated`, categoría **Utility**,
+idioma `WHATSAPP_TEMPLATE_LANGUAGE`). La envía solo el código —una vez por pedido, cuando el pedido pasa a
+`active` (activación inmediata después del pago o liberación de finanzas; [automatic-sale.es.md](automatic-sale.es.md))—,
+nunca los agentes. `{{1}}` es la razón social de facturación del pedido; si no hay, el nombre legal del cliente;
+si no, el nombre del lead; si no, `cliente`; `{{2}}` el dominio (`tu dominio` si falta); `{{3}}` el título del plan;
+`{{4}}` la cantidad de usuarios. Cuerpo de ejemplo: «Hola EMPRESA FICTICIA S.R.L.: tu servicio Starter seat para
+example.bo (2 usuarios) ya está activo.» Controles, todos con falla cerrada:
+
+- **Aprobación.** Antes de crear el mensaje (y otra vez en la entrega) el código lee la plantilla desde WhatsApp
+  Manager: `GET https://graph.facebook.com/<WHATSAPP_GRAPH_VERSION>/<WHATSAPP_WABA_ID>/message_templates?name=<name>&fields=name,status,category,language`
+  (el mismo token). Solo se envía si coinciden exactamente el nombre y el idioma con `status=APPROVED` y
+  `category=UTILITY`. Las respuestas se guardan en caché 10 minutos por proceso; los errores no se guardan y
+  equivalen a "no aprobada" (se registra el código de motivo: `template_not_configured`, `template_not_found`,
+  `template_not_approved`, `template_category_not_utility`, `template_status_unavailable`). Variable sin
+  definir → ninguna llamada a Graph.
+- **Política de envío.** `license_active` es una plantilla del sistema: `never` salvo que el pedido esté
+  `active`; `auto` en un hilo iniciado por el cliente o con consentimiento transaccional; si no, un borrador
+  para el directorio, como con toda plantilla.
+- **Destinatario.** Solo un lead cuyo canal de contacto es WhatsApp; los demás reciben solo el correo.
+- **Como máximo una vez.** El worker de avisos de pedido marca el paso de WhatsApp antes de enviar; una caída a
+  mitad del envío nunca se repite. Una falla de Graph no se reintenta (outbox `failed`, como con todo mensaje).
 
 Los valores de los parámetros son texto en español para el cliente, nunca vacíos, y el cuerpo renderizado
 reutiliza las mismas cadenas (solo cambia el texto mostrado; las fechas guardadas siguen en ISO /
@@ -231,6 +255,9 @@ todo.
   un enlace de traspaso al agente de voz web).
 - Todavía no hay una plantilla de seguimiento de casos para respuestas humanas después de 24 h; usa una
   plantilla de utilidad existente o escala.
+- Solo la plantilla de licencia activa se verifica contra WhatsApp Manager antes de enviarla; las demás
+  plantillas se envían tal como están configuradas (Meta rechaza una no aprobada y el mensaje del outbox queda
+  `failed`).
 - Los ids de usuario con alcance de negocio de Meta (si un webhook omite `from`) todavía no se manejan; el
   parser descarta esos mensajes.
 - Un solo número de teléfono del negocio por despliegue.

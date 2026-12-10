@@ -51,7 +51,8 @@ src/
                    WhatsAppClient + WhatsAppWebhookVerifier, PostCallWebhookVerifier + ElevenLabsAccount,
                    EmailSender, DocumentStorage, GoogleOidcClient (accounts.ts), InvoicingProvider +
                    InboundEmailSource + EmailWebhookVerifier (invoicing.ts), AnalyticsSink (analytics.ts),
-                   ResellerProviderClient, FinanceWebhookSender, LicenseActiveWhatsAppHook (reseller-provider.ts)
+                   ResellerProviderClient, FinanceWebhookSender, LicenseActiveWhatsAppHook (reseller-provider.ts),
+                   WhatsAppTemplateStatusReader (whatsapp.ts)
   application/     Casos de uso: cotización, cobro, eventos de pago, aprovisionamiento, mensajería, CRM, KB,
                    sincronización de la KB, privacidad, finanzas, directorio, pasarela de canal (WhatsApp
                    entrante) + WhatsApp saliente, analítica (métricas, vacíos de la KB, barrido de abandono),
@@ -59,15 +60,16 @@ src/
                    uso de canales, cuentas de clientes (cuenta, autenticación del cliente, recordatorios de
                    renovación), facturación SIAT (identidad de facturación, worker de solicitudes de factura,
                    respuestas del proveedor, prueba de humo), control de saldo del proveedor reseller
-                   (rc-balance-service, rc-release-service, rc-alerts, rc-limits-service)
+                   (rc-balance-service, rc-release-service, rc-alerts, rc-limits-service), aviso de licencia activa
+                   (license-active-notifier + hook de WhatsApp, outbox order_notices)
   adapters/        postgres/ (pg + pgvector), memory/, payments/fake-provider.ts,
                    payments/kaia-pay/{rest-provider,webhook-verifier}.ts, embeddings/, tabla de precios en
                    archivo, pasarela de canal que registra, whatsapp/{graph-client,webhook,fake-client}.ts,
                    analytics/ (sumideros no-op y PostHog), elevenlabs/{webhook,account}.ts,
                    email/ (remitente Resend, cliente de Resend Inbound, verificador de webhooks Svix, fakes),
                    storage/ (no configurado + memoria), postgres/fiscal-documents.ts, invoicing/ (no
-                   configurado, proveedor por correo, mock, hook no-op de licencia por WhatsApp),
-                   google/oidc.ts, reseller-provider/{http-client,fake-client,workspace-wholesaler,finance-webhook}.ts
+                   configurado, proveedor por correo, mock), google/oidc.ts, whatsapp/template-status.ts (control de
+                   aprobación), reseller-provider/{http-client,fake-client,workspace-wholesaler,finance-webhook}.ts
   products/        plugin de workspace + plugins stub (virtual-card, mobile-topup, software-subscription)
   mcp/             tools.ts (catálogo), roles.ts (listas de permitidos por rol, denegar por defecto: attention,
                    web_attention, sales, support, marketing, finance_supervisor, ceo, qa, channel_gateway),
@@ -408,7 +410,9 @@ hábiles) hasta que finanzas los libera (`pnpm rc:release` o `POST /admin/rc/rel
 (guardados en la BD y auditados, ajustables con `pnpm rc:limits` o `/admin/rc/limits`; el tipo de cambio
 USD→moneda de la cuenta con `pnpm rc:fx` o `/admin/rc/fx-rate`) envían todo lo demás a personas; antes de cada
 llamada al proveedor reseller se escribe un asiento `rc_order_attempt` en el libro mayor de solo anexado del proveedor (`rc_ledger`, único
-por pedido), así que nada se compra dos veces. Nada mueve dinero (ni recargas ni reembolsos). La facturación
+por pedido), así que nada se compra dos veces. Cada activación (inmediata o liberada) escribe una fila durable
+`order_notices` en su transacción y el cliente recibe el correo de "licencia activa" y, cuando Meta la aprobó, la
+plantilla de WhatsApp exactamente una vez ([docs/automatic-sale.es.md](docs/automatic-sale.es.md)). Nada mueve dinero (ni recargas ni reembolsos). La facturación
 tributaria no es un paso del control: la transacción del pago verificado la encola una vez por cobro en ambas
 rutas (ver Facturación SIAT más abajo). Detalles: [docs/reseller-provider-balance.es.md](docs/reseller-provider-balance.es.md).
 

@@ -74,10 +74,20 @@ export interface FinanceWebhookSender {
   ): Promise<{ ok: boolean; deliveryId: string; status: string }>;
 }
 
+/** Outcome of the WhatsApp licence-active notice (reason codes only, never contact data). */
+export interface LicenseActiveWhatsAppOutcome {
+  /** sent; draft = waiting for board approval (send policy); blocked = never band; skipped; failed. */
+  status: 'sent' | 'draft' | 'blocked' | 'skipped' | 'failed';
+  reason: string | null;
+}
+
 /**
- * WhatsApp "licence active" notice after a held activation is released. Outside the 24 h service window it
- * needs an approved Meta utility template, which does not exist yet: the default adapter is a no-op.
+ * WhatsApp "licence active" notice once an order is `active` (instant activation or finance release), called
+ * by the order-notice worker at most once per order. The real implementation
+ * (`WhatsAppLicenseActiveHook`, application layer) sends the approved utility template
+ * `LICENSE_ACTIVE_WA_TEMPLATE` through the send policy and the WhatsApp outbox; it is a no-op (`skipped`)
+ * while the template is unset or not APPROVED at Meta.
  */
 export interface LicenseActiveWhatsAppHook {
-  notifyLicenseActive(orderId: string): Promise<void>;
+  notifyLicenseActive(orderId: string): Promise<LicenseActiveWhatsAppOutcome>;
 }

@@ -79,6 +79,7 @@ process exits naming the variables (never their values).
 | `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_WABA_ID`                          | —                             | numeric ids, required when enabled                                                         |
 | `WHATSAPP_GRAPH_VERSION`                                                | `v27.0`                       | Graph API version                                                                          |
 | `WHATSAPP_FREE_SERVICE_MONTHLY` / `_WARN_AT`                            | `1000` / `800`                | monthly free service messages (UTC month) and warning threshold                            |
+| `LICENSE_ACTIVE_WA_TEMPLATE`                                            | empty                         | utility template of the licence-active notice; sent only while Meta reports it APPROVED    |
 | `BOARD_TOKEN` / `BOARD_TOKEN_SHA256` / `BOARD_ACTOR`                    | —                             | board CLI only (see §6)                                                                    |
 | `POSTHOG_API_KEY` / `POSTHOG_HOST`                                      | —                             | optional analytics; set both or neither; host https (e.g. `https://eu.i.posthog.com`)      |
 | `ANALYTICS_PSEUDONYM_KEY`                                               | —                             | secret ≥ 32 chars; without it PostHog stays disabled (warning at boot)                     |

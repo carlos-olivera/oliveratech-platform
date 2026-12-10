@@ -40,6 +40,7 @@ import type {
   LedgerEntry,
   LedgerEntryInput,
   Order,
+  OrderNotice,
   OutboxMessage,
   PaymentEventRecord,
   Quote,
@@ -334,6 +335,7 @@ export function createMemoryRepos(): MemoryRepos {
   const jobs = new Table<InvoiceJob>();
   const smokeJobs = new Table<InvoiceSmokeJob>();
   const inbound = new Table<InboundEmail>();
+  const notices = new Table<OrderNotice>();
   const webhookDeliveries = new Map<string, Date>();
   const conflict = (what: string) => new DomainError('conflict', `Duplicate record (${what})`);
   /** Same as the Postgres CHECK: a reply matches a real job or a smoke job, never both. */
@@ -425,6 +427,7 @@ export function createMemoryRepos(): MemoryRepos {
       invoiceJobs: jobs.all(),
       invoiceSmokeJobs: smokeJobs.all(),
       inboundEmails: inbound.all(),
+      orderNotices: notices.all(),
     }),
     leads: {
       insert: async (l) => leads.put(l.id, l),
@@ -502,6 +505,17 @@ export function createMemoryRepos(): MemoryRepos {
       insert: async (o) => orders.put(o.id, o),
       get: async (id) => orders.get(id),
       listForLead: async (id) => orders.all().filter((o) => o.leadId === id),
+      listStalledForAdvance: async (before, limit) =>
+        orders
+          .all()
+          .filter(
+            (o) =>
+              (o.state === 'data_confirmed' || (o.state === 'paid' && o.confirmation !== null)) &&
+              o.updatedAt.getTime() < before.getTime(),
+          )
+          .sort((a, b) => a.updatedAt.getTime() - b.updatedAt.getTime() || a.id.localeCompare(b.id))
+          .slice(0, limit)
+          .map((o) => o.id),
       transition: async (
         id: string,
         from: OrderState,
@@ -1494,6 +1508,41 @@ export function createMemoryRepos(): MemoryRepos {
       listForSubscription: async (id) => reminders.all().filter((r) => r.subscriptionId === id),
       deleteForSubscription: async (id) => reminders.deleteWhere((r) => r.subscriptionId === id),
     },
+    orderNotices: {
+      insertIfNew: async (n) => {
+        if (notices.all().some((x) => x.orderId === n.orderId && x.kind === n.kind)) return false;
+        notices.put(n.id, n);
+        return true;
+      },
+      get: async (orderId, kind) =>
+        notices.all().find((x) => x.orderId === orderId && x.kind === kind) ?? null,
+      listDue: async (now, limit) =>
+        notices
+          .all()
+          .filter((x) => memoryNoticeClaimable(x, now))
+          .sort((a, b) => a.nextAttemptAt.getTime() - b.nextAttemptAt.getTime() || a.id.localeCompare(b.id))
+          .slice(0, limit)
+          .map((x) => x.id),
+      // Synchronous check-and-set (no await in between): the in-process equivalent of SKIP LOCKED.
+      claim: async (id, now, leaseUntil, token) => {
+        const x = notices.rows.get(id);
+        if (!x || !memoryNoticeClaimable(x, now)) return null;
+        notices.patch(id, {
+          status: 'processing',
+          attempts: x.attempts + 1,
+          lockedUntil: leaseUntil,
+          lockToken: token,
+          updatedAt: now,
+        });
+        return notices.get(id);
+      },
+      patchLeased: async (id, token, p) => {
+        const x = notices.rows.get(id);
+        if (!x || x.lockToken !== token) return false;
+        notices.patch(id, p);
+        return true;
+      },
+    },
     rc: createMemoryRcRepo((id) => orders.get(id)),
   };
 }
@@ -1702,6 +1751,12 @@ function memoryClaimable(x: InvoiceJob, now: Date): boolean {
   if (x.status === 'sending' && x.escalatedAt === null)
     return x.lockedUntil === null || x.lockedUntil.getTime() < now.getTime();
   return false;
+}
+
+/** Same predicate as the Postgres order-notice claim query. */
+function memoryNoticeClaimable(x: OrderNotice, now: Date): boolean {
+  if (x.status === 'pending') return x.nextAttemptAt.getTime() <= now.getTime();
+  return x.status === 'processing' && (x.lockedUntil === null || x.lockedUntil.getTime() < now.getTime());
 }
 
 function memoryInboundClaimable(x: InboundEmail, now: Date): boolean {

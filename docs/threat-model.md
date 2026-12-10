@@ -443,6 +443,15 @@ Only with `OT_RC_ENABLED=true` (details: [reseller-provider-balance.md](reseller
   order. Every order call sends `auto-renew=false`; an answer reporting it ON creates an `escalation` task per
   order and a throttled finance alert. No unverified reseller provider endpoint is called to change it (gap: switched off by
   hand in the reseller provider panel).
+- **Customer notices on activation** (T, I, R): the "licencia activa" notice is code-rendered (no agent input),
+  sent only for an order that is `active` (also a `never` rule of the send policy for the WhatsApp template), once
+  per order (unique `order_notices` row written in the activation transaction, leased claim, e-mail idempotency
+  key; the WhatsApp step is at-most-once) — replays, concurrent releases and replicas cannot spam the customer.
+  The e-mail goes without board approval, as the release path already did (same documented status as the other
+  transactional notices of the gate); the WhatsApp template passes the normal send policy and is sent only while
+  WhatsApp Manager reports it APPROVED / UTILITY (read-only Graph call with the existing token, fail closed,
+  nothing logged but reason codes). A crash-recovery sweep re-runs the guarded `advance` for paid orders whose
+  activation step never ran; it never touches `provisioning` (possible reseller provider purchase) or held orders.
 
 ## Residual risks and open items
 

@@ -289,14 +289,19 @@ describe('Reseller provider gate: fits path (reservation → automatic activatio
     expect(gate?.currency).toBe('BOB');
     // Invoice hook at payment confirmation, exactly once.
     expect(await invoiceTrail(h, q.quoteId)).toEqual({ jobs: 0, tasks: 1 });
-    // No finance alert on the happy path.
-    expect(h.email.sent.filter((m) => m.tag.startsWith('rc_'))).toEqual([]);
+    // No finance alert on the happy path; the customer gets the "licence active" notice (once).
+    expect(h.email.sent.filter((m) => m.tag.startsWith('rc_')).map((m) => m.tag)).toEqual([
+      'rc_license_active',
+    ]);
+    expect(h.waHook?.orderIds).toEqual([q.orderId]);
 
-    // A second advance / webhook never buys again.
+    // A second advance / webhook never buys again, and never notifies again.
     await h.services.fulfillment.advance(q.orderId);
     await payQuote(h, q.quoteId);
     expect(h.rcClient?.calls).toHaveLength(1);
     expect(await invoiceTrail(h, q.quoteId)).toEqual({ jobs: 0, tasks: 1 });
+    expect(tags(h, 'rc_license_active')).toHaveLength(1);
+    expect(h.waHook?.orderIds).toEqual([q.orderId]);
   });
 
   it('re-checks the real balance before buying: no longer fits → awaiting_balance, no reseller provider call', async () => {
