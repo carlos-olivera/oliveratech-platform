@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # Multi-stage build; runtime runs as a non-root user with production dependencies only.
 
-FROM node:20.19-bookworm-slim AS build
+FROM node:26.14-bookworm-slim AS build
 WORKDIR /app
 RUN corepack enable
 COPY package.json pnpm-lock.yaml ./
@@ -10,7 +10,7 @@ COPY tsconfig.json tsconfig.build.json ./
 COPY src ./src
 RUN pnpm build && pnpm prune --prod
 
-FROM node:20.19-bookworm-slim AS runtime
+FROM node:26.14-bookworm-slim AS runtime
 ENV NODE_ENV=production
 WORKDIR /app
 COPY --from=build --chown=node:node /app/node_modules ./node_modules
