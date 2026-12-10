@@ -712,7 +712,8 @@ export class RcBalanceService {
     balanceBeforeMinor: number | null,
     outcome?: ProvisioningOutcome,
   ): Promise<void> {
-    if (outcome?.status === 'succeeded' && outcome.vendorAutoRenew === true) this.raiseAutoRenewOn(order, outcome.externalRef);
+    if (outcome?.status === 'succeeded' && outcome.vendorAutoRenew === true)
+      this.raiseAutoRenewOn(order, outcome.externalRef);
     try {
       const after = await this.readBalance();
       if (after !== null) {
