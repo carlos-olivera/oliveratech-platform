@@ -36,7 +36,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      E2E_RUN_DIR: ${{ runner.temp }}/ot-e2e/run
       E2E_SKIP_BUILD: '1'
       # Pull requests from forks cannot write the Actions cache: read it, never write it.
       CACHE_WRITE: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
@@ -69,6 +68,9 @@ jobs:
           cache-to: ${{ env.CACHE_WRITE == 'true' && 'type=gha,scope=tools,mode=max' || '' }}
       - run: docker pull ghcr.io/railwayapp-templates/postgres-ssl:18@sha256:503144c92a2c5787079f7052209391935ea773b679009a2486401dff8af9997b
       - run: pnpm e2e
+        env:
+          # The runner context is only available at step level.
+          E2E_RUN_DIR: ${{ runner.temp }}/ot-e2e/run
       - name: Upload the run report (scrubbed ledger, guard records, logs that passed the hygiene scan)
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
