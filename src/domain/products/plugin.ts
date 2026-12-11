@@ -58,10 +58,21 @@ export interface Provisioner {
   provision(req: ProvisioningRequest): Promise<ProvisioningOutcome>;
 }
 
+/**
+ * Hold / refusal reason of a renewal of a product with `manualRenewal` (workspace): never provisioned
+ * automatically (annual and monthly alike) — a person renews at the wholesaler panel.
+ */
+export const RENEWAL_REQUIRES_MANUAL = 'renewal_requires_manual';
+
 export interface LifecycleRules {
   supports: ReadonlyArray<'new' | 'renewal'>;
   /** Cancellation is never automated; it opens a case for humans. */
   cancellation: 'case_only';
+  /**
+   * Renewals are never provisioned automatically: a paid renewal is held for a person (`awaiting_human`,
+   * `renewal_requires_manual`), who renews at the wholesaler and applies the order to the subscription.
+   */
+  manualRenewal?: boolean;
   notes: string;
 }
 

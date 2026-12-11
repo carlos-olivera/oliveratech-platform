@@ -24,11 +24,7 @@ export const workspaceFactsSchema = z
   .strict();
 export type WorkspaceFacts = z.infer<typeof workspaceFactsSchema>;
 
-/**
- * Hold / refusal reason of a workspace renewal: renewals are never provisioned automatically (stage 1 of
- * the monthly plan; annual renewals too) — a person renews at the reseller provider panel.
- */
-export const RENEWAL_REQUIRES_MANUAL = 'renewal_requires_manual';
+export { RENEWAL_REQUIRES_MANUAL } from '../../domain/products/plugin.js';
 
 export interface WorkspaceSubscriptionRequest {
   domain: string;
@@ -164,8 +160,11 @@ export function createWorkspacePlugin(opts: WorkspacePluginOptions): ProductType
     lifecycle: {
       supports: ['new', 'renewal'],
       cancellation: 'case_only',
+      // The wholesaler's add-order call must never renew, and no renew call is integrated yet.
+      manualRenewal: true,
       notes:
-        'Renewals reuse the same domain; seat reductions and cancellations are handled by humans via a case.',
+        'Renewals reuse the same domain and are completed by a person (renewed at the wholesaler, then applied ' +
+        'to the subscription); seat reductions and cancellations are handled by humans via a case.',
     },
     confirmationFields: [
       {

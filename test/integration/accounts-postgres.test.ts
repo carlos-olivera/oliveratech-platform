@@ -266,6 +266,8 @@ describe.skipIf(!DATABASE_URL)('customer accounts on Postgres (integration)', ()
       });
       await h.services.accounts.acceptAndCharge({ customerId: c.customer.id, quoteId: q.quote.id });
       await payQuote(h, q.quote.id);
+      // Renewals are completed by a person: renewed at the wholesaler, then applied by the board.
+      await h.services.accounts.applyPaidOrder(q.order.id, { force: true });
       const sub = (await h.repos.subscriptions.get(c.subscription!.id))!;
       h.clock.set(
         new Date(boliviaDayStart(addBoliviaDays(boliviaDay(sub.expiresAt), -7)).getTime() + 16 * 3_600_000),

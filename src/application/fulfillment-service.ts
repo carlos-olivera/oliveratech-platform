@@ -1,6 +1,8 @@
 import { DomainError } from '../domain/errors.js';
 import type { Order } from '../domain/model.js';
-import type { ProvisioningOutcome } from '../domain/products/plugin.js';
+import { type ProvisioningOutcome, RENEWAL_REQUIRES_MANUAL } from '../domain/products/plugin.js';
+import type { Repos } from '../ports/repositories.js';
+
 import { analyticsOf, type AppContext, createBoardTask } from './context.js';
 import type { LicenseActiveNotifier } from './license-active-notifier.js';
 import { loadOrder, transitionOrder } from './orders.js';
@@ -8,6 +10,8 @@ import type { RcBalanceService } from './rc-balance-service.js';
 
 /** `awaiting_balance`: paid, waiting for the wholesaler balance — data can still be confirmed meanwhile. */
 const CONFIRMABLE_STATES: readonly Order['state'][] = ['quoted', 'charge_issued', 'paid', 'awaiting_balance'];
+/** Paid states from which a manual renewal is moved to a person (never further toward provisioning). */
+const MANUAL_RENEWAL_HOLDABLE: readonly Order['state'][] = ['paid', 'data_confirmed', 'awaiting_balance'];
 
 /**
  * Double confirmation of provisioning data and code-driven provisioning. Provisioning runs only
@@ -26,6 +30,51 @@ export class FulfillmentService {
 
   private gateFor(order: Order): RcBalanceService | null {
     return this.rc?.appliesTo(order.productType) ? this.rc : null;
+  }
+
+  /** A renewal of a product whose renewals are completed by a person (workspace): never provisioned by code. */
+  requiresManualRenewal(order: Order): boolean {
+    return (
+      order.operation === 'renewal' &&
+      this.ctx.products.get(order.productType).lifecycle.manualRenewal === true
+    );
+  }
+
+  /**
+   * Inside a transaction: a paid manual renewal → `awaiting_human` (`renewal_requires_manual`) with ONE board
+   * task (the guarded transition makes it once per order), and any wholesaler reservation/gate of the order
+   * released so no balance stays reserved for it. Used in the payment transaction, by `advance` and by the
+   * wholesaler release run. The invoice job of the payment is unaffected (written in the payment transaction).
+   */
+  async holdManualRenewalIn(tx: Repos, order: Order, now: Date): Promise<Order> {
+    const held = await transitionOrder(tx, order, 'awaiting_human', now, RENEWAL_REQUIRES_MANUAL);
+    await createBoardTask(tx, this.ctx, {
+      kind: 'account_review',
+      reason: RENEWAL_REQUIRES_MANUAL,
+      orderId: order.id,
+      leadId: order.leadId,
+      refs: order.currentQuoteId ? { quoteId: order.currentQuoteId } : {},
+      createdBy: 'system:fulfillment',
+    });
+    await this.gateFor(order)?.releaseForHoldIn(tx, order.id, RENEWAL_REQUIRES_MANUAL, now);
+    this.ctx.logger.info('paid renewal held for a person', {
+      orderId: order.id,
+      outcome: RENEWAL_REQUIRES_MANUAL,
+    });
+    return held;
+  }
+
+  /** `holdManualRenewalIn` in its own transaction (re-reads the order; under the balance lock when gated). */
+  private async holdManualRenewal(order: Order): Promise<Order> {
+    const gate = this.gateFor(order);
+    const run = () =>
+      this.ctx.tx.run(async (tx) => {
+        if (gate) await tx.rc.lockState();
+        const o = await loadOrder(tx, order.id);
+        if (!MANUAL_RENEWAL_HOLDABLE.includes(o.state)) return o;
+        return this.holdManualRenewalIn(tx, o, this.ctx.clock.now());
+      });
+    return gate ? gate.serialize(run) : run();
   }
 
   /**
@@ -95,6 +144,10 @@ export class FulfillmentService {
   async advance(orderId: string): Promise<Order> {
     const { repos, clock } = this.ctx;
     let order = await loadOrder(repos, orderId);
+    // Renewals never reach the balance claim / provisioning (the add-order call must never renew).
+    if (this.requiresManualRenewal(order)) {
+      return MANUAL_RENEWAL_HOLDABLE.includes(order.state) ? this.holdManualRenewal(order) : order;
+    }
     const gate = this.gateFor(order);
     // Sold with the pending-balance notice: paid → awaiting_balance (released later by finance).
     if (gate && order.state === 'paid') order = await gate.onPaidState(order);

@@ -48,6 +48,8 @@ create_quote (workspace)
 issue_charge ── pending_balance without accepted notice ─► balance_notice_not_accepted (no QR)
 verified charge.paid (PaymentEventService)
   │ tax invoice enqueued IN the payment transaction (enqueueInvoiceInTx) — both paths, once per charge
+  ├─ renewal ─► awaiting_human (renewal_requires_manual) + account_review task; reservation released, gate
+  │             stops counting; nothing is bought — a person renews at the provider panel (§2 "Renovaciones")
   ├─ reserved: reservation pinned; after data confirmation:
   │     live balance − other reservations ≥ required ? ─► provisioning: rc_order_attempt row, provider add order
   │                                                         ├─ ok ─► active, reservation consumed, rc_debit,
@@ -87,6 +89,14 @@ awaiting_human | cancelled`. Cuenta como pagado (`PAID_OR_LATER`, `isOrderPaid`)
   (`[12, 1]`, etapa 1 del plan mensual, [products.es.md](products.es.md)): se cotiza solo con entradas de precio
   explícitas `termMonths: 1` (nunca el precio mensual del plan anual) y se costea con la cifra `monthly` de la
   tabla de costos (si no, `fallback_quote`).
+- **Renovaciones**: el código nunca las compra (anuales y mensuales por igual). La llamada de alta de pedido nunca
+  debe renovar y la llamada de renovación del proveedor no está integrada: una renovación pagada pasa a
+  `awaiting_human` (`renewal_requires_manual`, una tarea `account_review`) en la transacción del pago, su reserva
+  se libera (fila `reservation_release` del libro, detalle `held:renewal_requires_manual`) y su control deja de
+  contar para el tope diario. `advance` y la ejecución de liberación retienen igual las renovaciones pagadas
+  antes (resultado `held` de la liberación), y el adaptador rechaza `operation=renewal` sin llamar al proveedor.
+  Una persona renueva en el panel del proveedor y luego ejecuta `pnpm board subscription-apply-order <orderId>`
+  ([automatic-sale.es.md §1](automatic-sale.es.md)).
 - **Saldo ilegible al cotizar → pending_balance** (registrado como `rc_balance_unavailable`): al cliente se le
   informa el plazo diferido en lugar de rechazarlo; no se compra nada hasta que una lectura real posterior lo
   cubra. Al activar, un saldo ilegible también significa `awaiting_balance`. La ejecución de liberación con un

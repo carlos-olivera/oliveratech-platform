@@ -46,6 +46,8 @@ create_quote (workspace)
 issue_charge ── pending_balance without accepted notice ─► balance_notice_not_accepted (no QR)
 verified charge.paid (PaymentEventService)
   │ tax invoice enqueued IN the payment transaction (enqueueInvoiceInTx) — both paths, once per charge
+  ├─ renewal ─► awaiting_human (renewal_requires_manual) + account_review task; reservation released, gate
+  │             stops counting; nothing is bought — a person renews at the provider panel (§2 "Renewals")
   ├─ reserved: reservation pinned; after data confirmation:
   │     live balance − other reservations ≥ required ? ─► provisioning: rc_order_attempt row, provider add order
   │                                                         ├─ ok ─► active, reservation consumed, rc_debit,
@@ -83,6 +85,13 @@ activación". Provisioning data can still be confirmed while waiting.
   at `create_quote`). With `WORKSPACE_MONTHLY_ENABLED=true` the 1-month term is added (`[12, 1]`, stage 1 of the
   monthly plan, [products.md](products.md)): it is priced only by explicit `termMonths: 1` price entries (never
   the annual per-month price) and costed with the cost table's `monthly` figure (else `fallback_quote`).
+- **Renewals**: never bought by code (annual and monthly alike). The add-order call must never renew and the
+  provider's renew call is not integrated: a paid renewal goes to `awaiting_human` (`renewal_requires_manual`,
+  one `account_review` task) in the payment transaction, its reservation is released (ledger
+  `reservation_release`, detail `held:renewal_requires_manual`) and its gate stops counting toward the daily
+  cap. `advance` and the release run hold renewals paid earlier the same way (release result `held`), and the
+  adapter refuses `operation=renewal` without calling the provider. A person renews at the provider panel, then
+  runs `pnpm board subscription-apply-order <orderId>` ([automatic-sale.md §1](automatic-sale.md)).
 - **Balance unreadable at quote time → pending_balance** (logged `rc_balance_unavailable`): the customer is
   told the delayed ETA instead of being refused; nothing is bought until a later real read covers it. At
   activation time an unreadable balance also means `awaiting_balance`. The release run with an unreadable

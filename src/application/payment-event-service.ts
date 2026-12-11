@@ -370,6 +370,21 @@ export class PaymentEventService {
           invoiceJob,
         };
       }
+      // Renewals completed by a person (workspace): held here, in the payment transaction, so the account
+      // step records `held_for_review` (the subscription is extended only after the manual renewal, by
+      // `pnpm board subscription-apply-order`) and no reservation is pinned. The invoice job above stands.
+      if (this.fulfillment.requiresManualRenewal(paid)) {
+        await this.fulfillment.holdManualRenewalIn(tx, paid, now);
+        return {
+          status: 'processed',
+          outcome: 'paid_renewal_held_manual',
+          // Post-commit: the payment confirmation to the customer (`advance` leaves the held order alone).
+          paidOrderId: order.id,
+          accountOrderId: order.id,
+          analytics: confirmed(true),
+          invoiceJob,
+        };
+      }
       // Wholesaler gate: paid time (SLA base) and the reservation pinned until the activation.
       if (this.rc?.appliesTo(order.productType)) await this.rc.onPaidInTx(tx, order.id, now);
       return {

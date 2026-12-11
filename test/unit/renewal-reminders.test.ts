@@ -111,6 +111,8 @@ describe('renewal reminders (30/15/7/1 days, approval by default)', () => {
     });
     await h.services.accounts.acceptAndCharge({ customerId: c.customer.id, quoteId: q.quote.id });
     await payQuote(h, q.quote.id);
+    // The person renewed at the wholesaler and applied the order (renewals are never automatic).
+    await h.services.accounts.applyPaidOrder(q.order.id, { force: true });
     const res = await h.services.messaging.approveDraft(r.items[0]!.messageId!, 'board:test');
     expect(res).toMatchObject({ status: 'failed', failure: 'reminder_stale' });
     expect(h.email.sent.filter((m) => m.tag === 'renewal_reminder')).toHaveLength(0);

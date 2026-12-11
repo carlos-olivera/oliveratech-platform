@@ -57,6 +57,30 @@ minutos de antigüedad. Repetirlo es seguro: las transiciones son compare-and-se
 saldo en vivo bajo su bloqueo y la fila `rc_order_attempt` es única por pedido. Los pedidos en `provisioning`
 (puede haber ocurrido una llamada al proveedor reseller) y los pedidos retenidos nunca se tocan.
 
+### Las renovaciones siempre las completa una persona
+
+Una **renovación** pagada de workspace (anual o mensual, por `create_quote` genérico o por "Mi cuenta") nunca
+llega a la reserva de saldo ni al proveedor reseller: la llamada de alta de pedido del proveedor nunca debe usarse
+para renovar y todavía no hay una llamada de renovación integrada. El control está en la capa de aplicación
+(`FulfillmentService.requiresManualRenewal`, según `lifecycle.manualRenewal` del plugin):
+
+- **En la transacción del pago** el pedido pasa `paid → awaiting_human` (`renewal_requires_manual`) con UNA
+  tarea `account_review` (motivo `renewal_requires_manual`, referencias pedido/lead/cotización). Cualquier
+  reserva del pedido se libera (fila `reservation_release` del libro, detalle `held:renewal_requires_manual`) en
+  lugar de fijarse, y su control deja de contar para el tope diario. El trabajo de factura escrito en la misma
+  transacción se mantiene; el cliente igual recibe `payment_confirmed`; el paso de cuenta registra
+  `held_for_review` (la suscripción no cambia).
+- **`advance`** (confirmación de datos, el barrido de estancados) y la **ejecución de liberación de finanzas**
+  (`awaiting_balance`) aplican la misma retención a renovaciones pagadas antes de que existiera este control
+  (`held: renewal_requires_manual` en el resultado; las reservas fijadas se liberan). Defensa en profundidad: el
+  adaptador del proveedor reseller rechaza `operation=renewal` (`renewal_requires_manual`) y un plazo ausente
+  (`rc_term_missing`) sin ninguna llamada al proveedor.
+
+Cierre manual: renovar la suscripción en el panel del proveedor reseller por el plazo y los usuarios del pedido,
+luego `pnpm board subscription-apply-order <orderId>`, que extiende la suscripción por el plazo del pedido (desde
+el vencimiento actual, o desde el pago si ya venció) y registra el pedido como su última renovación; avisar al
+cliente y resolver la tarea. El pedido queda en `awaiting_human` como registro del paso manual.
+
 ## 2. WhatsApp `service_activated`
 
 Consulta [whatsapp.es.md §4](whatsapp.es.md). `LICENSE_ACTIVE_WA_TEMPLATE` (vacía = apagado) nombra una
@@ -84,7 +108,7 @@ Configuración de producción supuesta para "automático": `PAYMENT_PROVIDER=kai
 | 3   | Factura encolada en la misma transacción (o nada con "sin factura")                                                                  | `enqueueInvoiceInTx`                                                                            | Sí (fila `invoice_jobs`)                                                                                                                                                                    | `INVOICING_ENABLED=false` → tarea `invoice_due` (factura manual, `pnpm board record-invoice`)                                                                        |
 | 4   | Cliente + suscripción (pendiente) a partir del pedido pagado                                                                         | `AccountService.applyPaidOrder` después del commit + `accounts.sync` cada 5 min                 | Sí                                                                                                                                                                                          | La primera compra de un cliente siempre abre una tarea `account_review` `customer_billing_data_missing` (no bloquea; ver §4 C)                                       |
 | 5   | Mensaje `payment_confirmed`                                                                                                          | `PaymentEventService.afterPaid` → `MessagingService.send`                                       | Leads de WhatsApp con un hilo iniciado por el cliente (o consentimiento transaccional): sí, plantilla de utilidad                                                                           | Sin hilo/consentimiento → borrador para el directorio; los leads de correo/web no tienen adaptador saliente (no se entrega nada, ver §4 A)                           |
-| 6   | Precondición de confirmación de datos (dominio + correo del administrador, leídos de vuelta)                                         | `confirm_provisioning_data` (agente de ventas / web por MCP)                                    | Sí — lo hace el agente antes o después del pago, sin personas                                                                                                                               | Las renovaciones de "Mi cuenta" no tienen paso de confirmación (ver §4 B)                                                                                            |
+| 6   | Precondición de confirmación de datos (dominio + correo del administrador, leídos de vuelta)                                         | `confirm_provisioning_data` (agente de ventas / web por MCP)                                    | Sí — lo hace el agente antes o después del pago, sin personas                                                                                                                               | Las renovaciones quedan retenidas para una persona al pagar (ver §1, §4 B)                                                                                           |
 | 7   | Control de saldo: saldo en vivo − otras reservas, topes en USD × tipo de cambio, fila contra doble compra                            | `RcBalanceService.claimActivation`                                                              | Sí                                                                                                                                                                                          | No cubierto / ilegible → `awaiting_balance` (liberación de finanzas); por encima de los topes / el intento ya existe → `awaiting_human`                              |
 | 8   | Pedido al proveedor reseller (`add`, `auto-renew=false`), libro mayor, reserva consumida                                             | aprovisionador de workspace → `HttpResellerProviderClient`, `onProvisionedIn`                   | Sí                                                                                                                                                                                          | El proveedor rechaza / no responde a tiempo → `failed` + tarea `provisioning_failure`; renovación automática ACTIVA → tarea `escalation`                             |
 | 9   | Pedido `active` + fila `order_notices` (misma transacción)                                                                           | `FulfillmentService.provisionClaimed`                                                           | Sí (**nuevo**)                                                                                                                                                                              | —                                                                                                                                                                    |
@@ -107,11 +131,10 @@ Ninguna CLI forma parte del camino feliz: `pnpm board record-invoice` (facturaci
   el id y no entrega nada), y un lead sin hilo iniciado por el cliente ni consentimiento transaccional genera un
   borrador para el directorio. Sí reciben los correos de licencia activa y de factura. Hay que decidir si se
   agrega una versión por correo de `payment_confirmed`.
-- **B. Las renovaciones de "Mi cuenta" no son automáticas.** El pedido de renovación del portal no tiene paso de
-  confirmación de datos de aprovisionamiento, así que se detiene en `paid` (o `awaiting_balance`), y el adaptador
-  del proveedor reseller solo coloca pedidos **nuevos** (`add.json`) — una renovación debe usar la llamada de
-  renovación del proveedor, todavía no verificada. Hasta que ambas cosas se decidan y verifiquen, las renovaciones
-  necesitan una persona (y no deben confirmarse como un `add`).
+- **B. Las renovaciones no son automáticas.** Se aplica en el código (§1 "Las renovaciones siempre las completa
+  una persona"): toda renovación pagada queda retenida para una persona y nunca llega a la llamada de alta de
+  pedido. Automatizarlas requiere la llamada de renovación del proveedor (todavía no verificada) — se difiere a la
+  etapa 2 del plan mensual ([products.es.md](products.es.md)).
 - **C. `account_review: customer_billing_data_missing`** se abre para cada cliente nuevo aunque la identidad de
   facturación del pedido normalmente trae NIT y razón social. No bloquea la venta; completar de antemano el
   registro del cliente con la identidad de facturación (y descartar la tarea cuando esté completo) es decisión
