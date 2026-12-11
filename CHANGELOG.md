@@ -7,6 +7,25 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+### Added: payment feedback and resume for the website chat widget
+
+- `GET /public/web-agent/payment-status?cid=<ElevenLabs conversation id>`: the widget polls it to learn that the QR
+  was paid. Returns only `{status, domain}` (`none` | `awaiting_payment` | `paid` | `active` | `expired` |
+  `review`) of the most recent order (last 24 h, charged) of the lead the conversation is linked to; read-only,
+  never calls the payment gateway provider; unknown, unlinked and erased answer the same `none`.
+- `POST /public/web-agent/resume` `{"cid"}`: when a closed chat is reopened in the same browser, mints a single-use
+  15-minute handoff token (new reason `web_resume`, ≤ 10 per lead per 24 h, a newer one revokes the older) that the
+  widget passes as the `handoff_token` dynamic variable; `resume_handoff` redeems it (`source_channel: "web"`,
+  `web_attention` only) and links the new conversation to the lead. Agents cannot mint it.
+- Both routes share the status route's CORS allow-list; per-IP limit `PUBLIC_PAYMENT_STATUS_RATE_LIMIT_PER_MINUTE`
+  (default 60) plus a 20/min per-IP failure brake for unlinked cids; `no-store`.
+- Migration `013_web_resume.sql`: `handoff_links` accepts reason `web_resume` without thread or customer.
+- `issue_charge` `next_step` (charge issued): after the QR the web chat says «Cuando pagues, te confirmo aquí mismo. Si
+  no ves la confirmación en unos minutos, escríbeme "ya pagué".» instead of «Cuando pagues, escríbeme "ya pagué" y te
+  confirmo.» (still said on WhatsApp); «ya pagué» is still answered with `get_order_status`.
+- `CHAT_INACTIVITY_SECONDS` default 300 → 900 (15 min). Docs state the ElevenLabs settings that govern session
+  length (`conversation.max_duration_seconds`, `turn.silence_end_call_timeout`).
+
 ### Fixed: the WhatsApp web-handoff link was held for approval and never reached the customer
 
 - **Price lint false positive** (`src/domain/kb/lint.ts`, shared by the send policy and KB ingestion): rule
