@@ -1,4 +1,5 @@
 import { normalizeEmail } from '../domain/accounts.js';
+import { workspaceAdminDataRequestEs } from '../domain/customer-copy.js';
 import { DomainError } from '../domain/errors.js';
 import type { Order } from '../domain/model.js';
 import {
@@ -83,8 +84,8 @@ export const ADMIN_NAME_QUESTION_ES = '¿Cuál es el nombre y apellido del admin
 
 /**
  * Pre-charge check (issue_charge, before any payment gateway call) of a new Workspace order with the admin
- * setup on: refuses with `workspace_admin_data_missing` and machine-readable `missing` / `invalid` fields
- * plus a `next_step` for the agent. A no-op for every other order and with the flag off.
+ * setup on: refuses with `workspace_admin_data_missing` and machine-readable `missing` / `invalid` fields,
+ * a `customer_message` (neutral Spanish, tú) like the other pre-QR refusals and a `next_step` for the agent. A no-op for every other order and with the flag off.
  */
 export async function assertWorkspaceAdminReady(ctx: AppContext, order: Order): Promise<void> {
   if (!workspaceAdminSetupApplies(ctx, order)) return;
@@ -93,23 +94,31 @@ export async function assertWorkspaceAdminReady(ctx: AppContext, order: Order): 
   const missing = r.problems.filter((p) => p.startsWith('missing:')).map((p) => p.slice('missing:'.length));
   const invalid = r.problems.includes('invalid:contactEmail_on_domain') ? ['contactEmail'] : [];
   const domain = orderDomain(order) ?? 'tu dominio';
-  const steps: string[] = [];
+  const steps: string[] = [
+    'Say customer_message word for word (it asks for everything missing in one message).',
+  ];
   if (missing.some((m) => m !== 'contactEmail'))
     steps.push(
-      `In the admin step ask in ONE short message "${ADMIN_NAME_QUESTION_ES}" (with the admin e-mail if it is ` +
-        'missing too), read the data back and call confirm_provisioning_data with domain, adminEmail, ' +
-        'adminFirstName and adminLastName.',
+      `For the admin data (the approved question is "${ADMIN_NAME_QUESTION_ES}"), read the data back and call ` +
+        'confirm_provisioning_data with domain, adminEmail, adminFirstName and adminLastName.',
     );
   if (missing.includes('contactEmail') || invalid.length > 0)
     steps.push(
-      `Ask for a contact e-mail that does NOT end in @${domain} (e.g. a personal mailbox): Google sends the ` +
-        'link to create the password there, because the new admin mailbox cannot receive mail yet. Read it back ' +
-        'and record it with set_contact_details (customer_confirmed=true).',
+      `The contact e-mail must NOT end in @${domain} (e.g. a personal mailbox): Google sends the link to create ` +
+        'the password there, because the new admin mailbox cannot receive mail yet. Read it back and record it ' +
+        'with set_contact_details (customer_confirmed=true).',
     );
   steps.push('Then call issue_charge again with the same quote_id. Never ask for or mention a password.');
   throw new DomainError(
     'workspace_admin_data_missing',
     'Workspace admin data is incomplete; QR not issued (nothing was charged)',
-    { missing, invalid, problems: r.problems, charged: false, next_step: steps.join(' ') },
+    {
+      missing,
+      invalid,
+      problems: r.problems,
+      charged: false,
+      customer_message: workspaceAdminDataRequestEs({ domain: orderDomain(order), missing, invalid }),
+      next_step: steps.join(' '),
+    },
   );
 }

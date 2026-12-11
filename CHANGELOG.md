@@ -7,6 +7,28 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+### Fixed: «ya está activo» said while the customer's DNS steps were still pending (Workspace admin setup)
+
+- **New customer status `dns_pending`** (`get_order_status` / `find_my_order`, `src/domain/order/customer-status.ts`).
+  With `OT_RC_ADMIN_SETUP_ENABLED`, an order whose admin account exists (setup `admin_created` /
+  `awaiting_domain_verification`) was reported `active` with «¡Listo! … ya está activo». The only completion signal
+  the code has is the existing DNS watch (`pnpm rc:workspace-setup`: verification TXT and Google MX published →
+  setup `active`), so until then the customer now hears «Recibimos tu pago y ya creamos tu cuenta de Google Workspace
+  para {dominio}. Para empezar a usarla faltan estos pasos de DNS: 1) entra a admin.google.com con {admin} y crea tu
+  contraseña …; 2) agrega el registro TXT de verificación …; 3) agrega el registro MX (smtp.google.com, prioridad 1)
+  … Si quieres, te ayudamos con estos pasos.» — leaving out a record the DNS watch already saw. The admin address
+  appears only in `get_order_status` (same conversation); `find_my_order` says «tu usuario administrador». «Ya está
+  activo» only once the setup is `active` (without the confirmation-e-mail sentence: no licence-active e-mail is sent
+  with the setup). `get_order_status` returns `active=false` until then; tool descriptions, `workspace_setup.note`
+  and agent prompts say never to call it active.
+- **Licence-active notices** (e-mail, WhatsApp hook, `license_active` template render) are refused/skipped for an
+  order whose Workspace setup is not finished (`workspaceSetupDone`), not only while the admin is missing.
+- **`workspace_admin_data_missing` carries a `customer_message`** (neutral Spanish, tú) built from the missing /
+  invalid fields, like the other pre-QR refusals (e.g. «Para crear tu cuenta de administrador necesito tu nombre y
+  apellido … Con eso genero tu QR.»); `next_step` tells the agent to say it word for word (e2e finding R7 closed).
+- e2e: S-RC-07/09 and S-WEB-01 assert `dns_pending` and never «ya está activo» after the admin add; S-F8-01 and
+  S-WA-02 assert the refusal's `customer_message`.
+
 ### Fixed: a paid customer never heard about it (payment confirmed, licence active, chat closed) — incident 2026-12-11
 
 - **Contact details before the QR** (new tool `set_contact_details`, roles web_attention, attention, sales; migration

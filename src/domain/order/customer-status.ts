@@ -10,6 +10,7 @@ export const CUSTOMER_ORDER_STATUSES = [
   'pending_payment',
   'paid',
   'activating',
+  'dns_pending',
   'active',
   'in_review',
   'expired',
@@ -24,7 +25,8 @@ export interface CustomerStatusInput {
   paymentWindowClosed: boolean;
   /**
    * Google Workspace admin setup status (`workspace_setups`, OT_RC_ADMIN_SETUP_ENABLED); null/absent when the
-   * order has none. An `active` order whose admin account is not created yet is not active for the customer.
+   * order has none. An `active` order is active for the customer only once its setup is `active` (the public
+   * DNS shows the verification TXT and Google MX, WorkspaceSetupService.checkDomains).
    */
   workspaceSetup?: WorkspaceSetupStatus | null;
 }
@@ -35,8 +37,10 @@ export interface CustomerStatusInput {
  *  - expired: not paid and the QR/quote expired (or the order was cancelled before payment);
  *  - paid: payment verified, provisioning data not confirmed yet;
  *  - activating: paid, provisioning on its way (data confirmed, provisioning, waiting for the wholesaler balance);
- *  - active: licence active (Workspace admin setup on: once the admin account exists; before that activating,
- *    or in_review when the setup failed and a person finishes it);
+ *  - dns_pending: Workspace admin setup on, the admin account exists but the domain records (verification TXT,
+ *    Google MX) are not seen in the public DNS yet — the customer still has steps to do;
+ *  - active: licence active (Workspace admin setup on: only once the setup is `active`, i.e. both records are
+ *    published; before the admin exists activating, or in_review when the setup failed and a person finishes it);
  *  - in_review: paid but held for a person (awaiting_human after payment, manual renewal, failed provisioning,
  *    cancelled after payment).
  */
@@ -56,6 +60,8 @@ export function customerOrderStatus(i: CustomerStatusInput): CustomerOrderStatus
     case 'active':
       if (i.workspaceSetup === 'admin_pending') return 'activating';
       if (i.workspaceSetup === 'failed') return 'in_review';
+      if (i.workspaceSetup === 'admin_created' || i.workspaceSetup === 'awaiting_domain_verification')
+        return 'dns_pending';
       return 'active';
     case 'failed':
       return 'in_review';
@@ -75,22 +81,42 @@ export function customerOrderStatus(i: CustomerStatusInput): CustomerOrderStatus
 /** How the domain is named in customer messages when the order has none (non-workspace products). */
 const NO_DOMAIN = 'tu compra';
 
+/** What the customer message may say about a Workspace account whose DNS steps are pending (`dns_pending`). */
+export interface DnsPendingDetails {
+  /**
+   * The admin address, only where the customer already gave it in this conversation (get_order_status); null
+   * elsewhere (find_my_order never carries personal data).
+   */
+  adminEmail: string | null;
+  /** Records already seen in the public DNS (`dnsTxtFoundAt` / `dnsMxFoundAt`): their step is left out. */
+  txtFound: boolean;
+  mxFound: boolean;
+}
+
 /**
  * Spanish customer message for a coarse status (neutral, tú). No ids, amounts, plans or contact data; never
  * the words "formato" or "identificador". `qrValidUntilBo` (pending_payment with a live QR, same conversation
- * only) adds when the QR stops being payable.
+ * only) adds when the QR stops being payable. `confirmationEmailed`: a licence-active e-mail goes to the contact
+ * e-mail for this order (never with the Workspace admin setup, which sends the account-created e-mail instead).
  */
 export function customerStatusMessage(
   status: CustomerOrderStatus,
-  o: { domain: string | null; hasContactEmail: boolean; qrValidUntilBo?: string | null },
+  o: {
+    domain: string | null;
+    confirmationEmailed: boolean;
+    qrValidUntilBo?: string | null;
+    dnsPending?: DnsPendingDetails | null;
+  },
 ): string {
   const d = o.domain ?? NO_DOMAIN;
   switch (status) {
     case 'active':
       return (
         `¡Listo! Recibimos tu pago y tu Google Workspace para ${d} ya está activo.` +
-        (o.hasContactEmail ? ' Te enviamos la confirmación a tu correo de contacto.' : '')
+        (o.confirmationEmailed ? ' Te enviamos la confirmación a tu correo de contacto.' : '')
       );
+    case 'dns_pending':
+      return dnsPendingMessageEs(d, o.dnsPending ?? { adminEmail: null, txtFound: false, mxFound: false });
     case 'paid':
     case 'activating':
       return `Recibimos tu pago para ${d}. Estamos terminando la activación; te avisamos por correo apenas esté lista.`;
@@ -109,6 +135,26 @@ export function customerStatusMessage(
       throw new Error(`unknown customer status ${String(never)}`);
     }
   }
+}
+
+/**
+ * Account created, DNS steps pending. Only what the code knows: the admin exists, and which records the public
+ * DNS does not show yet. The password step is always listed (Google's link cannot be seen from here).
+ */
+function dnsPendingMessageEs(domain: string, p: DnsPendingDetails): string {
+  const steps = [
+    `entra a admin.google.com con ${p.adminEmail ?? 'tu usuario administrador'} y crea tu contraseña con el ` +
+      'enlace que te llegó a tu correo de contacto',
+    ...(p.txtFound ? [] : ['agrega el registro TXT de verificación que te muestra la consola']),
+    ...(p.mxFound ? [] : ['agrega el registro MX (smtp.google.com, prioridad 1) para recibir correo']),
+  ];
+  const one = steps.length === 1;
+  return (
+    `Recibimos tu pago y ya creamos tu cuenta de Google Workspace para ${domain}. ` +
+    (one ? 'Para empezar a usarla falta este paso: ' : 'Para empezar a usarla faltan estos pasos de DNS: ') +
+    `${steps.map((x, i) => `${i + 1}) ${x}`).join('; ')}. ` +
+    `Si quieres, te ayudamos con ${one ? 'este paso' : 'estos pasos'}.`
+  );
 }
 
 export const ORDER_NOT_FOUND_MESSAGE_ES =
@@ -160,6 +206,14 @@ export function customerStatusNextStep(
     return (
       say +
       `Offer to check again; call ${recheckTool} again (same arguments) only when the customer asks. ` +
+      NO_ESCALATION_RULE
+    );
+  if (status === 'dns_pending')
+    return (
+      say +
+      'Never say the account or licence is active yet: it becomes active once the domain records are published. If ' +
+      'the customer wants help, ask where they manage their domain DNS and go through the steps one at a time. ' +
+      'Never ask for or mention a password value. ' +
       NO_ESCALATION_RULE
     );
   if (status === 'expired')

@@ -1,5 +1,6 @@
 import { licenseActiveEmailEs } from '../domain/customer-copy.js';
 import type { Order } from '../domain/model.js';
+import { workspaceSetupDone } from '../domain/workspace-setup.js';
 import type { LicenseActiveWhatsAppHook } from '../ports/reseller-provider.js';
 import type { Repos } from '../ports/repositories.js';
 import { accountsOf, type AppContext, createBoardTask } from './context.js';
@@ -106,6 +107,24 @@ export class LicenseActiveNotifier {
         lockedUntil: null,
       });
       logger.warn('licence-active notice dropped', { orderId: n.orderId, errorCode: 'order_not_active' });
+      return true;
+    }
+
+    // Workspace admin setup on this order (never enqueued together, see services.ts; defensive): it says «ya
+    // está activa» only once the setup is done, and the setup sends its own account-created notice instead.
+    if (!workspaceSetupDone(await repos.workspaceSetups.get(order.id))) {
+      await patch({
+        status: 'done',
+        completedAt: clock.now(),
+        emailOutcome: n.emailOutcome ?? 'skipped:workspace_setup',
+        whatsappOutcome: n.whatsappOutcome ?? 'skipped:workspace_setup',
+        lockToken: null,
+        lockedUntil: null,
+      });
+      logger.warn('licence-active notice skipped', {
+        orderId: order.id,
+        errorCode: 'workspace_setup_pending',
+      });
       return true;
     }
 

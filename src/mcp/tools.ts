@@ -553,8 +553,8 @@ export const TOOLS: readonly ToolDefinition[] = [
       'say error.details.customer_message word for word, read the data back, call set_contact_details with ' +
       'customer_confirmed=true after the yes, then issue_charge again with the same quote_id; never escalate for it). ' +
       'New Google Workspace order: then workspace_admin_data_missing (no charge) lists missing admin first/last name or ' +
-      'a missing/invalid contact e-mail (it must not end in @<domain>); follow error.details.next_step, then call ' +
-      'issue_charge again with the same quote_id. ' +
+      'a missing/invalid contact e-mail (it must not end in @<domain>); say error.details.customer_message word for ' +
+      'word, follow error.details.next_step, then call issue_charge again with the same quote_id. ' +
       'Idempotent per quote. Pass through the returned QR link exactly; never build or edit QR links. Payment is ' +
       'confirmed only by the provider webhook. On error, if error.details.retryable is true, say ' +
       'error.details.customer_message word for word and call issue_charge again (same quote_id) only after the customer ' +
@@ -682,7 +682,7 @@ export const TOOLS: readonly ToolDefinition[] = [
   define({
     name: 'set_contact_details',
     description:
-      'Record where we tell the customer that the payment was confirmed and the licence is active. Call it AFTER the ' +
+      'Record where we tell the customer that the payment was confirmed and how the activation goes. Call it AFTER the ' +
       'invoice choice and BEFORE issue_charge (issue_charge refuses with datos_contacto_faltantes until it is recorded). ' +
       'Web chat/voice: contact_email is REQUIRED (an address the customer already uses today, e.g. Gmail — never one on ' +
       'the domain being bought, that mailbox does not exist yet: problem contact_email_on_new_domain), contact_phone ' +
@@ -724,13 +724,14 @@ export const TOOLS: readonly ToolDefinition[] = [
     name: 'get_order_status',
     description:
       'Order state as written by code (the only source for paid/active), plus customer_status (pending_payment, paid, ' +
-      'activating, active, in_review, expired), customer_message and next_step: in a customer conversation say ' +
+      'activating, dns_pending, active, in_review, expired), customer_message and next_step: in a customer conversation say ' +
       'customer_message word for word and follow next_step (never open a case or escalate on your own). Use it in the ' +
       'SAME conversation where the order was created (e.g. after «ya pagué»); in a new chat use find_my_order. ' +
       'order_id is the order_id returned by create_quote (a quote_id is also accepted). poll_provider adds an ' +
       'informational provider status that never confirms payment. Google Workspace orders may carry workspace_setup: ' +
-      'say its customer_status_es (e.g. «en configuración» while the account is being created: active=false) and, ' +
-      'once created, its next_steps_es. Never ask for a password.',
+      'say its customer_status_es (e.g. «en configuración» while the account is being created) and, once created, its ' +
+      'next_steps_es; active=false and never say it is active until the setup is active (dns_pending: account created, ' +
+      'the customer still has to publish the DNS records). Never ask for a password.',
     capabilities: ['order:read'],
     readOnly: true,
     // Bounded only: customer-facing roles get a friendly order_not_found for anything that is not an order of ours.
@@ -744,6 +745,7 @@ export const TOOLS: readonly ToolDefinition[] = [
       const view = await s.orderLookup.customerView(order, {
         recheckTool: 'get_order_status',
         withQrExpiry: true,
+        withAdminEmail: true,
       });
       return {
         ...status,

@@ -92,7 +92,9 @@ async function assertNotActiveYet(t: TestCtx, p: Purchase, expectStatus: 'activa
   );
   t.check(
     `find_my_order (new chat): ${expectStatus}, not active`,
-    found.found === true && found.status === expectStatus,
+    found.found === true &&
+      found.status === expectStatus &&
+      !/ya está activ/.test(String(found.customer_message)),
     found.status,
   );
   const rc = (await rcOrders(t, p.domain))[0];
@@ -104,6 +106,44 @@ async function assertNotActiveYet(t: TestCtx, p: Purchase, expectStatus: 'activa
   t.check(
     'no account-created and no licence-active e-mail yet',
     (await accountMails(t, p)).length === 0 && (await licenceMails(t, p, 1500)).length === 0,
+  );
+}
+
+/**
+ * After the admin add succeeded but before the domain records are published: «cuenta creada, faltan pasos de
+ * DNS» for the customer (get_order_status names the admin, find_my_order in a new chat does not), never «ya está
+ * activo», active=false.
+ */
+async function assertDnsPending(t: TestCtx, p: Purchase) {
+  const st = await t.must('web', 'get_order_status', { order_id: p.orderId }, { cid: p.cid });
+  const msg = String(st.customer_message);
+  t.check(
+    'get_order_status: dns_pending, active=false, «ya creamos tu cuenta … faltan estos pasos de DNS», never «ya está activo»',
+    st.active === false &&
+      st.customer_status === 'dns_pending' &&
+      st.workspace_setup?.status === 'awaiting_domain_verification' &&
+      msg.includes(`ya creamos tu cuenta de Google Workspace para ${p.domain}`) &&
+      msg.includes('faltan estos pasos de DNS') &&
+      msg.includes(`admin.google.com con ${p.adminEmail}`) &&
+      msg.includes('smtp.google.com, prioridad 1') &&
+      !/ya está activ/.test(msg),
+    { active: st.active, customer_status: st.customer_status, setup: st.workspace_setup?.status, msg },
+  );
+  const found = await t.must(
+    'web',
+    'find_my_order',
+    { order_ref: p.orderId.slice(-12), domain: p.domain },
+    { cid: t.conversationId() },
+  );
+  const fmsg = String(found.customer_message);
+  t.check(
+    'find_my_order (new chat): dns_pending, DNS steps without the admin address, never «ya está activo»',
+    found.found === true &&
+      found.status === 'dns_pending' &&
+      fmsg.includes('faltan estos pasos de DNS') &&
+      !fmsg.includes(p.adminEmail) &&
+      !/ya está activ/.test(fmsg),
+    { status: found.status, msg: fmsg },
   );
 }
 
@@ -414,7 +454,8 @@ export const RESELLER: ScenarioDef[] = [
     'D2 (B7): admin add success',
     'Admin added automatically right after the reseller order; reseller order Active; account notice to the contact e-mail',
     'one admin/add.json via the tunnel (confirmed admin e-mail and names, alternate e-mail = contact e-mail) right after add.json; the details ' +
-      'read back Active; setup awaiting_domain_verification; one account-created e-mail to the contact e-mail; no licence-active e-mail',
+      'read back Active; setup awaiting_domain_verification; one account-created e-mail to the contact e-mail; no licence-active e-mail; ' +
+      'customer told «cuenta creada, faltan pasos de DNS» (dns_pending, active=false), never «ya está activo»',
     async () => undefined,
     async (t, p) => {
       const admin = await rcCalls(t, ADMIN, p.domain);
@@ -449,12 +490,7 @@ export const RESELLER: ScenarioDef[] = [
         'no licence-active e-mail (replaced by the account notice)',
         (await licenceMails(t, p)).length === 0,
       );
-      const st = await t.must('web', 'get_order_status', { order_id: p.orderId }, { cid: p.cid });
-      t.check(
-        'get_order_status: account exists, next steps for the customer',
-        st.workspace_setup?.status === 'awaiting_domain_verification' && st.customer_status === 'active',
-        { setup: st.workspace_setup?.status, customer_status: st.customer_status },
-      );
+      await assertDnsPending(t, p);
     },
   ),
   adminSetup(
@@ -491,7 +527,8 @@ export const RESELLER: ScenarioDef[] = [
     'D2 (B7): transient error, then retry success',
     'Admin add fails transiently once; until the retry the order stays waiting; the retry reads the details first and succeeds',
     'first admin/add.json → 503: setup admin_pending with a scheduled retry, nothing says active; the sweeper reads the details (still ' +
-      'WAITING_FOR_ADMIN_DETAILS) BEFORE the second admin/add.json, which succeeds → Active, account notice to the contact e-mail',
+      'WAITING_FOR_ADMIN_DETAILS) BEFORE the second admin/add.json, which succeeds → Active, account notice to the contact e-mail; ' +
+      'then «cuenta creada, faltan pasos de DNS» (dns_pending), never «ya está activo»',
     async (t, domain) => {
       await t.fault('rc', ADMIN, 'transient', { match: { domain }, times: 1 });
     },
@@ -525,6 +562,7 @@ export const RESELLER: ScenarioDef[] = [
         'account-created e-mail to the contact e-mail',
         (await accountMails(t, p)).some((e) => e.keys.to === p.contactEmail?.toLowerCase()),
       );
+      await assertDnsPending(t, p);
     },
   ),
   adminSetup(
