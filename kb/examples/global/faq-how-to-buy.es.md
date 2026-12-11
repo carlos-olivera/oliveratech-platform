@@ -31,8 +31,8 @@ tu propio dominio), tarjetas virtuales prepago, recargas de saldo móvil y suscr
 - **Correo del administrador**: antes de pagar. Debe terminar en tu dominio; esa cuenta se crea con la
   compra y será la que administre la suite. Un Gmail u otro correo externo no sirve.
 - **Factura**: NIT o CI y razón social. Si no nos los das, queda en blanco: la compra va sin factura.
-- **Contacto**: en el chat web, un correo (obligatorio) y, si quieres, un celular; en WhatsApp, tu número
-  es el contacto y el correo es opcional. Solo los usamos para avisarte del pago y de la activación.
+- **Contacto**: en el chat web, un correo (obligatorio) y, si quieres, un celular; en WhatsApp, el correo también es
+  obligatorio y confirmamos tu número como celular de contacto. Solo los usamos para avisarte del pago y de la activación.
 
 Si hablas con nosotros por voz, te pediremos que escribas estos datos en el chat en lugar de dictarlos.
 
