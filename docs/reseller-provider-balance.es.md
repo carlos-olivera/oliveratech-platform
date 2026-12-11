@@ -56,7 +56,7 @@ Solo cifras de ejemplo ficticias (las reales se definen en la configuración del
 ```dotenv
 OT_RC_ACCOUNT_CURRENCY=USD              # lo que muestra el panel de operador
 OT_RC_REPORTED_CURRENCY_LABEL=BOB       # lo que la API de saldo escribe en sellingcurrencysymbol
-# centavos de USD por puesto-mes; un número o {"new":n,"renewal":n} (no existen claves por plazo)
+# centavos de USD por puesto-mes; un número o {"new":n,"renewal":n}, opcionalmente con "monthly":n (plazo de 1 mes)
 OT_RC_COST_TABLE_JSON={"ws-starter":100,"ws-standard":{"new":200,"renewal":190}}
 OT_RC_LOW_BALANCE=48.00                 # USD (aquí 2 × 12 meses de un puesto ws-standard)
 OT_RC_MAX_ORDER_USD=100                 # los topes siguen en USD; tipo de cambio 1
