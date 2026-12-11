@@ -20,12 +20,12 @@ nombres de las variables, y la verificación previa rechaza la corrida si alguno
 de producción (o una clave del modelo, de ElevenLabs o de la plataforma de hosting): quítala o corre
 `env -i PATH="$PATH" HOME="$HOME" pnpm e2e`. T3 rechaza `RAILWAY_TOKEN` / `RAILWAY_API_TOKEN` en el shell.
 
-Dos fases, con la plataforma reiniciada entre ambas: `default` (valores de producción más
-`OT_RC_ADMIN_SETUP_ENABLED=true`, el valor de producción decidido por el dueño) y `variant`
-(`OT_WA_REQUIRE_CONTACT_EMAIL=false` y la detección de tenant existente activada, para probar el bloqueo de
-transferencias). Los reintentos de la cuenta de administrador se adelantan con una mutación registrada en la base
+Dos fases, con la plataforma reiniciada entre ambas: `default` (valores de producción, incluidos
+`OT_RC_ADMIN_SETUP_ENABLED=true` y `WORKSPACE_EXISTING_TENANT_MX_SUFFIXES=google.com,googlemail.com`, variables de
+producción desde el 11 dic 2026) y `variant` (`OT_WA_REQUIRE_CONTACT_EMAIL=false`). Los reintentos de la cuenta de administrador se adelantan con una mutación registrada en la base
 y luego corre el CLI real `rc-workspace-setup` en la imagen de la plataforma (ver `mutations` en `report.json`).
-Esperado sobre `21f8df0`: 63 pass (S-SEED-01 es nuevo) y 5 expected-fail (B6, F5 por configuración, F6 residual, F7, R5).
+Esperado sobre `886a648` con las variables de producción del 11 dic 2026: 64 pass y 4 expected-fail (S-WH-06B F6
+residual, S-STATUS-01 B6, S-UTM-01 F7, S-PAY-04B R5); S-XFER-01 (F5) pasa.
 
 Resultado: `e2e/out/<run-id>/report.md` y `report.json` (ignorados por git; copia en `e2e/out/latest/`).
 `xfail` = bug conocido o decisión pendiente todavía presente; `xpass` = ya no falla: quita la marca;

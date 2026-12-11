@@ -8,8 +8,8 @@
 import type { TestCtx } from './context.js';
 
 /**
- * `default`: production values (+ the owner-decided OT_RC_ADMIN_SETUP_ENABLED). `variant`: OT_WA_REQUIRE_CONTACT_EMAIL
- * =false and the existing-tenant detection on (WORKSPACE_EXISTING_TENANT_MX_SUFFIXES), see e2e/run.sh.
+ * `default`: production values (including OT_RC_ADMIN_SETUP_ENABLED and WORKSPACE_EXISTING_TENANT_MX_SUFFIXES, production
+ * variables since 11 Dec 2026). `variant`: OT_WA_REQUIRE_CONTACT_EMAIL=false, see e2e/run.sh.
  */
 export type Phase = 'default' | 'variant';
 export type CheckStatus = 'pass' | 'fail' | 'xfail' | 'xpass';

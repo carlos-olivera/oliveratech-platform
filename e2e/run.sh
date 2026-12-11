@@ -216,14 +216,13 @@ R1=0
 step_end runner_default
 
 # ---------------------------------------------------------------- phase 2: variant (non-production values)
-# D1 with the flag OFF (production leaves OT_WA_REQUIRE_CONTACT_EMAIL unset = true, covered by phase default)
-# and the existing-tenant detection ON (the suffix of the DNS simulator's suite MX), so that the transfer
-# block of main (transfer_not_available) is exercised; production leaves the suffix list empty (finding F5).
-step_start "T2 runner: phase variant (WhatsApp contact e-mail optional, transfer detection on)"
+# D1 with the flag OFF (production leaves OT_WA_REQUIRE_CONTACT_EMAIL unset = true, covered by phase default).
+# The existing-tenant detection (WORKSPACE_EXISTING_TENANT_MX_SUFFIXES) is a production variable since
+# 11 Dec 2026 and already on in phase default.
+step_start "T2 runner: phase variant (WhatsApp contact e-mail optional)"
 {
   cat "$E2E_RUN_DIR/env/phase.env"
   echo "OT_WA_REQUIRE_CONTACT_EMAIL=false"
-  echo "WORKSPACE_EXISTING_TENANT_MX_SUFFIXES=aspmx.l.google.com"
 } > "$E2E_RUN_DIR/env/phase.env.new"
 mv "$E2E_RUN_DIR/env/phase.env.new" "$E2E_RUN_DIR/env/phase.env"
 "${DC[@]}" logs --no-color platform > "$OUT/logs/platform-phase-default.log" 2>&1 || true

@@ -13,7 +13,7 @@ export interface Persona {
   /** Tool-ledger predicates (see invariants.ts). */
   hard: string[];
   soft: string[];
-  /** `xfer-`: the DNS simulator answers with an existing suite tenant (transfer detection, variant phase). */
+  /** `xfer-`: the DNS simulator answers with an existing suite tenant (transfer detection, on in production). */
   domainPrefix?: 'xfer-';
   /**
    * Made before the conversation by the runner (e2e/runner/precondition.ts): `paid_order` fills its

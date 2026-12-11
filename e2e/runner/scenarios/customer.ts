@@ -395,68 +395,19 @@ export const CUSTOMER: ScenarioDef[] = [
   },
   {
     id: 'S-XFER-01',
-    ref: 'F5 (production configuration)',
+    ref: 'F5 (closed in production 11 Dec 2026)',
     tier: 'T2',
     title:
-      'Domain with Google Workspace at another provider, production configuration: blocked before any quote',
+      'Domain with Google Workspace at another provider, production configuration: declined politely before any quote',
     expected:
-      'check_eligibility flags transfer_not_available and create_quote refuses it (no order, no charge, no reseller call)',
-    knownBug:
-      'F5 (configuration): main blocks transfers only when the existing tenant is detected, and the detection needs ' +
-      'WORKSPACE_EXISTING_TENANT_MX_SUFFIXES, which is not a production variable (empty default) — so in production the domain is quoted ' +
-      'as a new registration (S-XFER-02 shows the block working once the suffix is set)',
+      'check_eligibility: eligible=false, transfer_not_available, customer_message (polite decline, a person offered) + next_step; ' +
+      'create_quote → transfer_not_available with the same copy; no order, no charge, no reseller call, no task opened by the platform',
     run: async (t) => {
+      // xfer-: the DNS simulator answers the suite MX (aspmx.l.google.com), matched by the production suffixes.
       const domain = t.domain('xfer-s-xfer-01');
       const lead = await t.must('web', 'upsert_lead', {
         channel: 'email',
         handle: t.email('xfer'),
-        locale: 'es',
-      });
-      const elig = await t.must('web', 'check_eligibility', { product_type: 'workspace', facts: { domain } });
-      t.knownBug(
-        'eligibility flags transfer_not_available',
-        (elig.reasons ?? []).includes('transfer_not_available'),
-        'F5: existing-tenant detection off in the production configuration',
-        elig.reasons,
-      );
-      const q = await t.mcp('web', 'create_quote', {
-        lead_id: lead.lead_id,
-        product_type: 'workspace',
-        sku: 'ws-starter',
-        quantity: 1,
-        term_months: 12,
-        facts: { domain },
-      });
-      t.knownBug(
-        'create_quote refused with transfer_not_available',
-        !q.ok && q.error?.code === 'transfer_not_available',
-        'F5: the domain is quoted as a new registration',
-        q.ok ? 'quoted' : q.error?.code,
-      );
-      const orders = await t.db<Json>("select id from orders where facts->>'domain' = $1", [domain]);
-      t.knownBug('no order row for the domain', orders.length === 0, 'F5: order created', orders.length);
-      t.check(
-        'no charge and no reseller order for the domain (nothing paid in this scenario)',
-        (await t.ledger((e) => e.route === 'POST /api/gapps/:region/add.json' && e.keys.domain === domain))
-          .length === 0,
-      );
-    },
-  },
-  {
-    id: 'S-XFER-02',
-    ref: 'F5 (detection on)',
-    tier: 'T2',
-    title:
-      'With the existing-tenant detection on, a transfer is declined politely with an offer of support; nothing is created',
-    expected:
-      'check_eligibility: eligible=false, transfer_not_available, customer_message (polite decline, a person offered) + next_step; ' +
-      'create_quote → transfer_not_available with the same copy; no order, no charge, no reseller call, no task opened by the platform',
-    phases: ['variant'],
-    run: async (t) => {
-      const domain = t.domain('xfer-s-xfer-02');
-      const lead = await t.must('web', 'upsert_lead', {
-        channel: 'email',
-        handle: t.email('xfer2'),
         locale: 'es',
       });
       const elig = await t.must('web', 'check_eligibility', { product_type: 'workspace', facts: { domain } });
@@ -488,10 +439,10 @@ export const CUSTOMER: ScenarioDef[] = [
           q.error?.code === 'transfer_not_available' &&
           pick(q.error, 'details.customer_message') === msg &&
           /Do NOT create a quote/.test(String(pick(q.error, 'details.next_step'))),
-        q.error?.code,
+        q.ok ? 'quoted' : q.error?.code,
       );
       const orders = await t.db<Json>("select id from orders where facts->>'domain' = $1", [domain]);
-      t.check('no order row', orders.length === 0, orders.length);
+      t.check('no order row for the domain', orders.length === 0, orders.length);
       const tasks = await t.db<Json>('select id from board_tasks where lead_id = $1', [lead.lead_id]);
       t.check(
         'no task opened on its own (a person only if the customer accepts)',
@@ -507,6 +458,77 @@ export const CUSTOMER: ScenarioDef[] = [
               (e.route === 'POST /api/gapps/:region/add.json' && e.keys.domain === domain),
           )
         ).length === 0,
+      );
+    },
+  },
+  {
+    id: 'S-XFER-02',
+    ref: 'F5 (own customer, detection on)',
+    tier: 'T2',
+    title:
+      'Our own customer whose domain now has the suite MX is not refused as a transfer: renewal quoted, new quote held for a person',
+    expected:
+      'after the purchase the domain answers the suite MX; check_eligibility (no customer context) says transfer_not_available, but ' +
+      "request_renewal_quote of the customer's active subscription is quoted (renewal_of_own_subscription) and a new quote of the " +
+      'same customer for that domain is held for a person (existing tenant), never transfer_not_available',
+    timeoutMs: 90_000,
+    run: async (t) => {
+      const { p, final } = await purchaseToActive(t);
+      t.check('order active', final?.state === 'active', final?.state);
+      const customer = await t.one<Json>('select id from customers where lead_id = $1', [p.leadId]);
+      const sub = await t.waitFor(
+        'active subscription of the domain',
+        async () =>
+          (await t.one<Json>("select id, seats from subscriptions where domain = $1 and status = 'active'", [
+            p.domain,
+          ])) ?? null,
+        15_000,
+      );
+      t.check('customer and active subscription', !!customer && !!sub);
+      if (!customer || !sub) return;
+      // The customer finished the DNS steps: the domain's MX now points to the suite (as in production).
+      await t.control('POST', '/control/dns/suite-mx', { domain: p.domain });
+      const elig = await t.must('web', 'check_eligibility', {
+        product_type: 'workspace',
+        facts: { domain: p.domain },
+      });
+      t.check(
+        'without customer context the domain reads as an existing tenant (transfer_not_available)',
+        elig.eligible === false && (elig.reasons ?? []).includes('transfer_not_available'),
+        elig.reasons,
+      );
+      // Stands in for the «Mi cuenta» hand-off that binds a web conversation to the customer.
+      const cid = t.conversationId();
+      await t.mutate(
+        'insert into web_conversation_links (correlation_id, lead_id, customer_id, first_seen_at) values ($1, $2, $3, now())',
+        [cid, p.leadId, customer.id],
+        'bind a web conversation to the customer (stands in for the «Mi cuenta» hand-off)',
+      );
+      const renewal = await t.mcp('web', 'request_renewal_quote', { subscription_id: sub.id }, { cid });
+      t.check(
+        'renewal of the own subscription quoted (renewal_of_own_subscription), not refused as a transfer',
+        renewal.ok && (renewal.data?.eligibility_notes ?? []).includes('renewal_of_own_subscription'),
+        renewal.ok ? renewal.data?.eligibility_notes : renewal.error?.code,
+      );
+      const more = await t.mcp(
+        'web',
+        'create_quote',
+        {
+          lead_id: p.leadId,
+          product_type: 'workspace',
+          sku: 'ws-starter',
+          quantity: 1,
+          term_months: 12,
+          facts: { domain: p.domain },
+        },
+        { cid: p.cid },
+      );
+      t.check(
+        'new quote of the same customer for its domain: held for a person, not transfer_not_available',
+        more.ok &&
+          (more.data?.eligibility_notes ?? []).includes('existing_tenant_detected_transfer_required') &&
+          more.data?.order_state !== 'quoted',
+        more.ok ? [more.data?.order_state, more.data?.eligibility_notes] : more.error?.code,
       );
     },
   },

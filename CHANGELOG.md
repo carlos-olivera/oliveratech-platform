@@ -7,6 +7,15 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+### Changed: e2e sandbox follows the production variables set on 11 Dec 2026
+
+- `OT_RC_ADMIN_SETUP_ENABLED=true` and `WORKSPACE_EXISTING_TENANT_MX_SUFFIXES=google.com,googlemail.com` are now
+  production variables (86 names): moved from the sandbox-only additions to `e2e/config/production-env-names.txt`,
+  `platform.sandbox.env` and the parity list `production-flags.txt`; phase `variant` no longer injects the suffix.
+- S-XFER-01 (F5, transfer from another provider) is no longer an expected failure: it passes in phase `default`.
+  S-XFER-02 now checks in phase `default` that our own customer, once its domain points to the suite MX, still gets
+  its renewal quoted and a new quote held for a person (DNS simulator control route `POST /control/dns/suite-mx`).
+
 ### Fixed: «ya está activo» said while the customer's DNS steps were still pending (Workspace admin setup)
 
 - **New customer status `dns_pending`** (`get_order_status` / `find_my_order`, `src/domain/order/customer-status.ts`).
