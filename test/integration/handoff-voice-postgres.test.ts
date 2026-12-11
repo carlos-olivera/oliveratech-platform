@@ -17,6 +17,7 @@ import {
   createHarness,
   deliverWa,
   elPostCall,
+  quoteAndCharge,
   signedEl,
   TEST_SUBJECT_PEPPER,
   waInbound,
@@ -128,6 +129,7 @@ describe.skipIf(!DATABASE_URL)('handoff + web voice on Postgres (integration)', 
       '010_order_notices.sql',
       '011_order_contacts.sql',
       '012_workspace_setups.sql',
+      '013_web_resume.sql',
     ]);
     expect(await migrate(pool)).toEqual([]);
     await pool.query(await readFile(join(MIGRATIONS_DIR, '004_handoff_voice.sql'), 'utf8'));
@@ -420,4 +422,57 @@ describe.skipIf(!DATABASE_URL)('handoff + web voice on Postgres (integration)', 
     }
     expect(reports[1]).toEqual(reports[0]);
   }
+
+  it('013: web_resume links need neither thread nor customer; other reasons still do; mint → resume on Postgres', async () => {
+    const at = freshStart();
+    const repos = pgRepos();
+    const { lead } = await leadAndThread(repos, at, 'wr');
+    await expect(
+      pool.query(
+        `INSERT INTO handoff_links (id, token_hash, lead_id, reason, created_by, created_at, expires_at)
+         VALUES ($1, $2, $3, 'quote', 'a', $4, $5)`,
+        [`hof_${run}_wrbad`, 'f'.repeat(64), lead.id, at, new Date(at.getTime() + 60_000)],
+      ),
+    ).rejects.toThrow(/handoff_links_scope_check/);
+    await expect(
+      pool.query(
+        `INSERT INTO handoff_links (id, token_hash, lead_id, thread_id, reason, created_by, created_at, expires_at)
+         VALUES ($1, $2, $3, $4, 'not_a_reason', 'a', $5, $6)`,
+        [`hof_${run}_wrbad2`, 'd'.repeat(64), lead.id, `thr_${run}_wr`, at, new Date(at.getTime() + 60_000)],
+      ),
+    ).rejects.toThrow(/handoff_links_reason_check/);
+
+    const h = await createHarness({
+      repos,
+      tx: pgTx(pool),
+      clock: new ManualClock(at),
+      web: { elevenlabs: true },
+    });
+    const q = await quoteAndCharge(h, { lead: { channel: 'email', handle: `wr_${run}@example.com` } });
+    expect(q.charge.ok).toBe(true);
+    const cid = `conv_${run}_wr_old`;
+    await h.services.handoffs.linkConversation({ agentId: 'w', role: 'web_attention' }, cid, q.leadId);
+    const first = await h.services.handoffs.createWebResumeLink(cid);
+    const second = await h.services.handoffs.createWebResumeLink(cid);
+    expect(second.status).toBe('ok');
+    const links = (await repos.handoffs.listForLead(q.leadId)).filter((l) => l.reason === 'web_resume');
+    expect(links).toHaveLength(2);
+    expect(links.filter((l) => l.revokedAt === null)).toHaveLength(1);
+    expect(
+      await repos.handoffs.countCreatedForLeadSince(q.leadId, 'web_resume', new Date(at.getTime() - 1)),
+    ).toBe(2);
+    if (first.status !== 'ok' || second.status !== 'ok') throw new Error('expected tokens');
+    const web = { agentId: 'agent-web', role: 'web_attention' as const };
+    const fresh = `conv_${run}_wr_new`;
+    expect((await h.executor.execute(web, 'resume_handoff', { token: first.token }, 'c:1', fresh)).ok).toBe(
+      false,
+    );
+    const ok = await h.executor.execute(web, 'resume_handoff', { token: second.token }, 'c:2', fresh);
+    expect(ok.ok).toBe(true);
+    expect((await repos.webConversations.getLink(fresh))?.leadId).toBe(q.leadId);
+    expect((await h.services.webConversations.paymentStatus(fresh)).view).toEqual({
+      status: 'awaiting_payment',
+      domain: 'example-customer.test',
+    });
+  });
 });

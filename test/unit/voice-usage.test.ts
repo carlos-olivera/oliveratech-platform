@@ -398,7 +398,7 @@ describe('GET /public/web-agent/status', () => {
           voice_warn_at_seconds: 420,
           chat_max_session_seconds: 1200,
           voice_inactivity_seconds: 45,
-          chat_inactivity_seconds: 300,
+          chat_inactivity_seconds: 900,
           voice_calls_per_day: 3,
         },
         voice_calls_today: 0,

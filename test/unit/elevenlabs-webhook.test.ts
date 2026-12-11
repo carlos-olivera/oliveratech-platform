@@ -375,7 +375,7 @@ describe('ElevenLabs configuration', () => {
     expect(c.VOICE_WARN_AT_SECONDS).toBe(420);
     expect(c.CHAT_MAX_SESSION_SECONDS).toBe(1200);
     expect(c.VOICE_INACTIVITY_SECONDS).toBe(45);
-    expect(c.CHAT_INACTIVITY_SECONDS).toBe(300);
+    expect(c.CHAT_INACTIVITY_SECONDS).toBe(900);
     expect(c.VOICE_CALLS_PER_SUBJECT_PER_DAY).toBe(3);
     expect(c.VOICE_FORCE_OFF).toBe(false);
     expect(c.HANDOFF_TTL_HOURS).toBe(24);
