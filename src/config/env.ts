@@ -322,6 +322,10 @@ const schema = z
       .string()
       .regex(/^v\d{1,3}\.0$/, 'must look like v27.0')
       .default('v27.0'),
+    /** Graph API origin (tests and the e2e sandbox point it at a simulator); no trailing slash. */
+    WHATSAPP_GRAPH_BASE_URL: httpsUrl
+      .refine((u) => !u.endsWith('/'), 'must not end with a slash')
+      .default('https://graph.facebook.com'),
     WHATSAPP_GRAPH_TIMEOUT_MS: int(10_000, 1000, 30_000),
     WHATSAPP_TEMPLATE_LANGUAGE: z
       .string()

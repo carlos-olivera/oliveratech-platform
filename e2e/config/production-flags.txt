@@ -1,0 +1,19 @@
+# Non-secret production settings whose value is known (from the production environment or docs/deployment.md).
+# The preflight fails if the sandbox value differs. Settings not listed here are unverified (see the report).
+NODE_ENV=production
+STORAGE=postgres
+PAYMENT_PROVIDER=kaia-pay
+PRICE_SOURCE=db
+OT_RC_ENABLED=true
+WHATSAPP_ENABLED=true
+ELEVENLABS_ENABLED=true
+INVOICING_ENABLED=true
+INVOICING_PROVIDER=email
+WORKSPACE_MONTHLY_ENABLED=true
+INVOICE_EMAIL_DIRECT_SEND=true
+DATABASE_SSL=false
+AUTH_GOOGLE_ENABLED=false
+DEV_BOOTSTRAP_AGENTS=false
+KB_SEED_EXAMPLES=false
+DNS_RESOLVER=node
+AUTH_MODE=token

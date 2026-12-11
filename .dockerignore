@@ -9,3 +9,6 @@ kb/private
 test
 docs
 *.md
+e2e/out
+e2e/.local
+e2e-dist

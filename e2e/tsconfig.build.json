@@ -1,0 +1,10 @@
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "rootDir": ".",
+    "outDir": "../e2e-dist",
+    "sourceMap": false
+  },
+  "include": ["lib/**/*.ts", "sims/**/*.ts", "runner/**/*.ts", "conversation/**/*.ts"]
+}

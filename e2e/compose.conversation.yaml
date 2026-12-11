@@ -1,0 +1,80 @@
+# T3 overlay (used with compose.yaml by e2e/conversation/main.ts; never by `pnpm e2e`). The sandbox namespace
+# still has no route out: the two components that need the internet (llm-gateway, tunnel) live OUTSIDE it, on
+# their own bridge networks, and are reachable only through unix sockets in ${E2E_RUN_DIR}/sockets.
+networks:
+  llm-egress: {}
+  tunnel-egress: {}
+
+services:
+  llm-gateway:
+    image: ot-e2e/tools:dev
+    command: ['node', 'e2e-dist/conversation/llm-gateway.js', 'serve']
+    user: '1000:1000'
+    networks: [llm-egress]
+    environment:
+      # The only place the real model key exists (from the operator's shell, at run time).
+      OT_OPENAI_API_KEY: ${OT_OPENAI_API_KEY:?T3 needs OT_OPENAI_API_KEY in the operator shell}
+      E2E_LLM_GATEWAY_TOKEN: ${E2E_LLM_GATEWAY_TOKEN:?}
+      E2E_LLM_USD_CAP: ${E2E_LLM_USD_CAP:-2}
+      E2E_LLM_MODELS: gpt-5.4-mini,gpt-5.4-nano
+    volumes:
+      - ${E2E_RUN_DIR}/sockets:/sockets
+      - ${E2E_RUN_DIR}/pki/llm-gateway.crt:/e2e/pki/llm-gateway.crt:ro
+      - ${E2E_RUN_DIR}/pki/llm-gateway.key:/e2e/pki/llm-gateway.key:ro
+
+  llm-bridge:
+    image: ot-e2e/tools:dev
+    command: ['node', 'e2e-dist/conversation/uds-forward.js', '127.0.0.25:443', '/sockets/llm.sock']
+    user: '1000:1000'
+    network_mode: service:netns
+    volumes:
+      - ${E2E_RUN_DIR}/sockets:/sockets
+
+  mcp-gate:
+    image: ot-e2e/tools:dev
+    command: ['node', 'e2e-dist/conversation/mcp-gate.js', 'serve']
+    user: '1000:1000'
+    network_mode: service:netns
+    environment:
+      NODE_OPTIONS: --import=/e2e/guard/egress-guard.mjs
+      NODE_EXTRA_CA_CERTS: /e2e/pki/ca-bundle.crt
+      OT_E2E_SANDBOX: '1'
+      OT_E2E_SERVICE: mcp-gate
+      OT_E2E_ALLOWED_HOSTS: '*.sandbox.test'
+      E2E_MCP_GATE_TOKEN: ${E2E_MCP_GATE_TOKEN:?}
+    volumes:
+      - ./config/resolv.conf:/etc/resolv.conf:ro
+      - ${E2E_RUN_DIR}/pki/ca-bundle.crt:/e2e/pki/ca-bundle.crt:ro
+      - ./guard/egress-guard.mjs:/e2e/guard/egress-guard.mjs:ro
+      - ${E2E_RUN_DIR}/out:/e2e-out
+      - ${E2E_RUN_DIR}/sockets:/sockets
+
+  tunnel:
+    # Pin by digest after the first pull (record it in the T3 report).
+    image: cloudflare/cloudflared:latest
+    command: ['tunnel', '--no-autoupdate', '--url', 'unix:/sockets/mcp.sock']
+    networks: [tunnel-egress]
+    volumes:
+      - ${E2E_RUN_DIR}/sockets:/sockets
+
+  # WhatsApp agents: the orchestrator image built from the read-only agents checkout.
+  agents-worker:
+    image: ot-e2e/agents:dev
+    network_mode: service:netns
+    env_file:
+      - config/agents.sandbox.env
+      - ${E2E_RUN_DIR}/secrets/agents.secrets.env
+    environment:
+      OPENAI_BASE_URL: https://llm-gateway.sandbox.test/v1
+      OT_TRACING_ENABLED: 'false'
+      OPENAI_AGENTS_DISABLE_TRACING: '1'
+      NODE_OPTIONS: --import=/e2e/guard/egress-guard.mjs
+      NODE_EXTRA_CA_CERTS: /e2e/pki/ca-bundle.crt
+      OT_E2E_SANDBOX: '1'
+      OT_E2E_SERVICE: agents-worker
+      OT_E2E_ALLOWED_HOSTS: '*.sandbox.test'
+    volumes:
+      - ./config/resolv.conf:/etc/resolv.conf:ro
+      - ${E2E_RUN_DIR}/pki/ca-bundle.crt:/e2e/pki/ca-bundle.crt:ro
+      - ./guard/egress-guard.mjs:/e2e/guard/egress-guard.mjs:ro
+      - ${E2E_RUN_DIR}/out:/e2e-out

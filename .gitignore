@@ -10,3 +10,7 @@ kb/private/
 # Real price tables are deployment config, never committed.
 config/prices.json
 config/*.private.json
+# E2E sandbox: run reports, operator overlay (real non-secret figures), compiled tools.
+e2e/out/
+e2e/.local/
+e2e-dist/

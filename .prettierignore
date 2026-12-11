@@ -3,3 +3,6 @@ coverage
 node_modules
 pnpm-lock.yaml
 kb/private
+e2e/out
+e2e/.local
+e2e-dist

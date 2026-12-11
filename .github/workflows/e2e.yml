@@ -1,0 +1,75 @@
+name: E2E sandbox
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# No secret is referenced anywhere in this workflow: the sandbox generates dummy credentials per run.
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  contract:
+    name: E2E contracts (T1, no Docker)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm e2e:contract
+
+  sandbox:
+    name: E2E sandbox (T1 + T2)
+    needs: contract
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      E2E_RUN_DIR: ${{ runner.temp }}/ot-e2e/run
+      E2E_SKIP_BUILD: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - uses: docker/setup-buildx-action@v3
+      # Images are built before the sandbox starts (the registry is needed at build time only), with layer cache.
+      - name: Build the platform image (repository Dockerfile, unchanged)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: ot-e2e/platform:dev
+          cache-from: type=gha,scope=platform
+          cache-to: type=gha,scope=platform,mode=max
+      - name: Build the sandbox tools image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: e2e/Dockerfile
+          load: true
+          tags: ot-e2e/tools:dev
+          cache-from: type=gha,scope=tools
+          cache-to: type=gha,scope=tools,mode=max
+      - run: docker pull ghcr.io/railwayapp-templates/postgres-ssl:18@sha256:503144c92a2c5787079f7052209391935ea773b679009a2486401dff8af9997b
+      - run: pnpm e2e
+      - name: Upload the run report (scrubbed ledger, guard records, logs that passed the hygiene scan)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-${{ github.sha }}
+          path: e2e/out/latest/
+          retention-days: 14
