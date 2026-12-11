@@ -103,6 +103,9 @@ class WorkspaceProvisioner implements Provisioner {
   }
 }
 
+/** Eligibility reason: the domain has a suite tenant elsewhere and transfers are not offered (yet). */
+export const TRANSFER_NOT_AVAILABLE_REASON = 'transfer_not_available';
+
 export interface WorkspacePluginOptions {
   dns: DnsResolver;
   wholesaler: WorkspaceWholesaler;
@@ -198,11 +201,12 @@ export function createWorkspacePlugin(opts: WorkspacePluginOptions): ProductType
       // DNS label boundary: "mx.suite.test" matches suffix "suite.test", "mx.notsuite.test" does not.
       const matchesSuffix = (m: string, s: string) => m === s || m.endsWith(`.${s}`);
       if (existingSuffixes.some((s) => mxLower.some((m) => matchesSuffix(m, s)))) {
-        // Sellable, but only via a human-run transfer flow: the quote is held (awaiting_human + task).
+        // The domain already has a suite tenant. Transfers from another provider are BLOCKED until a transfer flow
+        // exists (owner decision, 11 Dec 2026): not eligible — no quote, no charge. A renewal / added seats of our
+        // OWN customer's domain (whose tenant is ours) is decided by QuoteService, not here.
         return {
-          eligible: true,
-          reasons: ['existing_tenant_detected_transfer_required'],
-          requiresHuman: true,
+          eligible: false,
+          reasons: [TRANSFER_NOT_AVAILABLE_REASON, 'existing_tenant_detected_transfer_required'],
         };
       }
       if (mx.length === 0) reasons.push('no_mx_records_mail_setup_needed');
@@ -249,6 +253,10 @@ export class OfflineDevDnsResolver implements DnsResolver {
 /** Deterministic resolver for tests and offline dev. */
 export class StaticDnsResolver implements DnsResolver {
   constructor(private readonly zones: Record<string, { mx?: string[]; txt?: string[]; ns?: string[] }>) {}
+  /** Replaces a zone (tests: e.g. a domain whose MX moved to the suite after activation). */
+  set(domain: string, zone: { mx?: string[]; txt?: string[]; ns?: string[] }): void {
+    this.zones[domain] = zone;
+  }
   async resolveMx(d: string) {
     return this.zones[d]?.mx ?? [];
   }

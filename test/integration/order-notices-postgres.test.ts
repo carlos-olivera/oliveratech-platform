@@ -7,7 +7,14 @@ import { FakeResellerProviderClient } from '../../src/adapters/reseller-provider
 import { createPool, migrate, MIGRATIONS_DIR } from '../../src/adapters/postgres/db.js';
 import { createPgRepos, pgTx } from '../../src/adapters/postgres/repos.js';
 import { ManualClock } from '../../src/domain/clock.js';
-import { createHarness, type Harness, payQuote, TEST_RC_COSTS, TEST_RC_PLANS } from '../helpers/harness.js';
+import {
+  confirmContact,
+  createHarness,
+  type Harness,
+  payQuote,
+  TEST_RC_COSTS,
+  TEST_RC_PLANS,
+} from '../helpers/harness.js';
 
 /**
  * Migration 010 (`order_notices`) and the licence-active notice on Postgres: exactly once per order across two
@@ -87,6 +94,7 @@ describe.skipIf(!DATABASE_URL)('licence-active notices on Postgres (integration)
         quote_id: quoteId,
         accepted: true,
       });
+    await confirmContact(h, orderId);
     const c = await h.call('sales', 'issue_charge', { quote_id: quoteId });
     if (!c.ok) throw new Error(JSON.stringify(c.error));
     const values = { domain: 'example-customer.test', adminEmail: 'admin@example-customer.test' };

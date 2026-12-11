@@ -118,7 +118,7 @@ describe('renewal reminders (30/15/7/1 days, approval by default)', () => {
     expect(h.email.sent.filter((m) => m.tag === 'renewal_reminder')).toHaveLength(0);
   });
 
-  it('the admin e-mail confirmed at purchase gets the reminders without ever signing in', async () => {
+  it('the contact e-mail confirmed at purchase is the reminder target; the admin e-mail only when there is none', async () => {
     const h = await createHarness();
     const c = await paidCustomer(h, { termMonths: 12, handle: 'cliente@example.com' });
     await h.call('sales', 'confirm_provisioning_data', {
@@ -127,23 +127,47 @@ describe('renewal reminders (30/15/7/1 days, approval by default)', () => {
       read_back_values: { domain: 'example-customer.test', adminEmail: 'admin@example-customer.test' },
     });
     expect(await h.repos.sessions.listForCustomer(c.customer.id)).toEqual([]);
-    const admin = (await h.repos.contacts.listForCustomer(c.customer.id)).find(
-      (x) => x.value === 'admin@example-customer.test',
-    )!;
+    const contacts = await h.repos.contacts.listForCustomer(c.customer.id);
+    const admin = contacts.find((x) => x.value === 'admin@example-customer.test')!;
+    // The lead's e-mail, read back as the contact e-mail before the QR: unverified, but confirmed.
+    const contact = contacts.find((x) => x.value === 'cliente@example.com')!;
+    expect(contact).toMatchObject({ verifiedAt: null, source: 'order_contact' });
     const sub = (await h.repos.subscriptions.get(c.subscription!.id))!;
-    for (const n of [30, 15, 7, 1]) {
+    for (const n of [30, 15]) {
       daysBefore(h, sub.expiresAt, n);
       const r = await h.services.renewalReminders.run({ dryRun: false });
-      // Only the confirmed admin e-mail: the lead's own handle was never verified.
+      // One reminder per milestone, to the contact e-mail only (no CC on the port; no second copy to the admin).
+      const email = r.items.filter((i) => i.channel === 'email');
+      expect(email.map((i) => i.status)).toEqual(['queued']);
+      expect((await h.repos.outbox.get(email[0]!.messageId!))!.contactId).toBe(contact.id);
+    }
+    // Delivered to the contact address when approved (unverified is fine for a confirmed contact).
+    const first = (await h.repos.reminders.listForSubscription(sub.id)).find(
+      (x) => x.contactId === contact.id,
+    )!;
+    expect(await h.services.messaging.approveDraft(first.outboxId!, 'board:test')).toMatchObject({
+      status: 'sent',
+    });
+    expect(h.email.sent.filter((m) => m.tag === 'renewal_reminder').map((m) => m.to)).toEqual([
+      'cliente@example.com',
+    ]);
+    // The customer removed the contact e-mail: the verified admin address (it exists now) takes over.
+    await h.repos.contacts.markRemoved(contact.id, h.clock.now());
+    for (const n of [7, 1]) {
+      daysBefore(h, sub.expiresAt, n);
+      const r = await h.services.renewalReminders.run({ dryRun: false });
       const email = r.items.filter((i) => i.channel === 'email');
       expect(email.map((i) => i.status)).toEqual(['queued']);
       expect((await h.repos.outbox.get(email[0]!.messageId!))!.contactId).toBe(admin.id);
     }
   });
 
-  it('without a verified e-mail contact the reminder is recorded as skipped; dry-run writes nothing', async () => {
+  it('without a confirmed or verified e-mail contact the reminder is recorded as skipped; dry-run writes nothing', async () => {
     const h = await createHarness();
     const c = await paidCustomer(h, { termMonths: 12 });
+    // The customer removed the contact e-mail of the purchase (the only e-mail on file).
+    for (const ct of await h.repos.contacts.listForCustomer(c.customer.id))
+      if (ct.kind === 'email') await h.repos.contacts.markRemoved(ct.id, h.clock.now());
     daysBefore(h, c.subscription!.expiresAt, 30);
     const dry = await h.services.renewalReminders.run({ dryRun: true });
     expect(dry.items).toEqual([

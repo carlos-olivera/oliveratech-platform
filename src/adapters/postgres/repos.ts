@@ -44,6 +44,8 @@ import {
 import type { BillingIdentity, InvoiceJob, InvoiceSmokeJob } from '../../domain/invoicing.js';
 import { normalizeMessageId, type InboundEmail } from '../../domain/inbound-email.js';
 import type { InvoiceJobPatch, Repos, TransactionRunner } from '../../ports/repositories.js';
+import type { OrderContact } from '../../domain/order-contact.js';
+import type { OrderLookupCode } from '../../domain/order-lookup-code.js';
 import type { Queryable } from './db.js';
 
 /* eslint-disable @typescript-eslint/no-explicit-any -- row mappers convert untyped pg rows */
@@ -117,6 +119,7 @@ const toContact = (r: Row): CustomerContact => ({
   verifiedAt: dn(r.verified_at),
   createdAt: d(r.created_at),
   removedAt: dn(r.removed_at),
+  source: r.source ?? null,
 });
 
 const toSubscription = (r: Row): Subscription => ({
@@ -458,6 +461,27 @@ const NOTICE_COLUMNS: Record<string, string> = {
 /** Same predicate as the memory adapter: pending and due, or processing with an expired lease. */
 const NOTICE_CLAIMABLE_SQL = `((status = 'pending' AND next_attempt_at <= $2)
   OR (status = 'processing' AND (locked_until IS NULL OR locked_until < $2)))`;
+
+const toOrderContact = (r: Row): OrderContact => ({
+  orderId: r.order_id,
+  email: r.email,
+  phone: r.phone,
+  phoneSource: r.phone_source,
+  confirmedAt: d(r.confirmed_at),
+  createdAt: d(r.created_at),
+  updatedAt: d(r.updated_at),
+});
+
+const toLookupCode = (r: Row): OrderLookupCode => ({
+  id: r.id,
+  orderId: r.order_id,
+  conversationKeyHash: r.conversation_key_hash,
+  codeHash: r.code_hash,
+  expiresAt: d(r.expires_at),
+  attempts: Number(r.attempts),
+  consumedAt: dn(r.consumed_at),
+  createdAt: d(r.created_at),
+});
 
 const toReminder = (r: Row): RenewalReminder => ({
   id: r.id,
@@ -1006,6 +1030,19 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
         [p, c],
         toLedger,
       ),
+    findExtraPayment: (p, c, ref) =>
+      one(
+        `SELECT * FROM ledger_entries WHERE kind = 'extra_payment_received' AND refs->>'paymentProvider' = $1
+           AND refs->>'chargeId' = $2 AND refs->>'paymentRef' = $3`,
+        [p, c, ref],
+        toLedger,
+      ),
+    listPaymentsForOrder: (orderId) =>
+      many(
+        `SELECT * FROM ledger_entries WHERE kind = 'payment_received' AND order_id = $1 ORDER BY seq`,
+        [orderId],
+        toLedger,
+      ),
     findSettlement: (p, id) =>
       one(
         `SELECT * FROM ledger_entries WHERE kind = 'settlement_reported' AND refs->>'paymentProvider' = $1 AND refs->>'dispersionId' = $2`,
@@ -1038,8 +1075,8 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
       const r = (
         await q(
           `SELECT
-             COALESCE(SUM(amount_minor) FILTER (WHERE kind = 'payment_received'), 0) AS pg,
-             COUNT(*) FILTER (WHERE kind = 'payment_received') AS pc,
+             COALESCE(SUM(amount_minor) FILTER (WHERE kind IN ('payment_received','extra_payment_received')), 0) AS pg,
+             COUNT(*) FILTER (WHERE kind IN ('payment_received','extra_payment_received')) AS pc,
              COALESCE(SUM((refs->>'grossMinor')::bigint) FILTER (WHERE kind = 'settlement_reported'), 0) AS sg,
              COALESCE(SUM((refs->>'count')::bigint) FILTER (WHERE kind = 'settlement_reported'), 0) AS sc
            FROM ledger_entries l
@@ -1429,6 +1466,22 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
         );
         return r.rows.map((x) => String(x.id));
       },
+      // Uses orders_domain_recent_idx (011): expression on lower(facts->>'domain'), newest first.
+      findRecentByDomain: (domain, since) =>
+        one(
+          `SELECT * FROM orders WHERE lower(facts->>'domain') = $1 AND created_at >= $2
+           ORDER BY created_at DESC, id DESC LIMIT 1`,
+          [domain, since],
+          toOrder,
+        ),
+      // Uses orders_ref_idx (011): expression on right(id, 12).
+      findRecentByRef: (ref, since) =>
+        one(
+          `SELECT * FROM orders WHERE right(id, 12) = $1 AND created_at >= $2
+           ORDER BY created_at DESC, id DESC LIMIT 1`,
+          [ref, since],
+          toOrder,
+        ),
       async transition(id, from, to, at, holdReason) {
         const r = await q(
           'UPDATE orders SET state = $3, hold_reason = $5, updated_at = $4 WHERE id = $1 AND state = $2',
@@ -1555,6 +1608,15 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
         );
         return (r.rowCount ?? 0) === 1;
       },
+      // Same key as qrLinkKey(): trailing `.png` removed, otherwise exact (expression indexes in 011).
+      findByQrLink: (key) =>
+        one(
+          `SELECT * FROM charges
+           WHERE regexp_replace(qr->>'pageUrl', '\\.png$', '') = $1 OR regexp_replace(qr->>'imageUrl', '\\.png$', '') = $1
+           ORDER BY created_at DESC, id DESC LIMIT 1`,
+          [key],
+          toCharge,
+        ),
     },
     paymentEvents: {
       async insertIfNew(e) {
@@ -2284,9 +2346,19 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
     contacts: {
       async insert(c) {
         await q(
-          `INSERT INTO customer_contacts (id, customer_id, kind, value, role, verified_at, created_at, removed_at)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
-          [c.id, c.customerId, c.kind, c.value, c.role, c.verifiedAt, c.createdAt, c.removedAt],
+          `INSERT INTO customer_contacts (id, customer_id, kind, value, role, verified_at, created_at, removed_at, source)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+          [
+            c.id,
+            c.customerId,
+            c.kind,
+            c.value,
+            c.role,
+            c.verifiedAt,
+            c.createdAt,
+            c.removedAt,
+            c.source ?? null,
+          ],
         );
       },
       get: (id) => one('SELECT * FROM customer_contacts WHERE id = $1', [id], toContact),
@@ -2304,6 +2376,9 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
         ),
       async markVerified(id, at) {
         await q('UPDATE customer_contacts SET verified_at = $2 WHERE id = $1', [id, at]);
+      },
+      async markSource(id, source) {
+        await q('UPDATE customer_contacts SET source = $2 WHERE id = $1', [id, source]);
       },
       async markRemoved(id, at) {
         await q('UPDATE customer_contacts SET removed_at = $2 WHERE id = $1 AND removed_at IS NULL', [
@@ -3021,6 +3096,78 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
         ),
       async deleteForSubscription(id) {
         await q('DELETE FROM renewal_reminders WHERE subscription_id = $1', [id]);
+      },
+    },
+    orderContacts: {
+      get: (orderId) => one('SELECT * FROM order_contacts WHERE order_id = $1', [orderId], toOrderContact),
+      async upsert(c) {
+        await q(
+          `INSERT INTO order_contacts (order_id, email, phone, phone_source, confirmed_at, created_at, updated_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7)
+           ON CONFLICT (order_id) DO UPDATE SET email = EXCLUDED.email, phone = EXCLUDED.phone,
+             phone_source = EXCLUDED.phone_source, confirmed_at = EXCLUDED.confirmed_at, updated_at = EXCLUDED.updated_at`,
+          [c.orderId, c.email, c.phone, c.phoneSource, c.confirmedAt, c.createdAt, c.updatedAt],
+        );
+      },
+      async deleteForOrders(ids) {
+        if (ids.length === 0) return;
+        await q('DELETE FROM order_contacts WHERE order_id = ANY($1::text[])', [ids]);
+      },
+      async deleteUpdatedBefore(before) {
+        const r = await q('DELETE FROM order_contacts WHERE updated_at < $1', [before]);
+        return r.rowCount ?? 0;
+      },
+      async findRecentOrderIdByEmail(email, since) {
+        const r = await q(
+          `SELECT o.id FROM order_contacts c JOIN orders o ON o.id = c.order_id
+           WHERE c.email = $1 AND o.created_at >= $2 ORDER BY o.created_at DESC, o.id DESC LIMIT 1`,
+          [email, since],
+        );
+        return r.rows[0] ? String(r.rows[0].id) : null;
+      },
+    },
+    orderLookupCodes: {
+      async insert(c) {
+        await q(
+          `INSERT INTO order_lookup_codes (id, order_id, conversation_key_hash, code_hash, expires_at, attempts,
+             consumed_at, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+          [
+            c.id,
+            c.orderId,
+            c.conversationKeyHash,
+            c.codeHash,
+            c.expiresAt,
+            c.attempts,
+            c.consumedAt,
+            c.createdAt,
+          ],
+        );
+      },
+      listOpenForConversation: (conv, now, maxAttempts) =>
+        many(
+          `SELECT * FROM order_lookup_codes WHERE conversation_key_hash = $1 AND consumed_at IS NULL
+             AND expires_at > $2 AND attempts < $3 ORDER BY created_at DESC, id DESC`,
+          [conv, now, maxAttempts],
+          toLookupCode,
+        ),
+      async incrementAttempts(ids) {
+        if (ids.length === 0) return;
+        await q('UPDATE order_lookup_codes SET attempts = attempts + 1 WHERE id = ANY($1::text[])', [ids]);
+      },
+      async consume(id, at) {
+        const r = await q(
+          'UPDATE order_lookup_codes SET consumed_at = $2 WHERE id = $1 AND consumed_at IS NULL',
+          [id, at],
+        );
+        return (r.rowCount ?? 0) === 1;
+      },
+      async deleteExpiredBefore(before) {
+        const r = await q('DELETE FROM order_lookup_codes WHERE expires_at < $1', [before]);
+        return r.rowCount ?? 0;
+      },
+      async deleteForOrders(ids) {
+        if (ids.length === 0) return;
+        await q('DELETE FROM order_lookup_codes WHERE order_id = ANY($1::text[])', [ids]);
       },
     },
     orderNotices: {

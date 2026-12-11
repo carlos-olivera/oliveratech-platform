@@ -20,8 +20,10 @@ export interface EligibilityResult {
   eligible: boolean;
   /** Stable reason codes, safe to show agents (no PII). */
   reasons: string[];
-  /** When true, a human must review before proceeding (e.g. transfer flow). */
+  /** When true, a human must review before proceeding (e.g. a product used only after review). */
   requiresHuman?: boolean;
+  /** Agent guidance for a refusal (customer_message said word for word, next_step); no PII. */
+  details?: { customer_message: string; next_step: string };
 }
 
 export interface ConfirmationFieldSpec {

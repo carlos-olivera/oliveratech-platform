@@ -7,8 +7,10 @@ import { createHarness, paidCustomer, TEST_AUTH_PEPPER, type Harness } from '../
 
 type SigningKey = Awaited<ReturnType<typeof generateKeyPair>>['privateKey'];
 const IP = '192.0.2.10';
+/** Sign-in code e-mails only (the paid order also e-mails its payment confirmation to the contact). */
+const otpMails = (h: Harness) => h.email.sent.filter((m) => m.tag === 'auth_otp');
 const codeFrom = (h: Harness, i = -1) =>
-  /código de acceso es (\d{6})/.exec(h.email.sent.at(i)?.text ?? '')?.[1] ?? '';
+  /código de acceso es (\d{6})/.exec(otpMails(h).at(i)?.text ?? '')?.[1] ?? '';
 
 async function login(h: Harness, email = 'cliente@example.com') {
   await h.services.customerAuth.requestOtp({ email, ip: IP });
@@ -25,8 +27,8 @@ describe('e-mail one-time codes', () => {
     const r = await h.services.customerAuth.requestOtp({ email: ' Cliente@Example.com ', ip: IP });
     await h.services.customerAuth.flush();
     expect(r.status).toBe('sent_if_registered');
-    expect(h.email.sent).toHaveLength(1);
-    expect(h.email.sent[0]).toMatchObject({ to: 'cliente@example.com', from: 'auth', tag: 'auth_otp' });
+    expect(otpMails(h)).toHaveLength(1);
+    expect(otpMails(h)[0]).toMatchObject({ to: 'cliente@example.com', from: 'auth', tag: 'auth_otp' });
     const code = codeFrom(h);
     expect(code).toMatch(/^\d{6}$/);
     const ch = (
@@ -45,7 +47,7 @@ describe('e-mail one-time codes', () => {
     const unknown = await h.services.customerAuth.requestOtp({ email: 'nadie@example.com', ip: IP });
     await h.services.customerAuth.flush();
     expect(unknown).toEqual(known);
-    expect(h.email.sent.map((m) => m.to)).toEqual(['cliente@example.com']);
+    expect(otpMails(h).map((m) => m.to)).toEqual(['cliente@example.com']);
     const bad = await h.services.customerAuth.verifyOtp({
       email: 'nadie@example.com',
       code: '123456',
@@ -123,7 +125,7 @@ describe('e-mail one-time codes', () => {
     for (let i = 0; i < 5; i++)
       await h.services.customerAuth.requestOtp({ email: 'cliente@example.com', ip: `198.51.100.${i}` });
     await h.services.customerAuth.flush();
-    expect(h.email.sent).toHaveLength(3);
+    expect(otpMails(h)).toHaveLength(3);
     for (let d = 0; d < 4; d++) {
       h.clock.advanceMs(16 * 60_000);
       for (let i = 0; i < 3; i++)
@@ -133,7 +135,7 @@ describe('e-mail one-time codes', () => {
         });
     }
     await h.services.customerAuth.flush();
-    expect(h.email.sent).toHaveLength(10);
+    expect(otpMails(h)).toHaveLength(10);
 
     const g = await createHarness({ accounts: { otp: { perIp15m: 2 } } });
     await paidCustomer(g);
@@ -149,7 +151,7 @@ describe('e-mail one-time codes', () => {
     await h.repos.customers.update(c.customer.id, { status: 'closed' });
     await h.services.customerAuth.requestOtp({ email: 'cliente@example.com', ip: IP });
     await h.services.customerAuth.flush();
-    expect(h.email.sent).toHaveLength(0);
+    expect(otpMails(h)).toHaveLength(0);
     const off = await createHarness({ accounts: { otp: { directSend: false } } });
     expect(off.services.customerAuth.emailLoginAvailable).toBe(false);
     expect(await off.services.customerAuth.requestOtp({ email: 'cliente@example.com', ip: IP })).toEqual({

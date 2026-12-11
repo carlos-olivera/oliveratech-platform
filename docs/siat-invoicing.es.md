@@ -13,7 +13,7 @@
 - **Qué debe dar el cliente antes del QR:** "¿A nombre de quién emitimos la factura? Necesito NIT o CI y razón
   social. Si no nos das NIT y razón social, queda en blanco." (y el correo para la factura, opcional). Ambos datos son opcionales: **si el cliente no da NIT y razón
   social, no se emite factura** ("sin factura": no se pide factura al proveedor, no hay tarea, el pedido figura
-  "Sin factura" en Mi cuenta). La elección debe quedar registrada antes del QR (datos completos o "sin factura");
+  "Factura en blanco" en Mi cuenta). La elección debe quedar registrada antes del QR (datos completos o "sin factura");
   sin ninguna de las dos el QR no se emite (`datos_facturacion_faltantes`); con solo uno de los dos, error
   `datos_facturacion_incompletos`. Una empresa extranjera sin registro en Bolivia usa `99001` (tipo OD). Después
   del QR los datos ya no se cambian por herramientas: se abre un caso para una persona.
@@ -548,7 +548,7 @@ El cliente puede dejar en blanco el NIT/CI **y** la razón social: entonces no s
   pedido "sin factura" (usa `invoice-request-late`); `invoice-accept-inbound` rechaza una respuesta que pertenece a
   una prueba de humo.
 - Al pagar: `not_requested` (ni trabajo ni tarea, no se envía nada), analítica `invoice_not_requested`. El
-  comprobante no guarda una instantánea de razón social/NIT. Mi cuenta muestra "Sin factura (no se proporcionó NIT
+  comprobante no guarda una instantánea de razón social/NIT. Mi cuenta muestra "Factura en blanco (no se proporcionó NIT
   ni razón social)" en el comprobante del pedido y en la suscripción. `get_order` (MCP) devuelve
   `invoice_choice: sin_factura`; `pnpm board invoice-jobs` lista los pedidos "sin factura".
 - Después del QR los agentes no pueden cambiar la elección (se abre un caso de facturación, como para cualquier

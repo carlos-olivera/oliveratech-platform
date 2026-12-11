@@ -81,9 +81,16 @@ tabla de precios.
   activa aparece en `get_prices` como no disponible y no se puede cotizar (`price_not_configured`).
 - Datos: `{ domain }` (normalizado en minúsculas, sin punto final, hostname validado).
 - Elegibilidad mediante un puerto `DnsResolver` (NS, MX, TXT): sin registros ⇒ `domain_not_resolvable`; host
-  MX que termina en uno de los sufijos de `WORKSPACE_EXISTING_TENANT_MX_SUFFIXES` ⇒ elegible solo mediante un
-  flujo de traspaso a cargo de personas (`existing_tenant_detected_transfer_required`, requiere intervención
-  humana: la cotización queda retenida); sin MX ⇒ elegible con `no_mx_records_mail_setup_needed`.
+  MX que termina en uno de los sufijos de `WORKSPACE_EXISTING_TENANT_MX_SUFFIXES` (Google Workspace con otro
+  proveedor) ⇒ **las transferencias están bloqueadas**: `eligible: false`, motivos `[transfer_not_available,
+existing_tenant_detected_transfer_required]`, con `details.customer_message` «Ese dominio ya tiene Google Workspace
+  con otro proveedor. Por ahora no hacemos transferencias desde el chat. Si quieres, una persona del equipo te ayuda a
+  revisarlo.» y un `next_step` (ofrecer una persona; escalar solo si el cliente acepta). `create_quote` se niega con
+  `transfer_not_available` y no crea ni reserva nada (ni pedido, ni cotización, ni cobro, ni reserva de saldo). Una
+  renovación o usuarios adicionales de un dominio que nuestro propio cliente ya tiene con nosotros no es una
+  transferencia: la renovación propia del cliente (mismo plan, no menos usuarios, p. ej. desde Mi cuenta) sigue; cualquier
+  otra cotización de nuestro propio cliente para ese dominio queda retenida para una persona como antes. Sin MX ⇒
+  elegible con `no_mx_records_mail_setup_needed`.
 - Resolvedor DNS: `DNS_RESOLVER=node` (DNS real; obligatorio en producción) u `offline`
   (`OfflineDevDnsResolver`: solo existen dominios reservados `.test` / `.example`, para desarrollo local). Las
   pruebas unitarias usan `StaticDnsResolver` con zonas explícitas.

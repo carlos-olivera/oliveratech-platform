@@ -4,6 +4,7 @@ import {
   addMonthsLaPaz,
   type ContactKind,
   type ContactRole,
+  type ContactSource,
   type Customer,
   type CustomerOrderLink,
   customerActor,
@@ -137,6 +138,7 @@ export class AccountService {
         });
       }
       await this.seedConfirmedEmail(tx, customer.id, order, now);
+      await this.seedOrderContact(tx, customer.id, order, now);
 
       const held = order.state === 'awaiting_human' && !opts.force;
       let effect: OrderApplicationEffect = 'customer_only';
@@ -290,12 +292,14 @@ export class AccountService {
     role: ContactRole,
     now: Date,
     verified: boolean,
+    source: ContactSource | null = null,
   ) {
     const existing = (await tx.contacts.listForCustomer(customerId)).find(
       (c) => c.kind === kind && c.value === value,
     );
     if (existing) {
       if (verified && !existing.verifiedAt) await tx.contacts.markVerified(existing.id, now);
+      if (source && existing.source !== source) await tx.contacts.markSource(existing.id, source);
       return;
     }
     await tx.contacts.insert({
@@ -307,6 +311,7 @@ export class AccountService {
       verifiedAt: verified ? now : null,
       createdAt: now,
       removedAt: null,
+      source,
     });
   }
 
@@ -323,6 +328,18 @@ export class AccountService {
       const e = typeof raw === 'string' ? normalizeEmail(raw) : null;
       if (e) await this.seedContact(tx, customerId, 'email', e, 'admin', now, true);
     }
+  }
+
+  /**
+   * The contact e-mail / mobile the customer confirmed before the QR (set_contact_details) become account
+   * contacts, unverified (read back in the chat, not proven by a code), when not already present.
+   */
+  private async seedOrderContact(tx: Repos, customerId: string, order: Order, now: Date) {
+    const c = await tx.orderContacts.get(order.id);
+    if (c?.email)
+      await this.seedContact(tx, customerId, 'email', c.email, 'admin', now, false, 'order_contact');
+    if (c?.phone)
+      await this.seedContact(tx, customerId, 'phone', c.phone, 'admin', now, false, 'order_contact');
   }
 
   /** Called when an order became `active`: pending subscription → active, vendor reference, contacts. */

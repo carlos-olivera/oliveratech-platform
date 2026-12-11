@@ -1,9 +1,12 @@
-import type { Charge, PaymentEventRecord } from '../domain/model.js';
-import { decimalToMinor } from '../domain/money.js';
+import { customerOrderRef, extraPaymentEmailEs } from '../domain/customer-copy.js';
+import type { Charge, PaymentEventRecord, SupportCase } from '../domain/model.js';
+import { decimalToMinor, formatMoney } from '../domain/money.js';
+import type { NormalizedEventData as EventData } from '../ports/payments.js';
 import type { NormalizedEventData, PaymentEventVerifier, WebhookRequest } from '../ports/payments.js';
 import type { Repos } from '../ports/repositories.js';
 import type { PendingAnalyticsEvent } from './analytics.js';
-import { analyticsOf, type AppContext, createBoardTask } from './context.js';
+import { accountsOf, analyticsOf, type AppContext, createBoardTask } from './context.js';
+import { customerNoticeEmail } from './customer-contacts.js';
 import { enqueueInvoiceInTx } from './invoice-enqueue.js';
 import type { FulfillmentService } from './fulfillment-service.js';
 import type { MessagingService } from './messaging-service.js';
@@ -25,6 +28,31 @@ interface ProcessOutcome {
   analytics?: PendingAnalyticsEvent[];
   /** An invoice job was written in the payment transaction: kick the invoicing worker after commit. */
   invoiceJob?: boolean;
+  /** A REAL extra payment was recorded (refund due): e-mail the customer post-commit, exactly once. */
+  extraPayment?: { orderId: string; entryId: string };
+}
+
+/** Why a verified payment is an extra payment to refund (ledger refs.extraReason, case summary). */
+type ExtraPaymentReason = 'second_payment_same_charge' | 'order_already_paid' | 'order_cancelled';
+
+/**
+ * The provider's reference of ONE payment, when the payload carries one: tells a real second payment of the same
+ * charge apart from a redelivery of the same payment under another event id.
+ */
+function paymentRefOf(c: NonNullable<EventData['charge']>): string | null {
+  return c.providerPaymentId ?? c.payerProviderTxId ?? null;
+}
+
+/** True when both sides carry a payment reference of the same kind and they differ. */
+function differentPayment(
+  c: NonNullable<EventData['charge']>,
+  recorded: Record<string, string | number | boolean | null>,
+): boolean {
+  const differs = (a: unknown, b: unknown) =>
+    typeof a === 'string' && typeof b === 'string' && a !== '' && b !== '' && a !== b;
+  if (c.providerPaymentId && typeof recorded.providerPaymentId === 'string')
+    return differs(c.providerPaymentId, recorded.providerPaymentId);
+  return differs(c.payerProviderTxId, recorded.payerProviderTxId);
 }
 
 /**
@@ -132,6 +160,7 @@ export class PaymentEventService {
         // After the customer exists (the invoice row belongs to it); the job is durable either way.
         if (result.invoiceJob) this.invoicing?.kick();
         if (result.paidOrderId) await this.afterPaid(result.paidOrderId);
+        if (result.extraPayment) await this.notifyExtraPayment(result.extraPayment);
       }
     }
   }
@@ -275,11 +304,24 @@ export class PaymentEventService {
       return { status: 'rejected', outcome: 'amount_mismatch' };
     }
 
-    if (
-      await tx.ledgerReader.findPaymentForCharge(ev.provider, c.chargeId ?? charge.providerChargeId ?? '')
-    ) {
-      return { status: 'processed', outcome: 'already_recorded' };
+    // Duplicates vs REAL extra payments (owner decision, 11 Dec 2026: an extra payment is refunded within 48 h):
+    //  - the SAME payment again (same event id → deduplicated at ingest; or the same charge with no different
+    //    provider payment reference) is idempotent — not money;
+    //  - a REAL extra payment (another provider payment of an already-paid charge, a payment of a charge whose
+    //    order is already paid by another charge, a payment for a cancelled order) is never dropped and never
+    //    refunded automatically: recorded (extra_payment_received), a refund case for a person, the customer told.
+    const providerChargeId = c.chargeId ?? charge.providerChargeId ?? '';
+    const recorded = await tx.ledgerReader.findPaymentForCharge(ev.provider, providerChargeId);
+    if (recorded) {
+      if (!differentPayment(c, recorded.refs)) return { status: 'processed', outcome: 'already_recorded' };
+      return this.recordExtraPayment(tx, ev, charge, c, 'second_payment_same_charge');
     }
+    const earlier = (await tx.ledgerReader.listPaymentsForOrder(charge.orderId)).filter(
+      (e) => e.refs.chargeId !== providerChargeId,
+    );
+    if (earlier.length > 0) return this.recordExtraPayment(tx, ev, charge, c, 'order_already_paid');
+    if ((await loadOrder(tx, charge.orderId)).state === 'cancelled')
+      return this.recordExtraPayment(tx, ev, charge, c, 'order_cancelled');
 
     const now = this.ctx.clock.now();
     const late = c.late || c.status === 'paid_late';
@@ -406,6 +448,132 @@ export class PaymentEventService {
       accountOrderId: order.id,
       invoiceJob,
     };
+  }
+
+  /**
+   * A REAL extra payment, inside the payment transaction: the money received (ledger, refund due), a refund case
+   * escalated to the board like every money case, and — post-commit — one e-mail to the customer. Idempotent per
+   * (provider, charge, payment reference): a redelivery finds the entry and does nothing more.
+   */
+  private async recordExtraPayment(
+    tx: Repos,
+    ev: PaymentEventRecord,
+    charge: Charge,
+    c: NonNullable<EventData['charge']>,
+    reason: ExtraPaymentReason,
+  ): Promise<ProcessOutcome> {
+    const providerChargeId = c.chargeId ?? charge.providerChargeId ?? '';
+    // Without a provider payment reference, one payment per charge (a QR is paid once): 'charge'.
+    const paymentRef = paymentRefOf(c) ?? 'charge';
+    if (await tx.ledgerReader.findExtraPayment(ev.provider, providerChargeId, paymentRef))
+      return { status: 'processed', outcome: 'extra_payment_already_recorded' };
+    const now = this.ctx.clock.now();
+    const order = await loadOrder(tx, charge.orderId);
+    const entry = await tx.ledger.append(
+      {
+        kind: 'extra_payment_received',
+        orderId: order.id,
+        amountMinor: charge.amountMinor,
+        currency: charge.currency,
+        refs: {
+          paymentProvider: ev.provider,
+          chargeId: providerChargeId,
+          reference: c.reference ?? charge.providerReference,
+          paymentRef,
+          amountCents: c.amountCents,
+          currency: c.currency,
+          status: c.status,
+          paidAt: c.paidAt,
+          eventId: ev.eventId,
+          refundDue: true,
+          extraReason: reason,
+          ...(c.providerPaymentId ? { providerPaymentId: c.providerPaymentId } : {}),
+          ...(c.payerProviderTxId ? { payerProviderTxId: c.payerProviderTxId } : {}),
+        },
+        reversesEntryId: null,
+        memo: 'verified extra payment: refund due (manual, within 48 h)',
+        createdBy: 'system:payment-events',
+      },
+      now,
+    );
+    // The charge was really paid (a later charge.expired for it is ignored); the order is left as it is.
+    if (charge.status !== 'paid') await tx.charges.update(charge.id, { status: 'paid', updatedAt: now });
+    // Refund case (money → board escalation, like open_case for refund_request). No PII in the summary.
+    const supportCase: SupportCase = {
+      id: this.ctx.ids.next('case'),
+      leadId: order.leadId,
+      orderId: order.id,
+      category: 'refund_request',
+      status: 'open',
+      summary:
+        `Pago adicional recibido para el pedido ${customerOrderRef(order.id)} (${formatMoney(charge)}, motivo ` +
+        `${reason}). Devolver dentro de 48 horas; el cliente fue avisado por correo.`,
+      involvesMoneyOrLegal: true,
+      createdBy: 'system:payment-events',
+      createdAt: now,
+      updatedAt: now,
+    };
+    await tx.cases.insert(supportCase);
+    await createBoardTask(tx, this.ctx, {
+      kind: 'escalation',
+      reason: 'case_refund_request',
+      orderId: order.id,
+      leadId: order.leadId,
+      refs: {
+        caseId: supportCase.id,
+        ledgerEntryId: entry.id,
+        eventId: ev.eventId,
+        chargeId: charge.id,
+        extraReason: reason,
+      },
+      createdBy: 'system:payment-events',
+    });
+    this.ctx.logger.warn('extra payment recorded: refund due', {
+      orderId: order.id,
+      chargeId: charge.id,
+      eventId: ev.eventId,
+      reason,
+    });
+    return {
+      status: 'processed',
+      outcome: `extra_payment_refund_due:${reason}`,
+      extraPayment: { orderId: order.id, entryId: entry.id },
+    };
+  }
+
+  /**
+   * Post-commit: "we received an extra payment, we refund it within 48 h" to the customer's contact e-mail (then
+   * another customer e-mail; never the admin mailbox on a domain that is not active yet). Once per ledger entry
+   * (only the processing that recorded it gets here; the e-mail service dedupes a retry by idempotency key). A
+   * failure is logged only: the refund case is already with a person, who contacts the customer.
+   */
+  private async notifyExtraPayment(x: { orderId: string; entryId: string }) {
+    try {
+      const order = await loadOrder(this.ctx.repos, x.orderId);
+      const to = await customerNoticeEmail(this.ctx.repos, order, {
+        allowNewDomain: order.state === 'active',
+      });
+      if (!to) {
+        this.ctx.logger.warn('extra payment e-mail not sent', {
+          orderId: order.id,
+          reason: 'no_customer_email',
+        });
+        return;
+      }
+      const r = await accountsOf(this.ctx).email.send({
+        to,
+        ...extraPaymentEmailEs({ orderId: order.id }),
+        tag: 'extra_payment_refund',
+        from: 'notices',
+        idempotencyKey: `extra-payment-${x.entryId}`,
+      });
+      this.ctx.logger.info('extra payment e-mail', {
+        orderId: order.id,
+        outcome: r.ok ? 'sent' : r.reason.slice(0, 80),
+      });
+    } catch (err) {
+      this.ctx.logger.error('extra payment e-mail failed', { orderId: x.orderId, err });
+    }
   }
 
   private async onChargeEnded(

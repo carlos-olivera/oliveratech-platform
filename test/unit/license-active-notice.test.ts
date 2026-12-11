@@ -4,7 +4,13 @@ import { LICENSE_NOTICE_MAX_ATTEMPTS } from '../../src/application/license-activ
 import { licenseActiveWhatsAppCopy } from '../../src/domain/customer-copy.js';
 import { decideSend, SYSTEM_TEMPLATES } from '../../src/domain/send-policy.js';
 import { createLogger } from '../../src/observability/logger.js';
-import { createHarness, type Harness, payQuote, quoteAndCharge } from '../helpers/harness.js';
+import {
+  createHarness,
+  type Harness,
+  payQuote,
+  quoteAndCharge,
+  TEST_CONTACT_EMAIL,
+} from '../helpers/harness.js';
 
 /**
  * "Licence active" customer notice (docs/automatic-sale.md): one shared, durable, exactly-once path for the
@@ -68,14 +74,36 @@ const waTemplates = (h: Harness, name = TEMPLATE) =>
   );
 
 describe('licence-active notice: one shared, exactly-once path', () => {
+  it('recipient: the contact e-mail first; the admin mailbox on the new domain only when no other e-mail exists', async () => {
+    // OT_WA_REQUIRE_CONTACT_EMAIL=false: a WhatsApp purchase may have no contact e-mail at all.
+    const h = await createHarness({ rc: { balanceMinor: 100_00 }, rules: { waRequireContactEmail: false } });
+    const r = await quoteAndCharge(h, {
+      lead: { channel: 'whatsapp', handle: WA_HANDLE },
+      contact: { use_whatsapp_number: true },
+    });
+    expect(r.charge.ok).toBe(true);
+    expect((await confirmData(h, r.orderId)).ok).toBe(true);
+    await payQuote(h, r.quoteId);
+    await h.services.rc?.flush();
+    expect(await state(h, r.orderId)).toBe('active');
+    // Nothing else on file: the last resort (it may bounce; that is why it is never preferred).
+    expect(notices(h).map((m) => m.to)).toEqual(['admin@example-customer.test']);
+
+    const h2 = await createHarness({ rc: { balanceMinor: 100_00 } });
+    const r2 = await paidWorkspaceOrder(h2);
+    expect(await state(h2, r2.orderId)).toBe('active');
+    expect(notices(h2).map((m) => m.to)).toEqual([TEST_CONTACT_EMAIL]);
+  });
+
   it('instant activation (balance covers the order) notifies once: e-mail + WhatsApp hook', async () => {
     const h = await createHarness({ rc: { balanceMinor: 100_00 } });
     const r = await paidWorkspaceOrder(h);
     expect(await state(h, r.orderId)).toBe('active');
     const mails = notices(h);
     expect(mails).toHaveLength(1);
+    // To the contact e-mail confirmed before the QR, never the admin mailbox on the new domain (does not exist yet).
     expect(mails[0]).toMatchObject({
-      to: 'admin@example-customer.test',
+      to: TEST_CONTACT_EMAIL,
       subject: 'Tu licencia ya está activa',
       idempotencyKey: `license-active-${r.orderId}`,
       from: 'notices',

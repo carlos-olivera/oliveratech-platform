@@ -6,7 +6,14 @@ import { formatBoliviaNumericDateTime } from '../domain/time.js';
 import { ProviderError, type ProviderCharge, type ProviderLimits } from '../ports/payments.js';
 import type { Repos } from '../ports/repositories.js';
 import { assertBillingReady } from './billing-identity-service.js';
-import { analyticsOf, type AppContext, createBoardTask, invoicingOf } from './context.js';
+import { assertContactReady } from './order-contact-service.js';
+import {
+  analyticsOf,
+  type AppContext,
+  createBoardTask,
+  invoicingOf,
+  waRequireContactEmail,
+} from './context.js';
 import { isOrderPaid, loadOrder, transitionOrder } from './orders.js';
 import { sameRefs } from './quote-service.js';
 import type { RcBalanceService } from './rc-balance-service.js';
@@ -231,6 +238,10 @@ export class ChargeService {
     // SIAT invoice: who it is issued to (or the explicit "sin factura" choice) must be known before the QR
     // (fail closed, no provider call).
     if (invoicingOf(this.ctx).requireBillingIdentity) await assertBillingReady(repos, order);
+    // Contact details (asked after the invoice choice): where we tell the customer that the payment was confirmed
+    // and the licence is active. Web: e-mail; WhatsApp: the confirmed number (+ e-mail while
+    // OT_WA_REQUIRE_CONTACT_EMAIL=true). Fail closed, no provider call.
+    await assertContactReady(repos, order, { requireWaEmail: waRequireContactEmail(this.ctx) });
 
     // Provider limits are checked BEFORE issuing a QR. Unreadable limits → fail closed.
     let limits: ProviderLimits;

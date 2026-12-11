@@ -7,6 +7,90 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+### Fixed: a paid customer never heard about it (payment confirmed, licence active, chat closed) — incident 2026-12-11
+
+- **Contact details before the QR** (new tool `set_contact_details`, roles web_attention, attention, sales; migration
+  `011_order_contacts.sql`, table `order_contacts`, memory + Postgres). Order of the questions: admin e-mail →
+  invoice choice → contact → QR. Web purchases (any lead that is not a WhatsApp lead) need a contact e-mail (mobile
+  optional); WhatsApp purchases confirm the WhatsApp number (`use_whatsapp_number=true`) and, while the new flag
+  `OT_WA_REQUIRE_CONTACT_EMAIL=true` (default), also need a contact e-mail (the payment/licence confirmation goes by
+  e-mail until the WhatsApp licence-active template is approved; customer copy never promises a WhatsApp notice). The data
+  is read back and recorded only with `customer_confirmed=true`; an e-mail on the domain being bought (or a
+  subdomain) is refused (`contact_email_on_new_domain`); Bolivian mobiles (8 digits, 6/7, with or without +591) and
+  international numbers are stored as E.164; responses are masked; locked once the QR exists. `issue_charge` refuses
+  with `datos_contacto_faltantes` (channel, missing, verbatim `customer_message`, `next_step`) after the billing
+  check; "Mi cuenta" renewals of a customer whose account already has the contact are not blocked.
+- **Notices reach a mailbox that exists**: the licence-active (and activation-delay) e-mail goes to the purchase
+  contact e-mail first, then verified/other account e-mails, the lead's e-mail handle, and only as a last resort an
+  address on the new domain (the admin e-mail, which does not exist before activation). The licence-active WhatsApp
+  template goes to the contact mobile when there is one (still only when the template is configured and approved).
+  After payment the contact e-mail/mobile are copied to the customer account as unverified contacts.
+- **«ya pagué»**: `issue_charge` success `next_step` asks the agent to say «Cuando pagues, escríbeme "ya pagué" y te
+  confirmo.» and to answer with `get_order_status`. `get_order_status` adds `customer_status` (pending_payment, paid,
+  activating, active, in_review, expired — one pure mapping in `domain/order/customer-status.ts`), `customer_message`
+  (with the QR validity in Bolivia time while pending) and `next_step`; for customer-facing roles a quote id resolves
+  to its order and anything else (QR token, domain, charge id) gives `order_not_found` with a customer message that
+  asks for the domain.
+- **New tool `find_my_order`** (roles web_attention and attention) for a NEW chat where the purchase is not in the
+  conversation: by the QR link already shown in this browser visit (exact match = proof of possession, enough on its
+  own), by the visible order reference `order_ref` (the 12 characters customers see in our e-mails and in the payment
+  description «Pedido …», or the full order id) plus the domain (`order_ref` alone answers `need_domain`), by domain
+  (orders of the last 30 days) with the contact e-mail as second factor (`need_contact_email`; a wrong e-mail answers
+  exactly like an unknown domain), or by a one-time code. Output is a coarse status, the normalized domain and a
+  customer message only — no ids, amounts, plan, QR links or contact data. In-memory rate limits: 5 lookups per
+  conversation per 10 minutes, 10 per domain per hour across conversations. Logs carry the outcome only.
+- **New tool `send_order_lookup_code`** (web_attention, attention) for a customer who only remembers the contact
+  e-mail: always answers «Si hay una compra con ese correo, te acabo de enviar un código de 6 dígitos. ¿Me lo dictas
+  cuando te llegue?» (no oracle) and, if a recent order has that confirmed contact e-mail, e-mails a 6-digit code
+  (valid 10 minutes, 5 attempts) bound to the conversation (`X-Correlation-Id`) and the order; then
+  `find_my_order(lookup_code)`. Table `order_lookup_codes` stores HMACs only; limits 1 send per 2 minutes and 3 per
+  hour per e-mail (keyed by its HMAC), 3 per hour per conversation. Key `ORDER_LOOKUP_CODE_KEY` (optional, ≥ 32
+  chars), else derived from `AUTH_CODE_PEPPER`; neither → `unavailable` (the agent asks for the domain).
+- **Web chat/voice notices go by e-mail**: the development `RecordingChannelGateway` and the outbound `ChannelGateway` port are removed. A
+  channel without an outbound adapter (web chat/voice) gets order notices (payment confirmation, QR link, quote
+  summary, purchase details) by e-mail to the order's confirmed contact e-mail, counted `sent` only when the e-mail
+  provider accepted it, else `failed` (`no_contact_email`, `email_not_configured`, provider code); any other message
+  fails with `channel_not_supported` — a log line is never a delivery. The confirmed contact e-mail is the
+  transactional opt-in for the payment confirmation.
+- **Renewal reminders** go to the contact e-mail confirmed at purchase (customer contact with
+  `source = order_contact`, new column); the verified admin/billing e-mails only when there is none (single
+  recipient, no CC, so no second copy).
+- **Transfers blocked**: a domain whose MX shows Google Workspace with another provider → `check_eligibility`
+  `eligible: false`, reasons `transfer_not_available` + `existing_tenant_detected_transfer_required`, with a verbatim
+  `customer_message` («Ese dominio ya tiene Google Workspace con otro proveedor. Por ahora no hacemos transferencias
+  desde el chat. Si quieres, una persona del equipo te ayuda a revisarlo.») and `next_step`; `create_quote` refuses
+  (`transfer_not_available`, nothing created or reserved). The own renewal of our customer's domain proceeds; other
+  quotes of our own customer for that domain are held for a person as before.
+- **Extra payments are refunded by a person**: a redelivered provider event (same event id, or the same charge with no
+  different provider payment reference) stays idempotent; a REAL extra payment (another payment of an already-paid
+  charge, a payment of another charge of an already-paid order, a payment for a cancelled order) is recorded as the
+  new ledger kind `extra_payment_received` (`refs.refundDue=true`, `refs.extraReason`; received money in settlement
+  reconciliation, never order revenue, no invoice; unique per provider, charge and payment reference), opens a
+  `refund_request` case escalated to the board (`case_refund_request`) and e-mails the customer once (contact e-mail
+  first, never the admin mailbox of a domain that is not active): «Hola: recibimos un pago adicional para tu pedido
+  {ref}. No tienes que hacer nada: te lo devolvemos dentro de 48 horas. Si tienes dudas, responde a este correo.»
+  Nothing is refunded automatically.
+- **Blank invoice copy**: customer-facing wording never says «sin factura»; after a blank answer the agent does not
+  mention the invoice again (at most «Perfecto, la factura queda en blanco.»), and the QR step mentions the invoice
+  e-mail only when an invoice was requested (`invoice_requested=false` stays the internal field).
+- **Invalid tool arguments are audited and friendly**: the MCP server now serves `tools/call` itself and hands raw
+  arguments to the executor (tools/list still advertises the real JSON schemas), so a bad call is audited (`invalid`)
+  and answered with the standard envelope instead of a protocol error `-32602` with raw zod text. For customer-facing
+  roles `invalid_input` details add `customer_message: null` and a `next_step` that tells the agent to fix the call
+  itself and never talk about ids/formats/validation. `null` for an optional top-level argument now means "absent"
+  (e.g. `thread_id: null`).
+- **No invented cases**: `open_case` / `escalate_to_human` descriptions (and the server instructions) say a person only
+  when the customer explicitly asks, never because a tool returned an error, and never claim a case without its id.
+- Privacy: purchase contacts are in `export-subject`, deleted on erasure and by `privacy:purge` after the retention
+  window; never logged, audited or sent to analytics; expired one-time lookup codes are purged and deleted on
+  erasure (PRIVACY.md / PRIVACY.es.md).
+- Agent templates (`docs/agents/elevenlabs-web.md`, `attention.md`, `sales.md`, `support.md`): contact step
+  (verbatim web/WhatsApp texts, read-back), «ya pagué» in the same and in a new chat (`find_my_order`: QR link from
+  the visit context first, order reference + domain, domain + contact e-mail, one-time code), transfers declined with
+  the exact text, extra payments, blank-invoice wording, no «formato»/«identificador», the old "never look up orders
+  in a new chat" rule replaced by "only through find_my_order". Config: `OT_WA_REQUIRE_CONTACT_EMAIL`,
+  `ORDER_LOOKUP_CODE_KEY` (docs/deployment.md).
+
 ### Fixed: the agent recorded "sin factura" without asking
 
 - `confirm_provisioning_data` now returns `next_step`: ask the approved invoice question word for word in a new

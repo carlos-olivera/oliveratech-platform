@@ -256,10 +256,16 @@ export interface PaymentEventRecord {
 
 /**
  * - payment_received: GROSS amount of a verified `charge.paid` event (no commission, no net).
+ * - extra_payment_received: GROSS amount of a verified, REAL extra payment that must be refunded (refs.refundDue =
+ *   true, refs.extraReason): a second payment of an already-paid charge (another provider payment reference), a
+ *   payment of a charge whose order was already paid by another charge, or a payment for a cancelled order. Never
+ *   order revenue (no invoice, no order transition); counted as received money in the settlement reconciliation.
+ *   The refund itself is manual (a person, refund case); once refunded the board writes a `reversal` of it.
  * - settlement_reported: provider-reported dispersion (gross/commission/net/count in refs); amount = net.
  * - reversal: correcting entry written by code (board CLI), referencing the reversed entry.
  */
-export type LedgerEntryKind = 'payment_received' | 'settlement_reported' | 'reversal';
+export type LedgerEntryKind =
+  'payment_received' | 'extra_payment_received' | 'settlement_reported' | 'reversal';
 
 export interface LedgerEntryInput {
   kind: LedgerEntryKind;

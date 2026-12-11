@@ -11,6 +11,7 @@ import {
   wholesaleCost,
 } from '../../src/domain/rc-balance.js';
 import {
+  confirmContact,
   createHarness,
   type Harness,
   invoiceTrail,
@@ -69,6 +70,7 @@ async function newQuote(
       accepted_policies: q.data.quote.policies_to_disclose,
     });
     if (!acc.ok) throw new Error(JSON.stringify(acc.error));
+    await confirmContact(h, q.data.order_id);
   }
   return {
     leadId: lead.data.lead_id as string,
@@ -755,12 +757,15 @@ describe('Reseller provider release (finance)', () => {
     expect(r.shortfall).toBe('21.60');
     expect(await state(h, a!.orderId)).toBe('active');
     expect(await state(h, c!.orderId)).toBe('awaiting_balance');
-    // Customer e-mail "licence active" to the e-mail on file; WhatsApp hook (no-op) called.
+    // Customer e-mail "licence active" to the contact e-mail confirmed before the QR (here the lead's own
+    // address), never the admin mailbox on the new domain; WhatsApp hook (no-op) called.
     const mails = tags(h, 'rc_license_active');
     expect(mails).toHaveLength(2);
     expect(mails[0]?.subject).toBe('Tu licencia ya está activa');
     expect(mails[0]?.text).toContain(`Pedido: ${a!.orderId.slice(-12)}`);
-    expect(mails.map((m) => m.to)).toEqual(['admin@example-customer.test', 'admin@example-customer.test']);
+    const contactOf = async (orderId: string) => (await h.repos.orderContacts.get(orderId))?.email;
+    expect(mails.map((m) => m.to)).toEqual([await contactOf(a!.orderId), await contactOf(b!.orderId)]);
+    expect(mails.map((m) => m.to)).not.toContain('admin@example-customer.test');
     expect(h.waHook?.orderIds).toEqual([a?.orderId, b?.orderId]);
     const done = events(h, 'rc.release.completed');
     expect(done).toHaveLength(1);
@@ -870,8 +875,8 @@ describe('Reseller provider low-balance alert and SLA', () => {
     const [delay] = tags(h, 'rc_activation_delay');
     expect(delay?.subject).toBe('Tu licencia está demorando más de lo previsto');
     expect(delay?.text).toMatch(/devolución/);
-    // The verified address on file wins (the admin e-mail confirmed in writing), not the unverified lead handle.
-    expect(delay?.to).toBe('admin@example-customer.test');
+    // The contact e-mail confirmed before the QR wins; the admin e-mail on the new domain is only a last resort.
+    expect(delay?.to).toBe('cliente@example.com');
     expect(tags(h, 'rc_sla_breached')).toHaveLength(1);
     expect(events(h, 'rc.order.sla_breached')).toHaveLength(1);
 

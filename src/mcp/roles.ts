@@ -43,6 +43,8 @@ const ATTENTION_CORE = [
   'record_conversation_outcome',
   'report_unanswered_question',
   ...BILLING,
+  // Contact details for the payment/activation notices, recorded before the QR.
+  'set_contact_details',
 ] as const;
 
 export const ROLE_TOOLS: Readonly<Record<AgentRole, readonly string[]>> = {
@@ -55,6 +57,11 @@ export const ROLE_TOOLS: Readonly<Record<AgentRole, readonly string[]>> = {
     // WhatsApp → web handoff (issue a link in a WhatsApp thread / redeem one).
     'create_handoff_link',
     'resume_handoff',
+    // «ya pagué» from someone whose purchase is not on this lead (another number, a web purchase): coarse status
+    // only. The one-time code is bound to the conversation id (X-Correlation-Id); without it the code recovery
+    // answers `unavailable` and lookups share the agent-wide limit.
+    'find_my_order',
+    'send_order_lookup_code',
   ],
   // Web agent (ElevenLabs chat + voice): attention without the WhatsApp work queue, plus redeeming
   // handoff links and the purchase money path (binding quotes and QR charges). It cannot read or list
@@ -70,6 +77,11 @@ export const ROLE_TOOLS: Readonly<Record<AgentRole, readonly string[]>> = {
     'accept_activation_notice',
     'issue_charge',
     'confirm_provisioning_data',
+    // «ya pagué» in a NEW chat (no lead linked): coarse status only, no personal data; second factor = contact
+    // e-mail, the QR link of this browser visit, the visible order reference + domain, or a one-time code e-mailed
+    // to the contact e-mail (send_order_lookup_code). Rate-limited per web conversation (X-Correlation-Id).
+    'find_my_order',
+    'send_order_lookup_code',
     ...CUSTOMER_ACCOUNT,
   ],
   sales: [
@@ -86,6 +98,7 @@ export const ROLE_TOOLS: Readonly<Record<AgentRole, readonly string[]>> = {
     'accept_activation_notice',
     // issue_charge refuses without a billing identity, so the agent that issues QRs can record it.
     ...BILLING,
+    'set_contact_details',
     'issue_charge',
     'confirm_provisioning_data',
     'escalate_to_human',
@@ -167,6 +180,16 @@ export const ROLE_TOOLS: Readonly<Record<AgentRole, readonly string[]>> = {
   // Deterministic channel bridge (not an LLM): records verified inbound messages and opt-ins.
   channel_gateway: ['upsert_lead', 'log_interaction', 'record_consent'],
 };
+
+/**
+ * Roles that talk to customers: their tool errors carry a customer_message/next_step instead of raw validation
+ * text, and get_order_status forgives ids that are not order ids.
+ */
+export const CUSTOMER_FACING_ROLES: readonly AgentRole[] = ['web_attention', 'attention', 'sales'];
+
+export function isCustomerFacingRole(role: AgentRole): boolean {
+  return CUSTOMER_FACING_ROLES.includes(role);
+}
 
 export function isToolAllowed(role: AgentRole, tool: string): boolean {
   return ROLE_TOOLS[role]?.includes(tool) ?? false;

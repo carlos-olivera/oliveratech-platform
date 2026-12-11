@@ -55,6 +55,10 @@ export class PrivacyService {
       orders,
       // Who the tax invoices were issued to (kept on erasure as part of the fiscal record).
       billingIdentities: await repos.billingIdentities.listForOrders(orders.map((o) => o.id)),
+      // Contact e-mail / mobile confirmed for each purchase (payment and activation notices).
+      orderContacts: (await Promise.all(orders.map((o) => repos.orderContacts.get(o.id)))).filter(
+        (c) => c !== null,
+      ),
       whatsappMessages: await repos.whatsappMessages.listForLead(leadId),
       workItems: await repos.workItems.listForLead(leadId),
       conversationInsights: await repos.insights.listForLead(leadId),
@@ -162,6 +166,9 @@ export class PrivacyService {
       await tx.outbox.deleteForLead(leadId);
       await tx.boardTasks.redactForLead(leadId); // before cases are deleted (case-linked tasks)
       await tx.cases.deleteForLead(leadId);
+      // Purchase contacts (e-mail / mobile for the payment and activation notices) go with the subject.
+      await tx.orderContacts.deleteForOrders(orders.map((o) => o.id));
+      await tx.orderLookupCodes.deleteForOrders(orders.map((o) => o.id));
       for (const o of orders) await tx.orders.redactPersonalData(o.id, clock.now());
       // Consents (source/evidence and any marketing opt-in) go with the subject in every case; an
       // erased subject can never be contacted again (no handle) and must not block future purges.
@@ -241,6 +248,11 @@ export class PrivacyService {
           sessionsDeleted: await repos.sessions.deleteEndedBefore(
             new Date(clock.now().getTime() - SESSION_RETENTION_DAYS * 86_400_000),
           ),
+          // Purchase contacts only serve the payment/activation notices: gone after the retention window
+          // (the account keeps its own contacts).
+          orderContactsDeleted: await repos.orderContacts.deleteUpdatedBefore(cutoff),
+          // find_my_order one-time codes: useless once expired (HMACs only, but no reason to keep them).
+          orderLookupCodesDeleted: await repos.orderLookupCodes.deleteExpiredBefore(clock.now()),
         };
     return {
       cutoff: cutoff.toISOString(),

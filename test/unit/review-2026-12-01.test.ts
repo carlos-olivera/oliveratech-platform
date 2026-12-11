@@ -52,7 +52,7 @@ describe('H1 paid orders whose provisioning fails are still reported paid and co
     await h.call('sales', 'confirm_provisioning_data', { order_id: orderId, ...CONFIRM });
     await pay(h, quoteId, 'evt_h1');
     expect((await h.repos.orders.get(orderId))?.state).toBe('failed');
-    expect(h.channels.delivered.some((m) => /Pago confirmado/.test(m.body))).toBe(true);
+    expect(h.email.sent.some((m) => /Pago confirmado/.test(m.text))).toBe(true);
     const st = await h.call('support', 'get_order_status', { order_id: orderId });
     expect(st.data.paid).toBe(true);
     expect(st.data.state).toBe('failed');
@@ -131,7 +131,7 @@ describe('H4 expired QR/quote is never reused or sent', () => {
       order_id: orderId,
     });
     expect(r.error.code).toBe('quote_not_chargeable');
-    expect(h.channels.delivered.some((m) => m.body.includes('fake-qr'))).toBe(false);
+    expect(h.email.sent.some((m) => m.text.includes('fake-qr'))).toBe(false);
   });
 });
 
@@ -593,7 +593,7 @@ describe('LOW findings', () => {
     ).toHaveLength(2);
   });
 
-  it('L2: MX suffix matches on DNS label boundaries; existing tenant → held order (cap_review)', async () => {
+  it('L2: MX suffix matches on DNS label boundaries; existing tenant elsewhere → transfer refused, nothing created', async () => {
     const plugin = createWorkspacePlugin({
       dns: new StaticDnsResolver({
         'a.test': { ns: ['ns'], mx: ['mx.notsuite-provider.test'] },
@@ -604,8 +604,8 @@ describe('LOW findings', () => {
     });
     expect((await plugin.checkEligibility({ domain: 'a.test' })).requiresHuman).toBeFalsy();
     expect(await plugin.checkEligibility({ domain: 'b.test' })).toMatchObject({
-      eligible: true,
-      requiresHuman: true,
+      eligible: false,
+      reasons: ['transfer_not_available', 'existing_tenant_detected_transfer_required'],
     });
 
     const h = await createHarness();
@@ -618,8 +618,18 @@ describe('LOW findings', () => {
       term_months: 12,
       facts: { domain: 'existing-tenant.test' },
     });
-    expect(q.data.order_state).toBe('awaiting_human');
-    expect(q.data.hold_reason).toContain('eligibility_requires_review');
+    // Transfers are blocked (owner decision, 11 Dec 2026): refused, nothing created, nothing reserved.
+    expect(q.ok).toBe(false);
+    expect(q.error.code).toBe('transfer_not_available');
+    expect(q.error.details.customer_message).toBe(
+      'Ese dominio ya tiene Google Workspace con otro proveedor. Por ahora no hacemos transferencias desde el chat. Si quieres, una persona del equipo te ayuda a revisarlo.',
+    );
+    expect(q.error.details.reasons).toEqual([
+      'transfer_not_available',
+      'existing_tenant_detected_transfer_required',
+    ]);
+    expect(await h.repos.orders.listForLead(lead.data.lead_id)).toEqual([]);
+    expect(await h.repos.boardTasks.listOpen()).toEqual([]);
   });
 
   it('L3: JWT with empty/oversized sub is rejected; rate limiter buckets are bounded', async () => {

@@ -153,9 +153,9 @@ awaiting_human | cancelled`. Cuenta como pagado (`PAID_OR_LATER`, `isOrderPaid`)
   pedido que no cabe en el saldo o en el presupuesto del día.
 - **El CLI de liberación requiere la credencial del directorio**; `rc:sla-check` y `rc:reconcile` no necesitan
   la credencial del directorio, solo el entorno del despliegue (Postgres, `OT_RC_ENABLED=true`).
-- **Correo del cliente registrado**: los contactos de correo de la cuenta del cliente (primero los verificados,
-  p. ej. el correo del administrador confirmado por escrito), si no el correo del administrador confirmado, si no
-  el identificador de correo del lead.
+- **Correo del cliente registrado**: el correo de contacto de la compra (`set_contact_details`, antes del QR); si
+  no, los contactos de correo de la cuenta del cliente (primero los verificados); si no, el correo del lead; una
+  dirección del dominio nuevo del pedido (p. ej. el correo del administrador confirmado) solo como último recurso.
 - **Renovaciones en "Mi cuenta"**: la página de cotización muestra el aviso exacto sobre la casilla de aceptación
   ("… y el plazo de activación"); enviarla registra la aceptación del aviso (evento de auditoría
   `activation_notice_accepted`).

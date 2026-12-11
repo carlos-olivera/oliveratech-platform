@@ -90,11 +90,17 @@ describe('multi-product', () => {
       product_type: 'workspace',
       facts: { domain: 'existing-tenant.test' },
     });
+    // Transfers from another provider are blocked (owner decision, 11 Dec 2026): not eligible, detection kept.
     expect(t.data).toMatchObject({
-      eligible: true,
-      requiresHuman: true,
-      reasons: ['existing_tenant_detected_transfer_required'],
+      eligible: false,
+      reasons: ['transfer_not_available', 'existing_tenant_detected_transfer_required'],
+      details: {
+        customer_message:
+          'Ese dominio ya tiene Google Workspace con otro proveedor. Por ahora no hacemos transferencias desde el chat. Si quieres, una persona del equipo te ayuda a revisarlo.',
+      },
     });
+    expect(t.data.requiresHuman).toBeUndefined();
+    expect(t.data.details.next_step).toMatch(/Do NOT create a quote/);
     expect(
       (
         await h.call('sales', 'check_eligibility', {
@@ -243,10 +249,15 @@ describe('messaging and board approval', () => {
       body: 'Novedades del mes para tu equipo.',
     });
     expect(r.data).toMatchObject({ band: 'draft_for_approval', status: 'pending_approval' });
-    expect(h.channels.delivered).toHaveLength(0);
+    expect(h.email.sent).toHaveLength(0);
     expect((await h.repos.boardTasks.listOpen()).some((t) => t.kind === 'draft_approval')).toBe(true);
-    await h.services.messaging.approveDraft(r.data.messageId, 'board:test');
-    expect(h.channels.delivered).toHaveLength(1);
+    // Approved, but this harness has no WhatsApp adapter: never counted as sent (no log-only delivery).
+    expect(await h.services.messaging.approveDraft(r.data.messageId, 'board:test')).toMatchObject({
+      status: 'failed',
+      failure: 'channel_not_supported',
+    });
+    expect((await h.repos.outbox.get(r.data.messageId))?.status).toBe('failed');
+    expect(h.email.sent).toHaveLength(0);
   });
 
   it('board approval cannot override a never rule (consent withdrawn after drafting)', async () => {
@@ -273,7 +284,7 @@ describe('messaging and board approval', () => {
     await expect(h.services.messaging.approveDraft(r.data.messageId, 'board:test')).rejects.toThrow(
       /never be sent/,
     );
-    expect(h.channels.delivered).toHaveLength(0);
+    expect(h.email.sent).toHaveLength(0);
   });
 
   it('transactional templates are rendered by code with provider QR links passed through', async () => {
@@ -288,10 +299,10 @@ describe('messaging and board approval', () => {
       order_id: orderId,
     });
     expect(r.data.band).toBe('auto');
-    expect(h.channels.delivered.at(-1)?.body).toContain('https://example.invalid/fake-qr/1');
+    expect(h.email.sent.at(-1)?.text).toContain('https://example.invalid/fake-qr/1');
     // Expiry in Bolivia time (charge QR valid 15 min from 2026-03-10T12:00Z), never raw ISO.
-    expect(h.channels.delivered.at(-1)?.body).toContain('vence 10 mar 2026, 08:15 (hora de Bolivia)');
-    expect(h.channels.delivered.at(-1)?.body).not.toMatch(/\d{4}-\d{2}-\d{2}T/);
+    expect(h.email.sent.at(-1)?.text).toContain('vence 10 mar 2026, 08:15 (hora de Bolivia)');
+    expect(h.email.sent.at(-1)?.text).not.toMatch(/\d{4}-\d{2}-\d{2}T/);
     const blocked = await h.call('sales', 'send_message', {
       lead_id: leadId,
       thread_id: thread?.id,

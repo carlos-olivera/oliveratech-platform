@@ -10,7 +10,14 @@ import {
   reminderChannels,
 } from '../../src/domain/accounts.js';
 import { sanitizeAnalyticsEvent } from '../../src/domain/analytics.js';
-import { createHarness, paidCustomer, payQuote, quoteAndCharge, type Harness } from '../helpers/harness.js';
+import {
+  createHarness,
+  paidCustomer,
+  payQuote,
+  quoteAndCharge,
+  TEST_CONTACT_EMAIL,
+  type Harness,
+} from '../helpers/harness.js';
 
 const tokenOf = (url: string) => new URL(url).searchParams.get('h') ?? '';
 
@@ -141,12 +148,15 @@ describe('customer at the first paid order', () => {
     const sub = await h.repos.subscriptions.get(r.subscription!.id);
     expect(sub).toMatchObject({ status: 'active', vendorOrderRef: 'fake-sub-1' });
     const contacts = await h.repos.contacts.listForCustomer(r.customer.id);
-    expect(contacts.map((c) => [c.kind, c.value])).toEqual([
-      ['phone', '+000000000'],
-      ['email', 'admin@example-customer.test'],
+    expect(contacts.map((c) => [c.kind, c.value, c.source ?? null])).toEqual([
+      // The WhatsApp number, confirmed as contact mobile before the QR.
+      ['phone', '+000000000', 'order_contact'],
+      // The contact e-mail read back before the QR (OT_WA_REQUIRE_CONTACT_EMAIL).
+      ['email', TEST_CONTACT_EMAIL, 'order_contact'],
+      ['email', 'admin@example-customer.test', null],
     ]);
-    // The admin e-mail confirmed at purchase counts as verified; the lead's phone does not.
-    expect(contacts.map((c) => c.verifiedAt !== null)).toEqual([false, true]);
+    // The admin e-mail confirmed at purchase counts as verified; the purchase contacts are confirmed, not verified.
+    expect(contacts.map((c) => c.verifiedAt !== null)).toEqual([false, false, true]);
   });
 
   it('a payment held for review creates the customer only; the board applies it explicitly', async () => {
@@ -217,29 +227,28 @@ describe('renewals through the existing quote path', () => {
     expect(q.quote.amountMinor).toBe((prices.items[0] as { amount_minor: number }).amount_minor);
   });
 
-  it('a renewal of our own existing tenant is not held as a transfer; a stranger quoting the same domain still is', async () => {
+  it('a renewal of our own existing tenant is not a transfer; a stranger quoting that domain is refused (transfer_not_available)', async () => {
     const h = await createHarness();
-    const r = await paidCustomer(h, { domain: 'existing-tenant.test' }).catch(() => null);
-    // The first purchase of an existing-tenant domain is held for review (transfer flow) — pay it anyway via force.
-    expect(r).toBeNull();
-    const lead = await h.repos.leads.findByContact('email', 'cliente@example.com');
-    const order = (await h.repos.orders.listForLead(lead!.id))[0]!;
-    expect(order.state).toBe('awaiting_human');
-    await h.services.board.decideHeldOrder(order.id, 'approve', 'board:test');
-    await h.call('sales', 'accept_quote_terms', {
-      order_id: order.id,
-      quote_id: order.currentQuoteId,
-      accepted_policies: (await h.repos.quotes.get(order.currentQuoteId!))!.policyRefs.map((p) => ({
-        doc_id: p.docId,
-        version: p.version,
-        content_hash: p.contentHash,
-      })),
+    // A domain with the suite at another provider: transfers are blocked, nothing is created.
+    const stranger0 = await h.call('sales', 'upsert_lead', { channel: 'email', handle: 'nuevo@example.com' });
+    const refused = await h.call('sales', 'create_quote', {
+      lead_id: stranger0.data.lead_id,
+      product_type: 'workspace',
+      sku: 'ws-starter',
+      quantity: 1,
+      term_months: 12,
+      facts: { domain: 'existing-tenant.test' },
     });
-    await h.call('sales', 'issue_charge', { quote_id: order.currentQuoteId });
-    await payQuote(h, order.currentQuoteId!);
+    expect(refused.error.code).toBe('transfer_not_available');
+    expect(await h.repos.orders.listForLead(stranger0.data.lead_id)).toEqual([]);
+
+    // Our customer bought the domain before it had a tenant; after activation its MX points to the suite.
+    const r = await paidCustomer(h, { domain: 'other-customer.test' });
+    const lead = await h.repos.leads.get(r.leadId);
+    h.dns.set('other-customer.test', { ns: ['ns1.example.test'], mx: ['aspmx.suite-provider.test'] });
     const customer = (await h.repos.customers.getByLead(lead!.id))!;
     const sub = (await h.repos.subscriptions.listForCustomer(customer.id))[0]!;
-    // Only an ACTIVE (provisioned) subscription qualifies.
+    // Our own pending subscription (not active yet): held for a person as before, never a transfer refusal.
     const pendingQ = await h.services.accounts.createRenewalQuote({
       customerId: customer.id,
       subscriptionId: sub.id,
@@ -247,7 +256,7 @@ describe('renewals through the existing quote path', () => {
     });
     expect(pendingQ.order.state).toBe('awaiting_human');
     await h.services.accounts.activateSubscription(sub.id, 'rc-fixture-1', 'board:t');
-    // The generic create_quote path (any agent) never gets the exemption, even for the customer's own lead.
+    // The generic create_quote path (any agent) never gets the exemption, but the tenant is ours: held, not refused.
     const generic = await h.call('sales', 'create_quote', {
       lead_id: lead!.id,
       product_type: 'workspace',
@@ -255,7 +264,7 @@ describe('renewals through the existing quote path', () => {
       quantity: 1,
       term_months: 12,
       operation: 'renewal',
-      facts: { domain: 'existing-tenant.test' },
+      facts: { domain: 'other-customer.test' },
     });
     expect(generic.data.order_state).toBe('awaiting_human');
     const q = await h.services.accounts.createRenewalQuote({
@@ -265,6 +274,7 @@ describe('renewals through the existing quote path', () => {
     });
     expect(q.order.state).toBe('quoted');
     expect(q.eligibility.reasons).toEqual(['renewal_of_own_subscription']);
+    // Someone else quoting our customer's domain: a tenant that is not theirs → transfer refused.
     const stranger = await h.call('sales', 'upsert_lead', { channel: 'email', handle: 'otro@example.com' });
     const other = await h.call('sales', 'create_quote', {
       lead_id: stranger.data.lead_id,
@@ -273,9 +283,10 @@ describe('renewals through the existing quote path', () => {
       quantity: 1,
       term_months: 12,
       operation: 'renewal',
-      facts: { domain: 'existing-tenant.test' },
+      facts: { domain: 'other-customer.test' },
     });
-    expect(other.data.order_state).toBe('awaiting_human');
+    expect(other.error.code).toBe('transfer_not_available');
+    expect(await h.repos.orders.listForLead(stranger.data.lead_id)).toEqual([]);
   });
 
   it('seat reductions are not self-service; another customer subscription is not found (IDOR)', async () => {
@@ -663,8 +674,12 @@ describe('owner decisions of 6 Dec 2026', () => {
     expect((await h.repos.contacts.listForCustomer(r.customer.id))[0]!.verifiedAt).toBeNull();
     await confirmAdmin(h, r.orderId, 'admin@example-customer.test');
     const contacts = await h.repos.contacts.listForCustomer(r.customer.id);
-    expect(contacts).toHaveLength(1);
-    expect(contacts[0]!.verifiedAt).not.toBeNull();
+    // The handle is on the new domain, so the purchase contact (set_contact_details) is another address: it is
+    // seeded unverified next to it.
+    expect(contacts.map((c) => [c.value, c.verifiedAt !== null])).toEqual([
+      ['admin@example-customer.test', true],
+      [TEST_CONTACT_EMAIL, false],
+    ]);
   });
 
   it('3: receipts and invoices snapshot razón social/NIT; later billing data backfills only missing snapshots', async () => {

@@ -220,7 +220,7 @@ describe('Mi cuenta: "sin factura" (blank NIT and razón social)', () => {
     const charge = (await h.repos.charges.getByQuote(quoteId))!;
     expect(await h.repos.invoiceJobs.listForCharge(charge.id)).toHaveLength(0);
     const dash2 = await br.get('/cuenta');
-    expect(dash2.body).toContain('Sin factura (no se proporcionó NIT ni razón social)');
+    expect(dash2.body).toContain('Factura en blanco (no se proporcionó NIT ni razón social)');
   });
 });
 

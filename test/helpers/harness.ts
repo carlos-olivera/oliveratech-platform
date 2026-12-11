@@ -1,4 +1,3 @@
-import { RecordingChannelGateway } from '../../src/adapters/channels.js';
 import { HashingEmbedder } from '../../src/adapters/embeddings/index.js';
 import {
   FakeWhatsAppClient,
@@ -29,6 +28,7 @@ import {
 import { MemoryEmailSender } from '../../src/adapters/email/index.js';
 import { MemoryDocumentStorage } from '../../src/adapters/storage/index.js';
 import type { PriceTable } from '../../src/domain/pricing/price-table.js';
+import { emailOnDomain } from '../../src/domain/order-contact.js';
 import { MockInvoicingProvider } from '../../src/adapters/invoicing/mock.js';
 import { MemoryInboundEmailSource } from '../../src/adapters/email/resend-inbound.js';
 import { SvixWebhookVerifier } from '../../src/adapters/email/resend-webhook.js';
@@ -184,7 +184,8 @@ export interface Harness {
   memory: MemoryRepos | null;
   provider: FakePaymentProvider;
   wholesaler: FakeWholesaler;
-  channels: RecordingChannelGateway;
+  /** Static DNS of the workspace eligibility check (tests may replace zones). */
+  dns: StaticDnsResolver;
   /** Fake Graph API client when the harness was created with `whatsapp`, else null. */
   wa: FakeWhatsAppClient | null;
   /** Fake WhatsApp Manager template status (approval gate) when created with `whatsapp`, else null. */
@@ -311,7 +312,6 @@ export async function createHarness(
     defaultLocale: 'es',
     globalRequiredPolicyKeys: ['refunds', 'quote-validity'],
   });
-  const channels = new RecordingChannelGateway();
   const wa = opts.whatsapp ? new FakeWhatsAppClient() : null;
   const waTemplates = opts.whatsapp ? new FakeWhatsAppTemplateStatusReader() : null;
   const email = new MemoryEmailSender();
@@ -361,7 +361,6 @@ export async function createHarness(
     products,
     prices: opts.prices ?? new FilePriceTable(EXAMPLE_PRICE_TABLE),
     payments: provider,
-    channels,
     kb,
     rules: { ...DEFAULT_RULES, ...opts.rules },
     whatsapp: wa
@@ -469,7 +468,7 @@ export async function createHarness(
     memory,
     provider,
     wholesaler,
-    channels,
+    dns,
     wa,
     waTemplates,
     email,
@@ -595,6 +594,8 @@ export async function quoteAndCharge(
     operation?: 'new' | 'renewal';
     /** set_billing_details arguments before issue_charge (default: a fictitious NIT buyer). */
     billing?: Record<string, unknown> | null;
+    /** set_contact_details arguments before issue_charge (default: see confirmContact); null = skip. */
+    contact?: Record<string, unknown> | null;
   } = {},
 ) {
   const lead = await h.call('sales', 'upsert_lead', {
@@ -640,8 +641,41 @@ export async function quoteAndCharge(
     });
     if (!b.ok) throw new Error(JSON.stringify(b.error));
   }
+  if (o.contact !== null) await confirmContact(h, orderId, o.contact);
   const charge = await h.call('sales', 'issue_charge', { quote_id: quoteId });
   return { leadId, orderId, quoteId, quote, charge };
+}
+
+/** Fictitious contact e-mail used by confirmContact for leads without an e-mail handle. */
+export const TEST_CONTACT_EMAIL = 'contacto.cliente@example.com';
+
+/**
+ * The contact step before issue_charge (set_contact_details, customer_confirmed): a WhatsApp lead confirms its
+ * WhatsApp number and gives TEST_CONTACT_EMAIL (OT_WA_REQUIRE_CONTACT_EMAIL, default true); any other lead gives
+ * an e-mail (its own e-mail handle, else TEST_CONTACT_EMAIL).
+ */
+export async function confirmContact(
+  h: Harness,
+  orderId: string,
+  args?: Record<string, unknown>,
+  role: AgentRole = 'sales',
+) {
+  let a = args;
+  if (!a) {
+    const order = await h.repos.orders.get(orderId);
+    const lead = order ? await h.repos.leads.get(order.leadId) : null;
+    const domain = typeof order?.facts.domain === 'string' ? order.facts.domain : null;
+    const handle = lead?.contactChannel === 'email' ? lead.contactHandle : null;
+    a =
+      lead?.contactChannel === 'whatsapp' && lead.contactHandle
+        ? { use_whatsapp_number: true, contact_email: TEST_CONTACT_EMAIL }
+        : {
+            contact_email: handle && !(domain && emailOnDomain(handle, domain)) ? handle : TEST_CONTACT_EMAIL,
+          };
+  }
+  const r = await h.call(role, 'set_contact_details', { order_id: orderId, ...a, customer_confirmed: true });
+  if (!r.ok) throw new Error(JSON.stringify(r.error));
+  return r;
 }
 
 /** Data block of a `charge.paid` event matching the stored charge. */

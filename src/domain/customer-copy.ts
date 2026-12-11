@@ -166,6 +166,20 @@ export function licenseActiveWhatsAppCopy(r: {
   };
 }
 
+/**
+ * E-mail to the customer when a REAL extra payment arrived for an order (a second payment of the same QR, a
+ * payment of an older QR of an order already paid, a payment for a cancelled order). Owner-approved text: the
+ * refund is promised within 48 hours and done by a person (refund case); nothing is refunded automatically.
+ */
+export function extraPaymentEmailEs(r: { orderId: string }): { subject: string; text: string } {
+  return {
+    subject: 'Recibimos un pago adicional',
+    text:
+      `Hola: recibimos un pago adicional para tu pedido ${customerOrderRef(r.orderId)}. No tienes que hacer nada: ` +
+      'te lo devolvemos dentro de 48 horas. Si tienes dudas, responde a este correo.',
+  };
+}
+
 /** E-mail to the customer when the promised activation time passed (delay notice + refund option). */
 export function activationDelayEmailEs(r: { orderId: string }): { subject: string; text: string } {
   return {
@@ -177,4 +191,26 @@ export function activationDelayEmailEs(r: { orderId: string }): { subject: strin
       'atención: una persona del equipo lo gestiona.\n\n' +
       'Disculpá las molestias.',
   };
+}
+
+/**
+ * Subject of an order e-mail sent instead of a channel message (web chat/voice have no outbound push; see
+ * MessagingService.deliverByEmail). The body is the rendered template, unchanged.
+ */
+export function transactionalEmailSubject(templateId: string | null, locale: string): string {
+  const es = locale.startsWith('es');
+  switch (templateId) {
+    case 'payment_confirmed':
+      return es ? 'Pago confirmado' : 'Payment confirmed';
+    case 'charge_qr_link':
+      return es ? 'Tu QR de pago' : 'Your payment QR';
+    case 'quote_summary':
+      return es ? 'Tu cotización' : 'Your quote';
+    case 'quote_reminder':
+      return es ? 'Recordatorio de tu cotización' : 'Quote reminder';
+    case 'purchase_details':
+      return es ? 'Detalles de tu compra' : 'Your purchase details';
+    default:
+      return es ? 'Mensaje de Olivera Tech' : 'Message from Olivera Tech';
+  }
 }

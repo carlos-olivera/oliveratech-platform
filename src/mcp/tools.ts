@@ -13,6 +13,7 @@ import {
   WHATSAPP_HANDOFF_REASONS,
   type AgentIdentity,
   type AgentRole,
+  type Order,
 } from '../domain/model.js';
 import { TRANSACTIONAL_TEMPLATES } from '../domain/send-policy.js';
 import {
@@ -33,16 +34,22 @@ import { ACCOUNT_CHANGE_KINDS } from '../domain/accounts.js';
 import { SIAT_DOCUMENT_TYPE_NAMES } from '../domain/invoicing.js';
 import type { CreateQuoteResult } from '../application/quote-service.js';
 import type { Capability } from './capabilities.js';
-import { isToolAllowed } from './roles.js';
+import { isCustomerFacingRole, isToolAllowed } from './roles.js';
 import { BILLING_QUESTION_ES } from '../application/billing-identity-service.js';
+import {
+  CONTACT_REQUEST_WEB_ES,
+  CONTACT_REQUEST_WHATSAPP_EMAIL_REQUIRED_ES,
+} from '../domain/order-contact.js';
+import { ORDER_STATUS_UNRESOLVED_MESSAGE_ES } from '../domain/order/customer-status.js';
 
 /** Returned by confirm_provisioning_data: the invoice question is asked (verbatim) and answered before any record. */
 export const CONFIRMED_DATA_NEXT_STEP =
   'If the invoice choice was not recorded yet for this order: in a NEW message ask the customer word for word: "' +
   BILLING_QUESTION_ES +
   '" and WAIT for the answer. Call set_billing_details only with what the customer answered (NIT/CI and razón social, ' +
-  'or invoice_requested=false only after the customer said "sin factura" or left it blank). Never record "sin factura" ' +
-  'without asking. Then issue_charge.';
+  'or invoice_requested=false only after the customer left it blank or said they do not want an invoice). Never ' +
+  'record invoice_requested=false without asking. Never say «sin factura» to the customer (approved wording: «queda ' +
+  'en blanco»). Then the contact details (set_contact_details) and issue_charge.';
 
 /** Roles that see aggregated revenue per currency in get_funnel_stats. */
 const REVENUE_ROLES: readonly AgentRole[] = ['finance_supervisor', 'ceo'];
@@ -134,6 +141,51 @@ function presentCreatedQuote(r: CreateQuoteResult, notice: string | null) {
             'Never promise an earlier activation.'
           : 'Disclose the policies (get_policy) and record acceptance with accept_quote_terms before issue_charge.',
   };
+}
+
+/** Said right after the QR: the customer tells us when they paid (then get_order_status). */
+export const PAY_THEN_TELL_ES = 'Cuando pagues, escríbeme "ya pagué" y te confirmo.';
+
+/** open_case / escalate_to_human: a person only when the customer asks; never claim one that was not opened. */
+const HUMAN_ONLY_ON_REQUEST =
+  'Use it ONLY after the customer explicitly asks for a person (or a tool next_step tells you to because the ' +
+  'customer chose a person); never because a tool returned an error, a validation problem or an unknown status. ' +
+  'Never tell the customer that a case or escalation was opened unless this tool returned ok:true with its id ' +
+  '(case_id / task_id).';
+
+const ORDER_ID_RE = /^ord_[A-Za-z0-9-]{1,76}$/;
+const QUOTE_ID_RE = /^quo_[A-Za-z0-9-]{1,76}$/;
+
+/**
+ * get_order_status target. Internal roles must pass an order id. Customer-facing roles are forgiven a quote id
+ * (resolved to its order); anything else — a QR token, a charge id, a domain — gets `order_not_found` with a
+ * customer_message that asks for the domain (then find_my_order), never a validation text.
+ */
+async function resolveStatusOrder(raw: string, customerFacing: boolean, s: Services): Promise<Order> {
+  const { repos } = s.ctx;
+  const unresolved = () =>
+    new DomainError('order_not_found', 'No order of this conversation matches order_id', {
+      customer_message: ORDER_STATUS_UNRESOLVED_MESSAGE_ES,
+      next_step:
+        'Ask for the domain and call find_my_order. Never mention ids, formats or validation to the customer. Do not ' +
+        'open a case or escalate.',
+    });
+  if (ORDER_ID_RE.test(raw)) {
+    const o = await repos.orders.get(raw);
+    if (o) return o;
+    if (customerFacing) throw unresolved();
+    throw new DomainError('not_found', `Order not found: ${raw}`);
+  }
+  if (!customerFacing)
+    throw new DomainError('invalid_input', 'Invalid arguments', {
+      issues: ['order_id: expected an order id'],
+    });
+  if (QUOTE_ID_RE.test(raw)) {
+    const q = await repos.quotes.get(raw);
+    const o = q ? await repos.orders.get(q.orderId) : null;
+    if (o) return o;
+  }
+  throw unresolved();
 }
 
 export const TOOLS: readonly ToolDefinition[] = [
@@ -337,7 +389,10 @@ export const TOOLS: readonly ToolDefinition[] = [
   define({
     name: 'check_eligibility',
     description:
-      'Check, by code, whether a product can be sold for the customer-provided facts (e.g. domain).',
+      'Check, by code, whether a product can be sold for the customer-provided facts (e.g. domain). When the result ' +
+      'carries details (e.g. reason transfer_not_available: the domain already has Google Workspace with another ' +
+      'provider — transfers are not done from the chat), say details.customer_message word for word and follow ' +
+      'details.next_step: do not quote or charge; offer a person and escalate only if the customer accepts.',
     capabilities: ['eligibility:check'],
     readOnly: true,
     input: z.strictObject({ product_type: productType, facts }),
@@ -489,19 +544,29 @@ export const TOOLS: readonly ToolDefinition[] = [
   define({
     name: 'issue_charge',
     description:
-      'Issue the payment QR for a valid, accepted quote (amount from code). Requires the invoice choice first ' +
-      '(set_billing_details: ask once "¿A nombre de quién emitimos la factura? Necesito NIT o CI y razón social. Si no ' +
-      'nos das NIT y razón social, queda en blanco."; a blank answer or "sin factura" = invoice_requested=false and never ' +
-      'blocks the purchase; otherwise error datos_facturacion_faltantes). Idempotent per quote. Pass through the returned ' +
-      'QR link exactly; never build or edit QR links. Payment is confirmed only by the provider webhook. On error, if ' +
-      'error.details.retryable is true, say error.details.customer_message word for word and call issue_charge again ' +
-      '(same quote_id) only after the customer says yes; follow error.details.next_step. Never escalate or open a case ' +
-      'on a provider error unless the customer chooses a person after the second failure.',
+      'Issue the payment QR for a valid, accepted quote (amount from code). Order of questions before it: admin ' +
+      'e-mail (confirm_provisioning_data) → invoice choice (set_billing_details: ask once "¿A nombre de quién emitimos ' +
+      'la factura? Necesito NIT o CI y razón social. Si no nos das NIT y razón social, queda en blanco."; a blank answer ' +
+      '= invoice_requested=false and never blocks the purchase — never say «sin factura» to the customer; otherwise error ' +
+      'datos_facturacion_faltantes) → contact details (set_contact_details; otherwise error datos_contacto_faltantes: ' +
+      'say error.details.customer_message word for word, read the data back, call set_contact_details with ' +
+      'customer_confirmed=true after the yes, then issue_charge again with the same quote_id; never escalate for it). ' +
+      'Idempotent per quote. Pass through the returned QR link exactly; never build or edit QR links. Payment is ' +
+      'confirmed only by the provider webhook. On error, if error.details.retryable is true, say ' +
+      'error.details.customer_message word for word and call issue_charge again (same quote_id) only after the customer ' +
+      'says yes; follow error.details.next_step. Never escalate or open a case on a provider error unless the customer ' +
+      'chooses a person after the second failure.',
     capabilities: ['charge:issue'],
     readOnly: false,
     input: z.strictObject({ quote_id: id('quo') }),
     handler: async (i, _c, s) => {
       const r = await s.charges.issueCharge(i.quote_id);
+      // The invoice e-mail is mentioned only when an invoice was requested (a blank answer: never again).
+      const quote = await s.ctx.repos.quotes.get(i.quote_id);
+      const billing = quote ? await s.ctx.repos.billingIdentities.get(quote.orderId) : null;
+      const invoiceNote = billing?.invoiceRequested
+        ? 'Tell the customer the invoice (factura) is e-mailed as soon as the payment is confirmed. '
+        : 'Do not mention the invoice (the customer left it blank or it was not recorded). ';
       if (r.status === 'awaiting_human') {
         return {
           status: 'awaiting_human',
@@ -521,10 +586,13 @@ export const TOOLS: readonly ToolDefinition[] = [
         reused: r.reused,
         charge: presentCharge(r.charge),
         next_step:
-          'Tell the customer the invoice (factura) is e-mailed as soon as the payment is confirmed. ' +
+          invoiceNote +
           'Show the QR exactly as returned (qr_image_url and qr_page_url); never build or edit QR links. ' +
           'On WhatsApp, send them with send_message template charge_qr_link. In the web chat, paste both URLs ' +
-          'so the panel can render the image. Payment status: pending until the signed provider webhook confirms.',
+          'so the panel can render the image. Payment status: pending until the signed provider webhook confirms. ' +
+          `After showing the QR say exactly: «${PAY_THEN_TELL_ES}» When the customer says «ya pagué» (or similar), ` +
+          'call get_order_status with this order_id (same conversation) and say its customer_message word for word; ' +
+          'never escalate or open a case on your own.',
       };
     },
   }),
@@ -532,8 +600,8 @@ export const TOOLS: readonly ToolDefinition[] = [
     name: 'get_billing_details',
     description:
       'Who the tax invoice (factura SIAT) of an order will be issued to, masked: document type, masked number and ' +
-      'legal name, or sin_factura=true when the customer chose to leave NIT and razón social blank (then no ' +
-      'invoice is issued); billing=null means nothing was recorded yet (ask). Also whether it is required before ' +
+      'legal name, or sin_factura=true (internal flag) when the customer chose to leave NIT and razón social blank ' +
+      '(say only «la factura queda en blanco», never «sin factura»); billing=null means nothing was recorded yet (ask). Also whether it is required before ' +
       'the QR and a proposal from the customer record (masked) that the customer can confirm with ' +
       'set_billing_details use_customer_record=true. In a conversation opened from "Mi cuenta" only that customer\'s orders.',
     capabilities: ['billing:read'],
@@ -552,9 +620,11 @@ export const TOOLS: readonly ToolDefinition[] = [
       'razón social, queda en blanco." Do not add any other sentence about not issuing an invoice. Then EITHER ' +
       'document_type + document_number + legal_name (+ invoice_email optional): NIT, CI (complement only for CI, ' +
       'e.g. 1A), CEX, PAS or OD (OD with 99001 for a foreign company without a Bolivian registration); OR, if the ' +
-      'customer leaves both blank, omits them or says "sin factura", invoice_requested=false with no document or ' +
-      'name (no invoice is issued; never block the purchase on it). Only one of ' +
-      'number and name → error datos_facturacion_incompletos. Never assume "sin factura" without the customer\'s ' +
+      'customer leaves both blank, omits them or says they do not want an invoice, invoice_requested=false with no ' +
+      'document or name (never block the purchase on it). Customer-facing wording is only «queda en blanco»: never ' +
+      'say «sin factura» or that no invoice is issued; after a blank answer do not mention the invoice again (if you ' +
+      'confirm it, say only «Perfecto, la factura queda en blanco.»). Only one of ' +
+      "number and name → error datos_facturacion_incompletos. Never assume a blank answer without the customer's " +
       'answer. use_customer_record=true confirms the recorded NIT and legal name. Never takes amounts. After the ' +
       'QR the data is locked: this opens a case for a person instead.',
     capabilities: ['billing:write'],
@@ -606,14 +676,151 @@ export const TOOLS: readonly ToolDefinition[] = [
     },
   }),
   define({
+    name: 'set_contact_details',
+    description:
+      'Record where we tell the customer that the payment was confirmed and the licence is active. Call it AFTER the ' +
+      'invoice choice and BEFORE issue_charge (issue_charge refuses with datos_contacto_faltantes until it is recorded). ' +
+      'Web chat/voice: contact_email is REQUIRED (an address the customer already uses today, e.g. Gmail — never one on ' +
+      'the domain being bought, that mailbox does not exist yet: problem contact_email_on_new_domain), contact_phone ' +
+      'optional (Bolivian mobile like 70000000, or international with country code). Ask: "' +
+      CONTACT_REQUEST_WEB_ES +
+      '" WhatsApp: the WhatsApp number is already known; ask: "' +
+      CONTACT_REQUEST_WHATSAPP_EMAIL_REQUIRED_ES +
+      '" and, if the customer accepts the number, send use_whatsapp_number=true (never type the number); on WhatsApp ' +
+      'contact_email is REQUIRED too by default (the confirmation goes by e-mail). If issue_charge refused with ' +
+      'datos_contacto_faltantes, say its error.details.customer_message word for word instead (it is the current ' +
+      'text) and collect what error.details.missing lists. ' +
+      'Read the data back BEFORE calling ("Anoto: correo {correo}[, celular {celular}]. ¿Es correcto?") and call only ' +
+      'after the customer says yes, with customer_confirmed=true. Can be called again before the QR to correct (omitted ' +
+      'fields keep their value). On error say error.details.customer_message word for word and follow ' +
+      'error.details.next_step (problems: contact_email_on_new_domain, invalid:contact_email, invalid:contact_phone, ' +
+      'missing:contact_email, missing:contact_phone, use_whatsapp_number_not_whatsapp_lead, locked). Never escalate or ' +
+      'open a case because of these errors. Returns masked values only.',
+    capabilities: ['contact:write'],
+    readOnly: false,
+    input: z.strictObject({
+      order_id: id('ord'),
+      contact_email: z.string().min(1).max(254).optional(),
+      contact_phone: z.string().min(1).max(32).optional(),
+      use_whatsapp_number: z.boolean().optional(),
+      customer_confirmed: z.literal(true),
+    }),
+    handler: async (i, c, s) => {
+      const bound = await s.accounts.findBoundCustomer(c.identity, c.clientCorrelationId ?? null);
+      return s.orderContacts.set({
+        orderId: i.order_id,
+        contactEmail: i.contact_email ?? null,
+        contactPhone: i.contact_phone ?? null,
+        useWhatsAppNumber: i.use_whatsapp_number ?? false,
+        customerId: bound?.id ?? null,
+      });
+    },
+  }),
+  define({
     name: 'get_order_status',
     description:
-      'Order state as written by code (the only source for paid/active). poll_provider adds an informational provider status that never confirms payment.',
+      'Order state as written by code (the only source for paid/active), plus customer_status (pending_payment, paid, ' +
+      'activating, active, in_review, expired), customer_message and next_step: in a customer conversation say ' +
+      'customer_message word for word and follow next_step (never open a case or escalate on your own). Use it in the ' +
+      'SAME conversation where the order was created (e.g. after «ya pagué»); in a new chat use find_my_order. ' +
+      'order_id is the order_id returned by create_quote (a quote_id is also accepted). poll_provider adds an ' +
+      'informational provider status that never confirms payment.',
     capabilities: ['order:read'],
     readOnly: true,
-    input: z.strictObject({ order_id: id('ord'), poll_provider: z.boolean().optional() }),
-    handler: async (i, _c, s) =>
-      s.charges.getOrderStatus(i.order_id, { pollProvider: i.poll_provider ?? false }),
+    // Bounded only: customer-facing roles get a friendly order_not_found for anything that is not an order of ours.
+    input: z.strictObject({
+      order_id: z.string().trim().min(1).max(300),
+      poll_provider: z.boolean().optional(),
+    }),
+    handler: async (i, c, s) => {
+      const order = await resolveStatusOrder(i.order_id, isCustomerFacingRole(c.identity.role), s);
+      const status = await s.charges.getOrderStatus(order.id, { pollProvider: i.poll_provider ?? false });
+      const view = await s.orderLookup.customerView(order, {
+        recheckTool: 'get_order_status',
+        withQrExpiry: true,
+      });
+      return {
+        ...status,
+        customer_status: view.status,
+        customer_message: view.customer_message,
+        next_step: view.next_step,
+      };
+    },
+  }),
+  define({
+    name: 'find_my_order',
+    description:
+      'For a NEW chat where the customer says they already paid («ya pagué») and the order is not in this ' +
+      'conversation. Returns only a coarse status and a customer_message — no personal data, ids or amounts. Use ' +
+      'ONE of: (1) qr_link: if the visit context injected by the website contains a QR link shown in THIS browser ' +
+      'visit, pass it exactly as shown (plus domain if known) — that link alone is enough; (2) order_ref + domain: ' +
+      'the order reference the customer sees in our e-mails or in the payment description «Pedido …» (12 letters, ' +
+      'digits or dashes) together with the domain bought; order_ref alone answers need_domain; (3) domain, then ' +
+      'contact_email when it answers need_contact_email (ask for the contact e-mail they gave at purchase); (4) ' +
+      'lookup_code: the 6 digits e-mailed by send_order_lookup_code in THIS conversation (for a customer who only ' +
+      'remembers the contact e-mail). Never pass a QR link as an order id. Say customer_message word for word and ' +
+      'follow next_step. Never open a case or escalate on your own; open_case only if the customer explicitly asks ' +
+      'for a person after a real failed check. On status pending_payment, check again only when the customer asks; ' +
+      'on rate_limited wait a few minutes; on code_invalid offer another code.',
+    capabilities: ['order:read'],
+    readOnly: true,
+    input: z
+      .strictObject({
+        domain: z.string().trim().min(1).max(253).optional(),
+        contact_email: z.string().trim().min(1).max(254).optional(),
+        qr_link: z.string().trim().min(1).max(300).optional(),
+        // 12-character reference, or a full order id (treated as its reference).
+        order_ref: z
+          .string()
+          .trim()
+          .regex(/^(?:[A-Za-z0-9-]{12}|ord_[A-Za-z0-9-]{12,76})$/)
+          .optional(),
+        // 6 digits as dictated (spaces or dashes allowed).
+        lookup_code: z
+          .string()
+          .trim()
+          .regex(/^[0-9][0-9 .-]{4,14}[0-9]$/)
+          .optional(),
+      })
+      .refine(
+        (v) =>
+          v.domain !== undefined ||
+          v.qr_link !== undefined ||
+          v.order_ref !== undefined ||
+          v.lookup_code !== undefined,
+        { message: 'domain, qr_link, order_ref or lookup_code is required' },
+      ),
+    handler: async (i, c, s) => {
+      const r = await s.orderLookup.find({
+        domain: i.domain ?? null,
+        contactEmail: i.contact_email ?? null,
+        qrLink: i.qr_link ?? null,
+        orderRef: i.order_ref ?? null,
+        lookupCode: i.lookup_code ?? null,
+        conversationId: c.clientCorrelationId ?? null,
+        // Per web conversation (ElevenLabs conversation id); without it, the agent identity (fail closed).
+        conversationKey: c.clientCorrelationId ?? `agent:${c.identity.agentId}`,
+      });
+      return r;
+    },
+  }),
+  define({
+    name: 'send_order_lookup_code',
+    description:
+      'For a customer in a NEW chat who says they already paid but only remembers the contact e-mail they gave at ' +
+      'purchase (not the domain, no QR link, no order reference). E-mails a 6-digit code to that address if a recent ' +
+      'purchase has it as confirmed contact e-mail. ALWAYS answers the same customer_message (it never reveals ' +
+      'whether a purchase exists): say it word for word, wait for the 6 digits, then call find_my_order with ' +
+      'lookup_code in THIS conversation. Read the e-mail back before calling. The code works only in this ' +
+      'conversation, for 10 minutes. Never escalate or open a case on your own.',
+    capabilities: ['order:read'],
+    readOnly: false,
+    input: z.strictObject({ contact_email: z.string().trim().min(3).max(254) }),
+    handler: async (i, c, s) =>
+      s.orderLookup.sendCode({
+        contactEmail: i.contact_email,
+        conversationId: c.clientCorrelationId ?? null,
+      }),
   }),
   define({
     name: 'get_order',
@@ -674,7 +881,9 @@ export const TOOLS: readonly ToolDefinition[] = [
   // ------------------------------------------------------------------ Support
   define({
     name: 'open_case',
-    description: 'Open a support case. Billing/refund/legal cases are automatically escalated to the board.',
+    description:
+      'Open a support case. Billing/refund/legal cases are automatically escalated to the board. ' +
+      HUMAN_ONLY_ON_REQUEST,
     capabilities: ['case:write'],
     readOnly: false,
     input: z.strictObject({
@@ -715,7 +924,8 @@ export const TOOLS: readonly ToolDefinition[] = [
   define({
     name: 'escalate_to_human',
     description:
-      'Escalate to the human board (unknown answers, exceptions, complaints, anything outside policy).',
+      'Escalate to the human board (unknown answers, exceptions, complaints, anything outside policy). ' +
+      HUMAN_ONLY_ON_REQUEST,
     capabilities: ['escalate'],
     readOnly: false,
     input: z.strictObject({

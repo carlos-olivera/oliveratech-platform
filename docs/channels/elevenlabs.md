@@ -43,7 +43,8 @@ ElevenLabs.
 `web_attention` = `attention` **without** the WhatsApp work queue (`list_pending_conversations`,
 `read_conversation`, `mark_conversation_handled`) and without `create_handoff_link`, **plus**
 `resume_handoff` and the purchase money path (`create_quote`, `get_quote`, `accept_quote_terms`,
-`accept_activation_notice`, `issue_charge`, `confirm_provisioning_data`) and the customer-account tools
+`accept_activation_notice`, `issue_charge`, `confirm_provisioning_data`; like `attention` it has `set_contact_details`,
+`find_my_order` and `send_order_lookup_code`) and the customer-account tools
 (`get_customer_account`, `list_subscriptions`, `request_renewal_quote`, `request_account_change`), which work
 only in a conversation opened from Mi cuenta through a customer-scoped handoff
 ([../customer-accounts.md](../customer-accounts.md)). The web agent can therefore never browse WhatsApp
@@ -58,7 +59,8 @@ With `AUTH_MODE=jwt`, issue the agent a JWT from your identity provider instead 
 
 - Do **not** upload business documents to ElevenLabs' own knowledge base. All answers come from
   `search_knowledge` / `get_policy`, which are versioned, cited and price-free.
-- Prices and states come only from `get_prices`, `get_quote`, `get_order_status`.
+- Prices and states come only from `get_prices`, `get_quote`, `get_order_status` (and `find_my_order` in a new
+  chat).
 
 ## Dynamic variables (set by the website)
 
@@ -166,8 +168,8 @@ identity; size it for concurrent conversations), request body limit `MCP_MAX_BOD
   character and wait for an explicit "yes" before calling `confirm_provisioning_data`; pass both the
   stated values and the read-back values.
 - Read amounts exactly as the tools' `display` field; never round or convert.
-- Do not read QR links aloud; send them with `send_message` (`template_id=charge_qr_link`) to a channel
-  the customer confirms.
+- Do not read QR links aloud; paste `qr_image_url` and `qr_page_url` into the chat exactly as `issue_charge`
+  returns them.
 - Use `channel: web_voice` (or `web_chat` for text) in `upsert_lead` and `log_interaction`.
 
 ## Channel bridges and verified inbound messages
@@ -178,3 +180,12 @@ inbound messages are `verified`: they open customer threads and reply windows (r
 `send_message`) and can be cited as `evidence_ref` when an LLM agent records a consent grant. Inbound text
 logged by an LLM agent — including the ElevenLabs agent — is stored as a note but unlocks nothing. The
 ElevenLabs agent answers synchronously inside its own session, so live replies do not use `send_message`.
+
+The web chat/voice has **no outbound push**: once the conversation is over nothing can be shown in the widget. An
+order notice for a web lead (payment confirmation, QR link, quote summary, purchase details) is therefore e-mailed to
+the order's confirmed contact e-mail (`set_contact_details`, required before the QR on the web) and counted `sent`
+only when the e-mail provider accepted it; otherwise it is `failed` (`no_contact_email`, `email_not_configured`, the
+provider's code). Any other message on the web channel fails with `channel_not_supported`. The licence-active and
+renewal e-mails also go to that contact e-mail first. A customer who comes back in a new chat after paying is
+answered with `find_my_order` (QR link from the visit context, order reference + domain, domain + contact e-mail, or
+a one-time code e-mailed by `send_order_lookup_code`; the code is bound to the conversation's `X-Correlation-Id`).

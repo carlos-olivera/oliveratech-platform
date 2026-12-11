@@ -4,8 +4,24 @@ import { formatMoney } from '../domain/money.js';
 import { computePrice, defaultTermMonths } from '../domain/pricing/price-table.js';
 import { analyticsOf, type AppContext, createBoardTask } from './context.js';
 
-/** Workspace plugin reason for a domain that already has a suite tenant (transfer flow → human). */
+/** Workspace plugin reason for a domain that already has a suite tenant. */
 export const EXISTING_TENANT_REASON = 'existing_tenant_detected_transfer_required';
+/** Workspace plugin reason: that tenant is with another provider and transfers are not offered (yet). */
+export const TRANSFER_NOT_AVAILABLE_REASON = 'transfer_not_available';
+
+/**
+ * A domain with Google Workspace at another provider/reseller: transfers are blocked until a transfer flow exists
+ * (owner decision, 11 Dec 2026). Said word for word by the agent; a person only if the customer accepts.
+ */
+export const TRANSFER_NOT_AVAILABLE_DETAILS = {
+  customer_message:
+    'Ese dominio ya tiene Google Workspace con otro proveedor. Por ahora no hacemos transferencias desde el chat. ' +
+    'Si quieres, una persona del equipo te ayuda a revisarlo.',
+  next_step:
+    'Say customer_message word for word. Do NOT create a quote and do NOT issue a charge for this domain (create_quote ' +
+    'refuses it). Offer a person; only if the customer accepts, use escalate_to_human (or open_case) — never on your ' +
+    'own. If the customer wants another domain without Google Workspace, check_eligibility for that one.',
+} as const;
 import { loadOrder, transitionOrder } from './orders.js';
 import type { RcBalanceService, RcQuoteDecision } from './rc-balance-service.js';
 
@@ -65,7 +81,10 @@ export class QuoteService {
 
   async checkEligibility(productType: string, facts: Record<string, unknown>) {
     const { plugin, facts: f } = this.parseFacts(productType, facts);
-    return plugin.checkEligibility(f);
+    const r = await plugin.checkEligibility(f);
+    return r.reasons.includes(TRANSFER_NOT_AVAILABLE_REASON)
+      ? { ...r, details: { ...TRANSFER_NOT_AVAILABLE_DETAILS } }
+      : r;
   }
 
   /**
@@ -149,17 +168,29 @@ export class QuoteService {
 
     // 1. Eligibility is checked by code BEFORE any quote exists.
     let eligibility = await plugin.checkEligibility(facts);
-    // A renewal of the customer's own active subscription (same domain, same plan, not fewer seats): the
-    // "existing tenant" we detect is ours, so it is not a transfer (other holds, caps and policies apply).
-    if (
-      input.operation === 'renewal' &&
-      input.renewalOf &&
-      eligibility.requiresHuman &&
-      eligibility.reasons.length > 0 &&
-      eligibility.reasons.every((r) => r === EXISTING_TENANT_REASON) &&
-      (await this.isOwnRenewal(input.renewalOf, lead.id, plugin.type, input.sku, input.quantity, facts))
-    ) {
-      eligibility = { eligible: true, reasons: ['renewal_of_own_subscription'], requiresHuman: false };
+    const tenantOnly =
+      eligibility.reasons.includes(EXISTING_TENANT_REASON) &&
+      eligibility.reasons.every((r) => r === EXISTING_TENANT_REASON || r === TRANSFER_NOT_AVAILABLE_REASON);
+    if (tenantOnly) {
+      // The "existing tenant" may be OURS: a renewal of the customer's own active subscription (same domain, same
+      // plan, not fewer seats) is not a transfer (other holds, caps and policies apply); any other quote of our
+      // own customer for a domain it holds with us (pending subscription, fewer seats, another plan …) is held
+      // for a person as before. Only a tenant at another provider is a transfer, refused below.
+      if (
+        input.operation === 'renewal' &&
+        input.renewalOf &&
+        (await this.isOwnRenewal(input.renewalOf, lead.id, plugin.type, input.sku, input.quantity, facts))
+      )
+        eligibility = { eligible: true, reasons: ['renewal_of_own_subscription'], requiresHuman: false };
+      else if (await this.holdsDomainWithUs(lead.id, plugin.type, facts))
+        eligibility = { eligible: true, reasons: [EXISTING_TENANT_REASON], requiresHuman: true };
+    }
+    if (eligibility.reasons.includes(TRANSFER_NOT_AVAILABLE_REASON) && !eligibility.eligible) {
+      // Nothing is created: no order, no quote, no charge, no balance reservation.
+      throw new DomainError('transfer_not_available', 'Transfers from another provider are not available', {
+        reasons: eligibility.reasons,
+        ...TRANSFER_NOT_AVAILABLE_DETAILS,
+      });
     }
     if (!eligibility.eligible) {
       throw new DomainError('not_eligible', 'Customer/product is not eligible', {
@@ -310,6 +341,16 @@ export class QuoteService {
       sub.productSku === sku &&
       sub.domain === domain &&
       quantity >= sub.seats
+    );
+  }
+
+  /** The lead's customer has a (not cancelled) subscription of this product on the domain: its tenant is ours. */
+  private async holdsDomainWithUs(leadId: string, productType: string, facts: Record<string, unknown>) {
+    const domain = typeof facts.domain === 'string' ? facts.domain : null;
+    const customer = await this.ctx.repos.customers.getByLead(leadId);
+    if (!domain || !customer || customer.erasedAt) return false;
+    return (await this.ctx.repos.subscriptions.listForCustomer(customer.id)).some(
+      (s) => s.productType === productType && s.domain === domain && s.status !== 'cancelled',
     );
   }
 

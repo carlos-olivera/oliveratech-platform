@@ -211,7 +211,19 @@ curl -s -X POST "http://localhost:8080/webhooks/payments/kaia-pay" \
   aprovisiona automáticamente. Un evento `paid_late` dentro de la vigencia de la cotización se procesa como un
   pago normal (pedido `paid`; el asiento del libro mayor conserva `status: paid_late`).
 - Un pago de un pedido en cualquier otro estado (ni `charge_issued` ni `expired`) se registra y se factura, y
-  abre una tarea `payment_review`.
+  abre una tarea `payment_review` — salvo los pagos adicionales de abajo.
+- **Pago duplicado vs adicional.** El mismo pago entregado de nuevo (mismo id de evento → deduplicado al ingresar; o
+  el mismo cobro sin una referencia de pago del proveedor distinta, `providerPaymentId` / `payerProviderTxId`) es
+  idempotente (`already_recorded`, no es dinero). Un pago adicional REAL — otro pago del proveedor de un cobro ya
+  pagado (`second_payment_same_charge`), el pago de otro cobro de un pedido ya pagado (`order_already_paid`) o un
+  pago de un pedido cancelado (`order_cancelled`) — nunca se descarta ni se devuelve automáticamente: un asiento de
+  tipo `extra_payment_received` (`refs.refundDue=true`, `refs.extraReason`; cuenta como dinero recibido en la
+  conciliación de liquidaciones, nunca como ingreso del pedido, sin factura; único por proveedor, cobro y referencia
+  de pago, así que una reentrega es idempotente), un caso `refund_request` escalado al directorio (motivo de tarea
+  `case_refund_request`) y un correo al cliente (primero al correo de contacto; nunca al buzón del administrador de
+  un dominio que todavía no está activo): «Hola: recibimos un pago adicional para tu pedido {ref}. No tienes que
+  hacer nada: te lo devolvemos dentro de 48 horas. Si tienes dudas, responde a este correo.» Una persona hace la
+  devolución y el directorio registra la reversión (`pnpm board ledger-reverse`).
 - Las consultas de estado y `refresh` nunca marcan como pagado. Las capturas de pantalla nunca se aceptan.
 
 ### Libro mayor al recibir el pago

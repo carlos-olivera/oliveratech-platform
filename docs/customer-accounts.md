@@ -136,7 +136,7 @@ the customer ([siat-invoicing.md](siat-invoicing.md)); that delivery e-mail wait
 default `INVOICE_EMAIL_DIRECT_SEND=false` and is automatic with `true`, the production setting (owner decision). The renewal acceptance form in Mi cuenta asks for the
 billing data (NIT or CI and razón social, prefilled from the customer record) before the QR; both may be left
 blank — "Si no nos das NIT y razón social, queda en blanco." — and the order is then "sin factura" (no invoice
-is requested; Mi cuenta shows "Sin factura (no se proporcionó NIT ni razón social)" on its receipt and
+is requested; Mi cuenta shows "Factura en blanco (no se proporcionó NIT ni razón social)" on its receipt and
 subscription; see [siat-invoicing.md §17](siat-invoicing.md)). Mi cuenta lists
 automatic invoices with the PDF download (`/cuenta/documentos/<inv>`, owner only; the number is shown when the
 provider stated it) and marks voided ones. `record-invoice` still works as the manual path when invoicing is off
@@ -244,9 +244,10 @@ refused). `create_handoff_link` (WhatsApp) cannot use the `account` reason. In a
 ## 7. Renewal reminders
 
 `pnpm board renewal-reminders [--dry-run]` (schedule daily). For subscriptions `active`/`pending` expiring in
-30/15/7/1 La Paz calendar days (terms under 12 months, i.e. the monthly plan: 7/1 only): e-mail to every **verified** admin/billing e-mail contact at each milestone (the
-admin e-mail confirmed at purchase is verified from the start, so it gets them even if the customer never
-signed in);
+30/15/7/1 La Paz calendar days (terms under 12 months, i.e. the monthly plan: 7/1 only): e-mail at each milestone to the contact e-mail the customer read back and confirmed
+before the QR (customer contact with `source = order_contact`, valid without an OTP); only when there is none, to
+every **verified** admin/billing e-mail contact (the admin e-mail confirmed at purchase is verified from the start).
+The e-mail port has a single recipient (no CC), so the admin address is a fallback, not a second copy;
 WhatsApp only at 1 day to the origin lead's WhatsApp handle with the utility template
 `RENEWAL_REMINDER_WA_TEMPLATE` (parameters: `{{1}}` domain, `{{2}}` expiry date, `{{3}}` Mi cuenta link). Missing
 template / channel / contact → a `skipped` row with the reason. Idempotent per subscription cycle, milestone,

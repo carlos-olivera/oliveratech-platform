@@ -97,7 +97,20 @@ Keep secrets in the host's secret store. The token and the recipients' numbers a
 - **Nothing from WhatsApp can confirm a payment.** A screenshot, image or text such as "ya pagué" is
   stored as conversation data only. Orders become paid only through the verified payment-provider
   webhook. A test asserts this, and a static test asserts that the WhatsApp code never touches order
-  state, charges, payment events or the ledger.
+  state, charges, payment events or the ledger. On «ya pagué» the agent calls `get_order_status` (an order of
+  this lead) or `find_my_order` (a purchase made on the web or from another number: order reference + domain,
+  domain + contact e-mail, or a one-time code e-mailed by `send_order_lookup_code`) and says its
+  `customer_message` word for word; it never escalates on its own.
+- **Contact details before the QR.** After the invoice choice the agent confirms the WhatsApp number as the
+  contact mobile (`set_contact_details` with `use_whatsapp_number=true`; the agent never types the number) and,
+  while `OT_WA_REQUIRE_CONTACT_EMAIL=true` (default), also asks for a contact e-mail the customer already uses
+  (never one on the domain being bought): «Te enviaremos por correo la confirmación del pago y de tu licencia.
+  ¿Usamos este número de WhatsApp como celular de contacto? Y pásame tu correo, por favor.» With the flag off:
+  «¿Usamos este número de WhatsApp como celular de contacto? Si quieres, también puedes dejarme un correo.» The
+  data is read back («Anoto: correo {correo}[, celular {celular}]. ¿Es correcto?») and recorded with
+  `customer_confirmed=true`; until then `issue_charge` refuses with `datos_contacto_faltantes` (its
+  `details.customer_message` is the channel text; never escalated). Customer copy never promises a WhatsApp
+  notice: the payment and licence confirmation go by e-mail while the licence-active template is not approved.
 
 ## 4. Sending
 
@@ -149,7 +162,8 @@ activo.» Gating, all fail closed:
   `template_status_unavailable`). Unset variable → no Graph call at all.
 - **Send policy.** `license_active` is a system template: `never` unless the order is `active`; `auto` in a
   customer-initiated thread or with transactional opt-in; otherwise a board draft, as for every template.
-- **Recipient.** Only a lead whose contact channel is WhatsApp; others get the e-mail only.
+- **Recipient.** The contact mobile the customer confirmed for the order (`set_contact_details`) when there is
+  one, else the lead's WhatsApp number; a lead with neither gets the e-mail only.
 - **At most once.** The order-notice worker marks the WhatsApp step before sending; a crash mid-send is never
   repeated. A Graph failure is not retried (outbox `failed`, as for every message).
 

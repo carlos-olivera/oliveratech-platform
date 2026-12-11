@@ -212,6 +212,9 @@ describe('LOW findings (second pass)', () => {
       wholesaler: new FakeWholesaler(),
       existingTenantMxSuffixes: ['.Suite-Provider.test.'],
     });
-    expect(await plugin.checkEligibility({ domain: 'b.test' })).toMatchObject({ requiresHuman: true });
+    expect(await plugin.checkEligibility({ domain: 'b.test' })).toMatchObject({
+      eligible: false,
+      reasons: ['transfer_not_available', 'existing_tenant_detected_transfer_required'],
+    });
   });
 });

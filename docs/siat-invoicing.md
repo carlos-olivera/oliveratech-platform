@@ -13,7 +13,7 @@
 - **What the customer must give before the QR:** "¿A nombre de quién emitimos la factura? Necesito NIT o CI y razón
   social. Si no nos das NIT y razón social, queda en blanco." (and the invoice e-mail, optional). Both data are optional: **if the customer gives no NIT and razón
   social, no invoice is issued** ("sin factura": no invoice is requested from the provider, there is no task, the
-  order shows "Sin factura" in Mi cuenta). The choice must be recorded before the QR (complete data or "sin
+  order shows "Factura en blanco" in Mi cuenta). The choice must be recorded before the QR (complete data or "sin
   factura"); with neither of the two the QR is not issued (`datos_facturacion_faltantes`); with only one of the
   two, error `datos_facturacion_incompletos`. A foreign company without registration in Bolivia uses `99001` (type
   OD). After the QR the data can no longer be changed through tools: a case is opened for a person.
@@ -516,7 +516,7 @@ The customer may leave NIT/CI **and** razón social blank: then no invoice is re
 - Board guards: `invoice-reissue` without billing flags and `invoice-add-users` refuse a "sin factura" order
   (use `invoice-request-late`); `invoice-accept-inbound` refuses a reply that belongs to a smoke test.
 - At payment: `not_requested` (no job, no task, nothing sent), analytics `invoice_not_requested`. The receipt
-  (comprobante) keeps no razón social/NIT snapshot. Mi cuenta shows "Sin factura (no se proporcionó NIT ni
+  (comprobante) keeps no razón social/NIT snapshot. Mi cuenta shows "Factura en blanco (no se proporcionó NIT ni
   razón social)" on the order's receipt and on the subscription. `get_order` (MCP) returns
   `invoice_choice: sin_factura`; `pnpm board invoice-jobs` lists the "sin factura" orders.
 - After the QR agents cannot change the choice (a billing case is opened, as for any change).
