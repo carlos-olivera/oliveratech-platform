@@ -337,7 +337,10 @@ export const TOOLS: readonly ToolDefinition[] = [
   define({
     name: 'get_prices',
     description:
-      'Indicative prices computed by code from the price table (read-only). Only quotes are binding.',
+      'Indicative prices computed by code from the price table (read-only). Only quotes are binding. Without ' +
+      'term_months, returns one item per SKU and offered term, labelled by term_months / term_label (e.g. 12 = ' +
+      'annual, 1 = monthly); a term without its own price is not listed (the default term shows unavailable). ' +
+      'Offer a term (e.g. monthly, term_months=1) only if it is listed here. With term_months, only that term.',
     capabilities: ['prices:read'],
     readOnly: true,
     input: z.strictObject({

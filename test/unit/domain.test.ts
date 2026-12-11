@@ -102,7 +102,7 @@ describe('pricing', () => {
     sku: 'monthly',
     title: 'm',
     pricingUnit: 'per_unit_month' as const,
-    termsMonths: [1, 12],
+    termsMonths: [12, 1],
     minQuantity: 1,
     maxQuantity: 10,
   };

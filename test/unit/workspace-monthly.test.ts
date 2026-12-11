@@ -1,10 +1,18 @@
 import { describe, expect, it } from 'vitest';
+import { FilePriceTable } from '../../src/adapters/file-price-table.js';
+import { EXAMPLE_PRICE_TABLE } from '../../src/app.js';
 import { loadConfig } from '../../src/config/env.js';
+import {
+  computePrice,
+  priceTableSchema,
+  priceTableTermWarnings,
+} from '../../src/domain/pricing/price-table.js';
 import {
   createWorkspacePlugin,
   StaticDnsResolver,
   FakeWholesaler,
 } from '../../src/products/workspace/index.js';
+import { createHarness } from '../helpers/harness.js';
 
 /**
  * Monthly workspace plan, stage 1 (WORKSPACE_MONTHLY_ENABLED): the first month is sold and activated like
@@ -47,5 +55,175 @@ describe('WORKSPACE_MONTHLY_ENABLED', () => {
     for (const s of p.skus) {
       expect(s).toMatchObject({ pricingUnit: 'per_unit_month', minQuantity: 1, maxQuantity: 300 });
     }
+  });
+});
+
+describe('price table: termMonths selection', () => {
+  const ws = (termsMonths: number[]) => ({
+    sku: 'ws-starter',
+    title: 'Starter seat',
+    pricingUnit: 'per_unit_month' as const,
+    termsMonths,
+    minQuantity: 1,
+    maxQuantity: 300,
+  });
+  const entry = (unitPriceMinor: number, extra: Record<string, unknown> = {}) => ({
+    productType: 'workspace',
+    sku: 'ws-starter',
+    currency: 'BOB',
+    unitPriceMinor,
+    ...extra,
+  });
+  const table = (...prices: Array<Record<string, unknown>>) =>
+    priceTableSchema.parse({ version: 'fixture', chargeCurrency: 'BOB', prices });
+
+  it('an existing table (no termMonths) keeps pricing the default term exactly as before', () => {
+    const t = table(entry(1000));
+    expect(computePrice(t, ws([12]), 'workspace', 2, 12)).toMatchObject({
+      termMonths: 12,
+      billableUnits: 24,
+      listUnitPriceMinor: 1000,
+      amountMinor: 24_000,
+    });
+    expect(computePrice(t, ws([12, 1]), 'workspace', 2, null).termMonths).toBe(12);
+  });
+
+  it('a 1-month quote without an explicit 1-month entry is price_not_configured (never the annual price)', () => {
+    const t = table(entry(1000), entry(900, { operation: 'renewal' }));
+    for (const op of ['new', 'renewal'] as const) {
+      expect(() => computePrice(t, ws([12, 1]), 'workspace', 2, 1, op)).toThrow(
+        expect.objectContaining({ code: 'price_not_configured' }),
+      );
+    }
+  });
+
+  it('a term-specific entry prices its term; units stay per user-month (quantity × term)', () => {
+    const t = table(entry(1000), entry(1300, { termMonths: 1 }));
+    expect(computePrice(t, ws([12, 1]), 'workspace', 3, 1)).toMatchObject({
+      termMonths: 1,
+      billableUnits: 3,
+      listUnitPriceMinor: 1300,
+      amountMinor: 3900,
+    });
+    // The default term ignores the 1-month entry.
+    expect(computePrice(t, ws([12, 1]), 'workspace', 3, 12).listUnitPriceMinor).toBe(1000);
+  });
+
+  it('operation precedence inside a term: operation-specific first, then generic', () => {
+    const t = table(
+      entry(1000),
+      entry(1300, { termMonths: 1 }),
+      entry(1200, { termMonths: 1, operation: 'renewal' }),
+      entry(800, { termMonths: 12, operation: 'new' }),
+    );
+    const sku = ws([12, 1]);
+    expect(computePrice(t, sku, 'workspace', 1, 1, 'new').listUnitPriceMinor).toBe(1300);
+    expect(computePrice(t, sku, 'workspace', 1, 1, 'renewal').listUnitPriceMinor).toBe(1200);
+    // An explicit 12-month entry wins over the term-less one for its operation only.
+    expect(computePrice(t, sku, 'workspace', 1, 12, 'new').listUnitPriceMinor).toBe(800);
+    expect(computePrice(t, sku, 'workspace', 1, 12, 'renewal').listUnitPriceMinor).toBe(1000);
+  });
+
+  it('schema: termMonths must be a positive integer; duplicate term entries are rejected', () => {
+    for (const bad of [0, -1, 1.5, '1']) expect(() => table(entry(1000, { termMonths: bad }))).toThrow();
+    expect(() => table(entry(1000, { termMonths: 1 }), entry(1100, { termMonths: 1 }))).toThrow(
+      /duplicate price entry/,
+    );
+    expect(() =>
+      table(entry(1000, { termMonths: 1 }), entry(1100, { termMonths: 1, operation: 'renewal' })),
+    ).not.toThrow();
+  });
+
+  it('load-prices warnings: a term not offered right now is inert, unknown SKUs are named', () => {
+    const t = table(entry(1000), entry(1300, { termMonths: 1 }), { ...entry(5), sku: 'ws-nope' });
+    const off = plugin(false);
+    const on = plugin(true);
+    const lookup = (p: typeof off) => (type: string, sku: string) =>
+      type === 'workspace' ? (p.skus.find((s) => s.sku === sku) ?? null) : null;
+    expect(priceTableTermWarnings(t, lookup(off))).toEqual([
+      'workspace/ws-starter: term of 1 months is not offered (entry inert)',
+      'workspace/ws-nope: unknown product or SKU',
+    ]);
+    expect(priceTableTermWarnings(t, lookup(on))).toEqual(['workspace/ws-nope: unknown product or SKU']);
+  });
+
+  it('the example price table (fictitious) has 1-month entries and still validates', async () => {
+    const t = await new FilePriceTable(EXAMPLE_PRICE_TABLE).load();
+    expect(t.prices.filter((p) => p.termMonths === 1).map((p) => p.sku)).toEqual([
+      'ws-starter',
+      'ws-standard',
+    ]);
+  });
+});
+
+describe('get_prices with the monthly term', () => {
+  it('flag off: one item per SKU, 12 months only (today)', async () => {
+    const h = await createHarness();
+    const r = await h.call('sales', 'get_prices', { product_type: 'workspace' });
+    expect(r.ok).toBe(true);
+    expect(r.data.items.map((i: { sku: string; term_months?: number }) => [i.sku, i.term_months])).toEqual([
+      ['ws-starter', 12],
+      ['ws-standard', 12],
+      ['ws-plus', undefined],
+      ['ws-enterprise', undefined],
+    ]);
+    // Asking for the monthly term while it is not offered is an input error, not a price.
+    const m = await h.call('sales', 'get_prices', { product_type: 'workspace', term_months: 1 });
+    expect(m.ok).toBe(false);
+  });
+
+  it('flag on: monthly items are listed (labelled) only where a 1-month entry exists', async () => {
+    const h = await createHarness({ workspaceMonthly: true });
+    const r = await h.call('sales', 'get_prices', { product_type: 'workspace', quantity: 2 });
+    const rows = r.data.items.map(
+      (i: { sku: string; term_months?: number; term_label?: string; unavailable?: boolean }) => [
+        i.sku,
+        i.term_months ?? null,
+        i.term_label ?? null,
+        i.unavailable ?? false,
+      ],
+    );
+    expect(rows).toEqual([
+      ['ws-starter', 12, 'annual', false],
+      ['ws-starter', 1, 'monthly', false],
+      ['ws-standard', 12, 'annual', false],
+      ['ws-standard', 1, 'monthly', false],
+      ['ws-plus', null, null, true],
+      ['ws-enterprise', null, null, true],
+    ]);
+    const monthly = r.data.items.find(
+      (i: { sku: string; term_months?: number }) => i.sku === 'ws-starter' && i.term_months === 1,
+    );
+    const annual = r.data.items.find(
+      (i: { sku: string; term_months?: number }) => i.sku === 'ws-starter' && i.term_months === 12,
+    );
+    expect(monthly.amount_minor).toBeLessThan(annual.amount_minor);
+    const only = await h.call('sales', 'get_prices', {
+      product_type: 'workspace',
+      sku: 'ws-plus',
+      term_months: 1,
+    });
+    expect(only.data.items).toEqual([{ sku: 'ws-plus', title: 'Business Plus seat', unavailable: true }]);
+  });
+
+  it('flag on: a 1-month quote is computed from the 1-month entry; 12 stays the default', async () => {
+    const h = await createHarness({ workspaceMonthly: true });
+    const lead = await h.call('sales', 'upsert_lead', { channel: 'email', handle: 'mensual@example.com' });
+    const base = {
+      lead_id: lead.data.lead_id,
+      product_type: 'workspace',
+      sku: 'ws-starter',
+      quantity: 2,
+      facts: { domain: 'example-customer.test' },
+    };
+    const m = await h.call('sales', 'create_quote', { ...base, term_months: 1 });
+    expect(m.ok).toBe(true);
+    const mq = await h.repos.quotes.get(m.data.quote.quote_id);
+    expect(mq).toMatchObject({ termMonths: 1, billableUnits: 2, listUnitPriceMinor: 133 });
+    const d = await h.call('sales', 'create_quote', base);
+    const dq = await h.repos.quotes.get(d.data.quote.quote_id);
+    expect(dq).toMatchObject({ termMonths: 12, billableUnits: 24, listUnitPriceMinor: 111 });
+    const plus = await h.call('sales', 'create_quote', { ...base, sku: 'ws-plus', term_months: 1 });
+    expect(plus.error.code).toBe('price_not_configured');
   });
 });
