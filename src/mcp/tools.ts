@@ -545,12 +545,16 @@ export const TOOLS: readonly ToolDefinition[] = [
     name: 'issue_charge',
     description:
       'Issue the payment QR for a valid, accepted quote (amount from code). Order of questions before it: admin ' +
-      'e-mail (confirm_provisioning_data) → invoice choice (set_billing_details: ask once "¿A nombre de quién emitimos ' +
+      'e-mail (confirm_provisioning_data; new Google Workspace order: also the admin first and last name, same step) → ' +
+      'invoice choice (set_billing_details: ask once "¿A nombre de quién emitimos ' +
       'la factura? Necesito NIT o CI y razón social. Si no nos das NIT y razón social, queda en blanco."; a blank answer ' +
       '= invoice_requested=false and never blocks the purchase — never say «sin factura» to the customer; otherwise error ' +
       'datos_facturacion_faltantes) → contact details (set_contact_details; otherwise error datos_contacto_faltantes: ' +
       'say error.details.customer_message word for word, read the data back, call set_contact_details with ' +
       'customer_confirmed=true after the yes, then issue_charge again with the same quote_id; never escalate for it). ' +
+      'New Google Workspace order: then workspace_admin_data_missing (no charge) lists missing admin first/last name or ' +
+      'a missing/invalid contact e-mail (it must not end in @<domain>); follow error.details.next_step, then call ' +
+      'issue_charge again with the same quote_id. ' +
       'Idempotent per quote. Pass through the returned QR link exactly; never build or edit QR links. Payment is ' +
       'confirmed only by the provider webhook. On error, if error.details.retryable is true, say ' +
       'error.details.customer_message word for word and call issue_charge again (same quote_id) only after the customer ' +
@@ -724,7 +728,9 @@ export const TOOLS: readonly ToolDefinition[] = [
       'customer_message word for word and follow next_step (never open a case or escalate on your own). Use it in the ' +
       'SAME conversation where the order was created (e.g. after «ya pagué»); in a new chat use find_my_order. ' +
       'order_id is the order_id returned by create_quote (a quote_id is also accepted). poll_provider adds an ' +
-      'informational provider status that never confirms payment.',
+      'informational provider status that never confirms payment. Google Workspace orders may carry workspace_setup: ' +
+      'say its customer_status_es (e.g. «en configuración» while the account is being created: active=false) and, ' +
+      'once created, its next_steps_es. Never ask for a password.',
     capabilities: ['order:read'],
     readOnly: true,
     // Bounded only: customer-facing roles get a friendly order_not_found for anything that is not an order of ours.
@@ -850,10 +856,12 @@ export const TOOLS: readonly ToolDefinition[] = [
   define({
     name: 'confirm_provisioning_data',
     description:
-      'Record the customer double confirmation of provisioning data. For product_type workspace send BOTH keys ' +
+      'Record the customer double confirmation of provisioning data. For product_type workspace send the keys ' +
       'together in each object, spelled exactly: values = {"domain": "<domain of the quote>", "adminEmail": ' +
-      '"<administrator e-mail>"} and read_back_values = the same two keys as the customer confirmed them after the read-back ' +
-      '(they must match exactly; case and spaces are ignored). The administrator e-mail must end in @<that domain> ' +
+      '"<administrator e-mail>", "adminFirstName": "<first name>", "adminLastName": "<last name>"} and read_back_values = ' +
+      'the same keys as the customer confirmed them after the read-back (they must match exactly; case and spaces are ' +
+      "ignored for domain and e-mail). Ask the administrator's first and last name in the same step as the e-mail " +
+      '("¿Cuál es el nombre y apellido del administrador?"); never ask for a password. The administrator e-mail must end in @<that domain> ' +
       '(e.g. admin@<domain>); a Gmail or other external mailbox is refused with problems=["admin_email_must_belong_to_domain"]. ' +
       'The customer never has to type any special format: build the objects yourself from what they wrote. On error read ' +
       'details.problems (missing:<key>, readback_mismatch:<key>, fact_mismatch:domain, invalid:<key>, admin_email_must_belong_to_domain) ' +

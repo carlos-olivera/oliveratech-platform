@@ -29,6 +29,8 @@ import { RenewalReminderService } from './renewal-reminder-service.js';
 import type { PaymentEventVerifier } from '../ports/payments.js';
 import { WebConversationService } from './web-conversation-service.js';
 import { WhatsAppOutbound } from './whatsapp-outbound.js';
+import { workspaceAdminSetupApplies } from './workspace-admin-data.js';
+import { WorkspaceSetupService } from './workspace-setup-service.js';
 
 export interface Services {
   ctx: AppContext;
@@ -57,6 +59,8 @@ export interface Services {
   rcRelease: RcReleaseService | null;
   /** "Licence active" customer notices (order_notices worker + sweep); null when OT_RC_ENABLED=false. */
   licenseNotices: LicenseActiveNotifier | null;
+  /** Workspace admin setup + DNS watch; null unless OT_RC_ENABLED and OT_RC_ADMIN_SETUP_ENABLED. */
+  workspaceSetup: WorkspaceSetupService | null;
   billing: BillingIdentityService;
   invoicing: InvoiceIssuanceService;
   invoiceInbound: InvoiceInboundService;
@@ -76,13 +80,17 @@ export function createServices(
   const rc = ctx.rc ? new RcBalanceService(ctx, ctx.rc) : null;
   const waOutbound = ctx.whatsapp ? new WhatsAppOutbound(ctx, ctx.whatsapp) : null;
   const messaging = new MessagingService(ctx, crm, waOutbound);
-  // "Licence active" notice for every activation of the gated product (instant and finance release).
+  const workspaceSetup =
+    ctx.rc?.adminSetup && rc ? new WorkspaceSetupService(ctx, ctx.rc.adminSetup, ctx.rc.client) : null;
+  // "Licence active" notice for every activation of the gated product (instant and finance release). With the
+  // Workspace admin setup on, new Workspace orders get the account-created notice instead (after admin add).
   const licenseNotices =
     ctx.rc && rc
       ? new LicenseActiveNotifier(
           ctx,
           ctx.rc.whatsappHook ?? new WhatsAppLicenseActiveHook(ctx, messaging, waOutbound),
-          (order) => rc.appliesTo(order.productType),
+          (order) =>
+            rc.appliesTo(order.productType) && !(workspaceSetup && workspaceAdminSetupApplies(ctx, order)),
         )
       : null;
   // The account service is built below; activation reaches it through this late-bound hook.
@@ -94,6 +102,7 @@ export function createServices(
     },
     rc,
     licenseNotices,
+    workspaceSetup,
   );
   const quotes = new QuoteService(ctx, rc);
   const charges = new ChargeService(ctx, chargeOpts, rc);
@@ -132,6 +141,7 @@ export function createServices(
     rc,
     rcRelease: rc ? new RcReleaseService(ctx, rc, fulfillment) : null,
     licenseNotices,
+    workspaceSetup,
     billing,
     invoicing,
     invoiceInbound,

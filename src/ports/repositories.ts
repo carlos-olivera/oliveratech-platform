@@ -33,6 +33,7 @@ import type {
   UnansweredStatus,
 } from '../domain/analytics.js';
 import type { OrderState } from '../domain/order/state-machine.js';
+import type { WorkspaceSetup } from '../domain/workspace-setup.js';
 import type {
   ContactKind,
   ContactSource,
@@ -743,6 +744,46 @@ export interface OrderNoticeRepo {
   ): Promise<boolean>;
 }
 
+/** Timestamps of a Workspace setup row that are set at most once (NULL → time). */
+export type WorkspaceSetupOnceField =
+  'reminder24hSentAt' | 'reminder72hSentAt' | 'escalatedAt' | 'dnsTxtFoundAt' | 'dnsMxFoundAt';
+
+/**
+ * Google Workspace admin setup (one row per order, docs/workspace-admin-setup.md). Claimable: status
+ * `admin_pending` (admin call) or `admin_created` (account-created notice), due, and no live lease.
+ */
+export interface WorkspaceSetupRepo {
+  /** Returns false when the order already has a row (exactly once). */
+  insertIfNew(s: WorkspaceSetup): Promise<boolean>;
+  get(orderId: string): Promise<WorkspaceSetup | null>;
+  listForOrders(orderIds: readonly string[]): Promise<WorkspaceSetup[]>;
+  /** Order ids of claimable rows, oldest due first. */
+  listDue(now: Date, limit: number): Promise<string[]>;
+  /**
+   * Atomic claim with a lease; `attempts` + 1 for `admin_pending`, `noticeAttempts` + 1 for `admin_created`.
+   * Null when another worker holds the row, it is not due or there is nothing to do.
+   */
+  claim(orderId: string, now: Date, leaseUntil: Date, token: string): Promise<WorkspaceSetup | null>;
+  /** Updates the row only while this worker still holds the lease (same token). */
+  patchLeased(
+    orderId: string,
+    token: string,
+    patch: Partial<Omit<WorkspaceSetup, 'orderId' | 'rcOrderId' | 'createdAt'>>,
+  ): Promise<boolean>;
+  /** Rows in `awaiting_domain_verification`, oldest notice first. */
+  listAwaitingDomain(limit: number): Promise<WorkspaceSetup[]>;
+  /** Sets the timestamp only if it is still NULL; false when it was already set. */
+  markOnce(orderId: string, field: WorkspaceSetupOnceField, at: Date): Promise<boolean>;
+  /** Moves a row from `fromStatus` to `toStatus` (guarded); false when it was not in `fromStatus`. */
+  transition(
+    orderId: string,
+    fromStatus: WorkspaceSetup['status'],
+    toStatus: WorkspaceSetup['status'],
+    at: Date,
+    lastErrorCode?: string | null,
+  ): Promise<boolean>;
+}
+
 // ---------------------------------------------------------------- wholesaler balance gate (reseller provider)
 
 /**
@@ -997,6 +1038,7 @@ export interface Repos {
   orderNotices: OrderNoticeRepo;
   orderContacts: OrderContactRepo;
   orderLookupCodes: OrderLookupCodeRepo;
+  workspaceSetups: WorkspaceSetupRepo;
 }
 
 /** Runs `fn` atomically. The Postgres adapter binds all repos to one transaction. */

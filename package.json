@@ -30,7 +30,8 @@
     "rc:sla-check": "tsx src/cli/rc-sla-check.ts",
     "rc:reconcile": "tsx src/cli/rc-reconcile.ts",
     "rc:limits": "tsx src/cli/rc-limits.ts",
-    "rc:fx": "tsx src/cli/rc-fx.ts"
+    "rc:fx": "tsx src/cli/rc-fx.ts",
+    "rc:workspace-setup": "tsx src/cli/rc-workspace-setup.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",

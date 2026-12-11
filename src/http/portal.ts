@@ -267,6 +267,7 @@ export function createPortalHandler(deps: { services: Services; logger: Logger }
           })),
         invoices: ov.invoices,
         sinFacturaOrderIds: ov.sinFacturaOrderIds,
+        setupLabels: ov.setupLabels,
         contacts: ov.contacts,
         cases: ov.cases.map((c) => ({
           id: c.id,
@@ -304,6 +305,7 @@ export function createPortalHandler(deps: { services: Services; logger: Logger }
         validUntil: v.quote.validUntil,
         expired: v.expired,
         orderState: v.order.state,
+        orderStateLabel: v.orderStateLabel,
         held: v.order.state === 'awaiting_human',
         termsAccepted: v.termsAccepted,
         billing: v.billing,

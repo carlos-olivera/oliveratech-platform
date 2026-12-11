@@ -7,6 +7,7 @@ import { analyticsOf, type AppContext, createBoardTask } from './context.js';
 import type { LicenseActiveNotifier } from './license-active-notifier.js';
 import { loadOrder, transitionOrder } from './orders.js';
 import type { RcBalanceService } from './rc-balance-service.js';
+import type { WorkspaceSetupService } from './workspace-setup-service.js';
 
 /** `awaiting_balance`: paid, waiting for the wholesaler balance — data can still be confirmed meanwhile. */
 const CONFIRMABLE_STATES: readonly Order['state'][] = ['quoted', 'charge_issued', 'paid', 'awaiting_balance'];
@@ -26,6 +27,8 @@ export class FulfillmentService {
     private readonly rc: RcBalanceService | null = null,
     /** Customer "licence active" notice (durable row in the activation tx, processed post-commit). */
     private readonly notices: LicenseActiveNotifier | null = null,
+    /** Workspace admin setup (OT_RC_ADMIN_SETUP_ENABLED): durable row in the activation tx, run post-commit. */
+    private readonly setup: WorkspaceSetupService | null = null,
   ) {}
 
   private gateFor(order: Order): RcBalanceService | null {
@@ -105,6 +108,7 @@ export class FulfillmentService {
       const norm = field.normalize ?? ((v: string) => v.trim());
       const first = input.values[field.name];
       const second = input.readBackValues[field.name];
+      if (first === undefined && second === undefined && field.optional) continue;
       if (first === undefined || second === undefined) {
         problems.push(`missing:${field.name}`);
         continue;
@@ -232,6 +236,7 @@ export class FulfillmentService {
         const active = await transitionOrder(tx, order, 'active', now);
         // Same transaction: the notice exists iff the activation committed (exactly once per order).
         await this.notices?.enqueueIn(tx, active, now);
+        await this.setup?.enqueueIn(tx, active, outcome.externalRef, now);
         return active;
       }
       await tx.orders.setProvisioningResult(
@@ -265,6 +270,8 @@ export class FulfillmentService {
     }
     // After the account update (it records the confirmed admin e-mail the notice goes to). Never throws.
     if (final.state === 'active' && this.notices) await this.notices.afterActive(final.id);
+    // Admin account at the reseller provider, then the account-created notice. Never throws.
+    if (final.state === 'active' && this.setup) await this.setup.afterActive(final.id);
     return final;
   }
 }

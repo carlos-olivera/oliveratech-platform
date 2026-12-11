@@ -302,6 +302,7 @@ export async function createHarness(
         wholesaler: workspaceWholesaler,
         existingTenantMxSuffixes: ['suite-provider.test'],
         monthlyEnabled: opts.workspaceMonthly ?? false,
+        adminNamesRequired: !!opts.rc?.adminSetup,
       }),
     )
     .register(virtualCardPlugin)

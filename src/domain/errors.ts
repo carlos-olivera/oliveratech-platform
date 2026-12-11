@@ -42,7 +42,9 @@ export type DomainErrorCode =
   /** get_order_status in a customer conversation with something that is not an order of ours (ask the domain). */
   | 'order_not_found'
   /** A domain with the suite at another provider: transfers are not offered (yet); nothing was created. */
-  | 'transfer_not_available';
+  | 'transfer_not_available'
+  /** New Workspace order (admin setup on): admin names or a contact e-mail outside the domain missing (no QR). */
+  | 'workspace_admin_data_missing';
 
 export class DomainError extends Error {
   constructor(

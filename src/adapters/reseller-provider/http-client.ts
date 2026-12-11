@@ -2,9 +2,12 @@ import { type Dispatcher, fetch as undiciFetch, ProxyAgent } from 'undici';
 import type { Logger } from '../../observability/logger.js';
 import {
   RC_PROXY_NOT_CONFIGURED,
+  type RcAdminSetupResult,
   type RcBalance,
   type RcOrderResult,
   RcUnavailableError,
+  type RcWorkspaceAdminRequest,
+  type RcWorkspaceOrderDetails,
   type RcWorkspaceOrderRequest,
   type ResellerProviderClient,
 } from '../../ports/reseller-provider.js';
@@ -18,7 +21,9 @@ import {
  * `rc_proxy_not_configured`.
  *
  * Credentials: the reseller provider authenticates with `auth-userid` + `api-key` parameters (query string
- * for the GET balance read, which also needs `reseller-id`; form body for the POST order). Neither URLs,
+ * for the GET reads — balance, which also needs `reseller-id`, and order details; form body for the POST
+ * order and admin calls). Request bodies (the admin call carries names and e-mail addresses) are never
+ * logged. Neither URLs,
  * query strings nor response bodies are ever logged or put in an error: logs carry an operation label, the
  * HTTP status and a reason code only.
  *
@@ -148,6 +153,63 @@ export function parseRcAddOrder(body: unknown): RcOrderResult {
   };
 }
 
+/** Provider refusals that read as momentary (retried after a details check); anything else is permanent. */
+const TEMPORARY_MESSAGE_RE = /temporar|try again|timed? ?out|unavailable|busy|later/i;
+
+/**
+ * Result of `POST /api/gapps/{region}/admin/add.json`: `{"status":"success"}`, or `{"status":"ERROR",
+ * "message":…}`. The message is only classified (temporary or not), never returned or logged: it may echo
+ * the submitted personal data.
+ */
+export function parseRcAdminAdd(httpStatus: number, body: unknown): RcAdminSetupResult {
+  if (httpStatus >= 500 || httpStatus === 429)
+    return { ok: false, kind: 'transient', reason: `http_${httpStatus}` };
+  const o =
+    body && typeof body === 'object' && !Array.isArray(body) ? (body as Record<string, unknown>) : null;
+  const status = typeof o?.status === 'string' ? o.status.trim().toLowerCase() : '';
+  if (status === 'success' && httpStatus >= 200 && httpStatus < 300) return { ok: true };
+  if (status === 'error' || status === 'failed') {
+    const message = typeof o?.message === 'string' ? o.message : '';
+    return TEMPORARY_MESSAGE_RE.test(message)
+      ? { ok: false, kind: 'transient', reason: 'rc_admin_temporary_error' }
+      : { ok: false, kind: 'permanent', reason: 'rc_admin_rejected' };
+  }
+  if (httpStatus >= 400) return { ok: false, kind: 'permanent', reason: `http_${httpStatus}` };
+  // 2xx we cannot read (non-JSON, unknown shape): the admin may exist — the details read decides.
+  return { ok: false, kind: 'transient', reason: 'rc_admin_unreadable' };
+}
+
+const sanitizeStatus = (v: unknown): string | null => {
+  const s = Array.isArray(v)
+    ? v.filter((x) => typeof x === 'string').join(',')
+    : typeof v === 'string'
+      ? v
+      : '';
+  const clean = s
+    .replace(/[^A-Za-z0-9_ ,.-]/g, '')
+    .trim()
+    .slice(0, 80);
+  return clean || null;
+};
+
+/**
+ * `GET /api/gapps/{region}/details.json`: `currentstatus` and `orderstatus` (string or list). The order
+ * waits for its admin while `orderstatus` says WAITING_FOR_ADMIN… or the order is not Active yet.
+ */
+export function parseRcOrderDetails(body: unknown): RcWorkspaceOrderDetails {
+  if (!body || typeof body !== 'object' || Array.isArray(body))
+    return { ok: false, reason: 'details_not_object' };
+  const o = body as Record<string, unknown>;
+  if (typeof o.status === 'string' && o.status.toUpperCase() === 'ERROR')
+    return { ok: false, reason: 'details_error_response' };
+  const currentStatus = sanitizeStatus(o.currentstatus);
+  const orderStatus = sanitizeStatus(o.orderstatus);
+  if (currentStatus === null && orderStatus === null) return { ok: false, reason: 'details_status_missing' };
+  const waitingForAdmin =
+    /WAITING_FOR_ADMIN/i.test(orderStatus ?? '') || (currentStatus ?? '').toLowerCase() !== 'active';
+  return { ok: true, currentStatus, orderStatus, waitingForAdmin };
+}
+
 export class HttpResellerProviderClient implements ResellerProviderClient {
   private readonly base: string;
   private readonly dispatcher: Dispatcher | null;
@@ -175,7 +237,7 @@ export class HttpResellerProviderClient implements ResellerProviderClient {
    * `op` is the only request detail that may be logged (never the URL, path parameters or query string).
    */
   private async call(
-    op: 'balance' | 'add_order',
+    op: 'balance' | 'add_order' | 'admin_add' | 'order_details',
     method: 'GET' | 'POST',
     path: string,
     params: URLSearchParams,
@@ -274,5 +336,56 @@ export class HttpResellerProviderClient implements ResellerProviderClient {
       ...(parsed.ok && parsed.autoRenew !== undefined ? { autoRenew: parsed.autoRenew } : {}),
     });
     return parsed;
+  }
+
+  async addWorkspaceAdmin(req: RcWorkspaceAdminRequest): Promise<RcAdminSetupResult> {
+    // Nothing sent: configuration problem, retried (and escalated when the retries run out).
+    if (this.proxyMissing) return { ok: false, kind: 'transient', reason: RC_PROXY_NOT_CONFIGURED };
+    const params = this.auth();
+    params.set('order-id', req.rcOrderId);
+    params.set('email-address', req.email);
+    params.set('first-name', req.firstName);
+    params.set('last-name', req.lastName);
+    params.set('alternate-email-address', req.alternateEmail);
+    params.set('name', req.customerName);
+    params.set('company', req.company);
+    params.set('zip', req.zip);
+    const r = await this.call(
+      'admin_add',
+      'POST',
+      `/api/gapps/${encodeURIComponent(this.opts.region)}/admin/add.json`,
+      params,
+    );
+    // No answer (network, timeout): the admin may or may not exist; the caller reads the details first.
+    const result: RcAdminSetupResult = r
+      ? parseRcAdminAdd(r.status, r.body)
+      : { ok: false, kind: 'transient', reason: 'rc_unavailable' };
+    this.opts.logger.info('reseller provider admin call', {
+      orderId: req.orderId,
+      ...(r ? { httpStatus: r.status } : {}),
+      outcome: result.ok ? 'ok' : result.reason,
+    });
+    return result;
+  }
+
+  async getWorkspaceOrderDetails(rcOrderId: string): Promise<RcWorkspaceOrderDetails> {
+    if (this.proxyMissing) return { ok: false, reason: RC_PROXY_NOT_CONFIGURED };
+    const params = this.auth();
+    params.set('order-id', rcOrderId);
+    const r = await this.call(
+      'order_details',
+      'GET',
+      `/api/gapps/${encodeURIComponent(this.opts.region)}/details.json`,
+      params,
+    );
+    if (!r) return { ok: false, reason: 'network' };
+    if (r.status < 200 || r.status >= 300) {
+      this.opts.logger.warn('reseller provider order details read failed', {
+        op: 'order_details',
+        httpStatus: r.status,
+      });
+      return { ok: false, reason: `http_${r.status}` };
+    }
+    return parseRcOrderDetails(r.body);
   }
 }

@@ -27,8 +27,10 @@ usuarios y del plazo; el agente lo consulta en el sistema.
 
 ## Cómo empezar
 
-Necesitamos tu dominio para verificar la elegibilidad y, antes del pago, el correo del administrador:
-debe terminar en tu dominio, se crea con la compra y será la cuenta que administre la suite. Después
+Necesitamos tu dominio para verificar la elegibilidad y, antes del pago, el correo del administrador
+(debe terminar en tu dominio, se crea con la compra y será la cuenta que administre la suite) y su nombre
+y apellido. El enlace para crear la contraseña llega a tu correo de contacto; nunca te pediremos una
+contraseña. Después
 verificas el dominio (registro TXT) y configuras los registros MX en el DNS
 de tu dominio.
 
