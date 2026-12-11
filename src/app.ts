@@ -219,6 +219,11 @@ export async function buildApp(config: Config, opts: { logger?: Logger } = {}): 
   const rc = config.OT_RC_ENABLED ? buildRcSettings(config, logger, () => clock.now()) : null;
 
   const dns = config.DNS_RESOLVER === 'offline' ? new OfflineDevDnsResolver() : await createNodeDnsResolver();
+  // Workspace admin setup (docs/workspace-admin-setup.md): only with the reseller provider gate on.
+  if (rc && config.OT_RC_ADMIN_SETUP_ENABLED)
+    rc.adminSetup = { dns, maxAttempts: 5, backoffBaseMs: 60_000, noticeMaxAttempts: 5 };
+  else if (config.OT_RC_ADMIN_SETUP_ENABLED)
+    logger.warn('OT_RC_ADMIN_SETUP_ENABLED is ignored while OT_RC_ENABLED=false');
   const products = new ProductRegistry()
     .register(
       createWorkspacePlugin({
@@ -232,6 +237,7 @@ export async function buildApp(config: Config, opts: { logger?: Logger } = {}): 
           : new UnconfiguredWorkspaceWholesaler(),
         existingTenantMxSuffixes: config.WORKSPACE_EXISTING_TENANT_MX_SUFFIXES,
         monthlyEnabled: config.WORKSPACE_MONTHLY_ENABLED,
+        adminNamesRequired: !!rc?.adminSetup,
       }),
     )
     .register(virtualCardPlugin)

@@ -32,6 +32,7 @@ import type { HandoffService } from './handoff-service.js';
 import type { RcBalanceService } from './rc-balance-service.js';
 import { isOrderPaid } from './orders.js';
 import type { QuoteService } from './quote-service.js';
+import { customerOrderStateLabelEs, workspaceSetupLabelEs } from './workspace-setup-views.js';
 
 const SYSTEM_ACTOR = 'system:accounts';
 const CORRELATION_RE = /^[A-Za-z0-9_-]{8,64}$/;
@@ -511,6 +512,10 @@ export class AccountService {
       termsAccepted: order.acceptedPolicies !== null,
       charge: charge ? presentCharge(charge) : null,
       plan: this.planTitle(order.productType, order.sku),
+      orderStateLabel: customerOrderStateLabelEs(
+        order.state,
+        await this.ctx.repos.workspaceSetups.get(order.id),
+      ),
     };
   }
 
@@ -627,6 +632,13 @@ export class AccountService {
         .filter((b) => !b.invoiceRequested)
         .map((b) => b.orderId),
       contacts: await repos.contacts.listForCustomer(customer.id),
+      // Workspace admin setup of the subscriptions' orders: "en configuración" instead of "vigente" until done.
+      setupLabels: Object.fromEntries(
+        (await repos.workspaceSetups.listForOrders(orderIds)).flatMap((x) => {
+          const label = workspaceSetupLabelEs(x);
+          return label ? [[x.orderId, label]] : [];
+        }),
+      ) as Record<string, string>,
       cases: cases.map((c) => ({ ...c, summary: caseSummaryForCustomer(c) })),
       // Channel and date only: internal notes and post-call summaries are staff data, never shown.
       conversations: threads.map((t) => ({ id: t.id, channel: t.channel, at: t.createdAt, summary: null })),

@@ -116,7 +116,16 @@ export interface WorkspacePluginOptions {
   existingTenantMxSuffixes?: string[];
   /** WORKSPACE_MONTHLY_ENABLED: adds the 1-month term (default false = 12 months only). */
   monthlyEnabled?: boolean;
+  /**
+   * OT_RC_ADMIN_SETUP_ENABLED: the admin's first and last name are required confirmation fields (sent to the
+   * reseller provider's admin-add call). Off: accepted when given, never required.
+   */
+  adminNamesRequired?: boolean;
 }
+
+/** A person's name as typed (letters, spaces, apostrophes, hyphens, dots), spaces collapsed. */
+const PERSON_NAME_RE = /^[\p{L}\p{M}][\p{L}\p{M} .'’-]{0,59}$/u;
+const normalizePersonName = (v: string): string => v.trim().replace(/\s+/g, ' ');
 
 /**
  * Workspace SKUs. ws-plus / ws-enterprise are listed for invoicing (provider product codes) and quotes;
@@ -182,6 +191,20 @@ export function createWorkspacePlugin(opts: WorkspacePluginOptions): ProductType
         description: 'Initial administrator e-mail (must belong to the domain)',
         schema: z.string().email().max(254),
         normalize: (v) => v.trim().toLowerCase(),
+      },
+      {
+        name: 'adminFirstName',
+        description: 'First name of the initial administrator',
+        schema: z.string().regex(PERSON_NAME_RE),
+        normalize: normalizePersonName,
+        optional: !opts.adminNamesRequired,
+      },
+      {
+        name: 'adminLastName',
+        description: 'Last name of the initial administrator',
+        schema: z.string().regex(PERSON_NAME_RE),
+        normalize: normalizePersonName,
+        optional: !opts.adminNamesRequired,
       },
     ],
     requiredPolicyKeys: ['workspace-terms'],

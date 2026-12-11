@@ -9,6 +9,7 @@ import type { BusinessSchedule } from '../domain/business-hours.js';
 import { DEFAULT_ADD_USERS_PRODUCT_CODE, defaultProductCodes } from '../domain/invoice-request.js';
 import type { IssuerConfig } from '../domain/invoicing.js';
 import type { EmailWebhookVerifier, InboundEmailSource, InvoicingProvider } from '../ports/invoicing.js';
+import type { DnsResolver } from '../ports/misc.js';
 import type { PaymentProvider } from '../ports/payments.js';
 import type {
   FinanceWebhookSender,
@@ -194,6 +195,22 @@ export interface RcSettings {
    * (`WhatsAppLicenseActiveHook`), itself a no-op while `LICENSE_ACTIVE_WA_TEMPLATE` is unset or not approved.
    */
   whatsappHook?: LicenseActiveWhatsAppHook | null;
+  /**
+   * Google Workspace admin setup after the reseller provider order (OT_RC_ADMIN_SETUP_ENABLED,
+   * docs/workspace-admin-setup.md). Absent/null: off — behaviour exactly as before.
+   */
+  adminSetup?: WorkspaceAdminSetupSettings | null;
+}
+
+export interface WorkspaceAdminSetupSettings {
+  /** Public DNS reads of the domain-verification check (TXT, MX). */
+  dns: DnsResolver;
+  /** Admin-add attempts before the setup is `failed` (5). */
+  maxAttempts: number;
+  /** First retry delay; doubles per attempt, at most one hour (60 s). */
+  backoffBaseMs: number;
+  /** Notice e-mail attempts before a human is told (5). */
+  noticeMaxAttempts: number;
 }
 
 /** Replies of the invoicing provider through Resend Inbound (docs/siat-invoicing.md §5). */

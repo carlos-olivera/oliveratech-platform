@@ -33,6 +33,8 @@ export interface ConfirmationFieldSpec {
   /** If set, the confirmed value must equal this fact (normalized) used during eligibility. */
   mustMatchFact?: string;
   normalize?: (v: string) => string;
+  /** May be left out entirely (absent in both the stated and the read-back values); default required. */
+  optional?: boolean;
 }
 
 export interface ProvisioningRequest {

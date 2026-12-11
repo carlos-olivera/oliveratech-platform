@@ -1,0 +1,32 @@
+# Cuenta de administrador de Google Workspace después del pedido al proveedor reseller
+
+[English](workspace-admin-setup.md)
+
+Detrás de `OT_RC_ADMIN_SETUP_ENABLED` (por defecto `false`; requiere `OT_RC_ENABLED=true`). Con la bandera apagada
+todo funciona como antes. Detalle completo (estados, fallos, datos): versión en inglés.
+
+## Resumen
+
+- **Antes del pago** (paso del administrador, doble confirmación con relectura): correo del administrador (de tu
+  dominio), `adminFirstName` y `adminLastName`, en una sola pregunta corta: «¿Cuál es el nombre y apellido del
+  administrador?». Nunca se pide una contraseña.
+- **`issue_charge`** rechaza un pedido NUEVO de Workspace (sin cobro) con `workspace_admin_data_missing`
+  (`missing` / `invalid` / `next_step`) si faltan nombre o apellido, o si no hay un correo de contacto FUERA del
+  dominio del cliente.
+- **Después del pedido al proveedor reseller** (activación directa y liberación posterior por saldo): llamada
+  `admin/add.json` una sola vez por pedido (`order-id`, correo, nombre, apellido, `alternate-email-address` = correo
+  de contacto, `name`, `company` = razón social → nombre completo → dominio, `zip` = `0000`). Reintentos con espera
+  exponencial solo ante errores transitorios, leyendo antes el detalle del pedido; error permanente → `failed` +
+  tarea del tablero; el cliente ve «en configuración».
+- **Aviso** «Tu cuenta de Google Workspace para {dominio} ya está creada» al correo de contacto, solo después de
+  crear el administrador (reemplaza el aviso de licencia activa para pedidos nuevos de Workspace).
+- **Revisión de DNS** (`pnpm rc:workspace-setup`): TXT `google-site-verification=` y MX de Google → `active`;
+  recordatorios a las 24 h y 72 h (una vez cada uno), tarea humana a los 7 días. No vemos el clic de «Verificar» en
+  la consola.
+
+## Despliegue
+
+1. Migración: `pnpm migrate` (aplica `012_workspace_setups.sql`) con la bandera apagada.
+2. El paso de contacto debe guardar un correo de contacto fuera del dominio antes del QR.
+3. Servicio cron: `node dist/cli/rc-workspace-setup.js`, cada 15 minutos (`*/15 * * * *`).
+4. `OT_RC_ADMIN_SETUP_ENABLED=true` y volver a desplegar. Para revertir, poner la bandera en `false`.
