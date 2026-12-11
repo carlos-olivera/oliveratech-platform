@@ -213,11 +213,16 @@ describe('money path: charge', () => {
     expect(h.provider.calls.every((c) => c.idempotencyKey === chargeIdempotencyKey(quoteId))).toBe(true);
   });
 
-  it('IDEMPOTENCY_KEY_REUSED → fail closed, awaiting_human, escalation', async () => {
+  it('IDEMPOTENCY_KEY_REUSED → charge failed, retry-first; awaiting_human + escalation on the last attempt', async () => {
     const h = await createHarness();
-    h.provider.nextErrors.push(new ProviderError('IDEMPOTENCY_KEY_REUSED', 'reused', 409));
-    const { charge, orderId } = await quoteAndCharge(h);
+    for (let i = 0; i < 3; i++)
+      h.provider.nextErrors.push(new ProviderError('IDEMPOTENCY_KEY_REUSED', 'reused', 409));
+    const { charge, orderId, quoteId } = await quoteAndCharge(h);
     expect(charge.error.code).toBe('provider_error');
+    expect(charge.error.details.retryable).toBe(true);
+    expect((await h.repos.orders.get(orderId))?.state).toBe('quoted');
+    await h.call('sales', 'issue_charge', { quote_id: quoteId });
+    await h.call('sales', 'issue_charge', { quote_id: quoteId });
     const order = await h.repos.orders.get(orderId);
     expect(order?.state).toBe('awaiting_human');
     expect(order?.holdReason).toBe('provider_error:IDEMPOTENCY_KEY_REUSED');

@@ -69,23 +69,25 @@ Anything else is treated as `INVALID_RESPONSE`.
 
 ## 6. Creating a charge — `POST /v1/charges`
 
-| Aspect                              | Behaviour                                                                                                                                                                                                |
-| ----------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `Idempotency-Key`                   | Required, 8–64 chars. Derived only from the quote id: `oat-q-` + first 40 hex of sha256(`charge:<quoteId>`). One quote ⇒ at most one charge.                                                             |
-| `409 IDEMPOTENCY_KEY_REUSED`        | Fail closed: charge `failed`, order `awaiting_human`, `payment_review` task. Indicates a bug on our side.                                                                                                |
-| `409 IDEMPOTENCY_IN_PROGRESS`       | Retry with backoff and the **same** key (bounded); afterwards the charge stays `creating` and a later call retries with the same key.                                                                    |
-| Network error / timeout / 5xx / 429 | Outcome unknown; charge stays `creating`; retry is safe with the same key.                                                                                                                               |
-| `amount`                            | BOB decimal with exactly 2 decimals, converted exactly from integer minor units (no float arithmetic). Only BOB is supported.                                                                            |
-| `description`                       | ≤ 120 chars, non-personal (`Pedido <order id suffix>`).                                                                                                                                                  |
-| `usoUnico`                          | `true` (one-time QR).                                                                                                                                                                                    |
-| `externalReference`                 | our quote id.                                                                                                                                                                                            |
-| `metadata`                          | `{ orderId, quoteId }` only — no PII.                                                                                                                                                                    |
-| Optional                            | `tiempoDuracion` (QR minutes, 1–999, from `KAIA_PAY_QR_DURATION_MINUTES`); `nombreComercio` (≤ 20, from `KAIA_PAY_MERCHANT_DISPLAY_NAME`). `fechaVencimiento` is supported by the provider but not sent. |
-| QR lifetime                         | Provider default is 15 minutes; we **always use `expiresAt` from the response**, never a computed value.                                                                                                 |
+| Aspect                                                                                               | Behaviour                                                                                                                                                                                                                                                                               |
+| ---------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Idempotency-Key`                                                                                    | Required, 8–64 chars. Derived only from the quote id and the attempt: attempt 1 = `oat-q-` + first 40 hex of sha256(`charge:<quoteId>`); attempt n ≥ 2 = same with sha256(`charge:<quoteId>:<n>`). One charge row per quote; a new attempt (new key) only after a definitive rejection. |
+| Definitive rejection (4xx, e.g. `VALIDATION_ERROR`, merchant inactive, `409 IDEMPOTENCY_KEY_REUSED`) | Nothing was charged: charge `failed`. Up to 3 attempts per quote: attempts 1–2 keep the order `quoted` so the customer can retry (attempt 2 opens one `payment_review` task for ops visibility); attempt 3 ⇒ order `awaiting_human` + `payment_review` task.                            |
+| `409 IDEMPOTENCY_IN_PROGRESS`                                                                        | Retry with backoff and the **same** key (bounded); afterwards the charge stays `creating` and a later call retries with the same key.                                                                                                                                                   |
+| Network error / timeout / 5xx / 429                                                                  | Outcome unknown; charge stays `creating`; retry is safe with the same key.                                                                                                                                                                                                              |
+| Unreadable `2xx` (`INVALID_RESPONSE`) or `qr_issued` without any QR                                  | The provider created/knows the charge: outcome unknown, **not** a rejection. Charge stays `creating`, no order transition, no task; a warn log names only the failing schema paths. A retry reuses the same key and gets the charge back.                                               |
+| `amount`                                                                                             | BOB decimal with exactly 2 decimals, converted exactly from integer minor units (no float arithmetic). Only BOB is supported.                                                                                                                                                           |
+| `description`                                                                                        | ≤ 120 chars, non-personal (`Pedido <order id suffix>`).                                                                                                                                                                                                                                 |
+| `usoUnico`                                                                                           | `true` (one-time QR).                                                                                                                                                                                                                                                                   |
+| `externalReference`                                                                                  | our quote id.                                                                                                                                                                                                                                                                           |
+| `metadata`                                                                                           | `{ orderId, quoteId }` only — no PII.                                                                                                                                                                                                                                                   |
+| Optional                                                                                             | `tiempoDuracion` (QR minutes, 1–999, from `KAIA_PAY_QR_DURATION_MINUTES`); `nombreComercio` (≤ 20, from `KAIA_PAY_MERCHANT_DISPLAY_NAME`). `fechaVencimiento` is supported by the provider but not sent.                                                                                |
+| QR lifetime                                                                                          | Provider default is 15 minutes; we **always use `expiresAt` from the response**, never a computed value.                                                                                                                                                                                |
 
 `201` response fields used: `chargeId`, `reference`, `status`, `amount`, `amountCents`, `currency`,
-`expiresAt`, `qr.payload`, `qr.imagePngBase64`, `qr_image_url`, `qr_page_url`. QR data is **passed
-through exactly** (never built or rewritten).
+`expiresAt`, `qr.payload`, `qr.imagePngBase64`, `qr_image_url`, `qr_page_url`. Every QR field may be `null`
+(the provider sends `qr.payload: null` when the QR is an image only); an empty or invalid link is read as `null`.
+QR data is **passed through exactly** (never built or rewritten).
 
 **Verification:** the returned `amount` (converted to minor units), `amountCents` and `currency` must all
 equal the quote. Otherwise the charge becomes `rejected_mismatch`, the QR is never offered, the order goes
@@ -117,7 +119,11 @@ event. Our own charge record moves through: `creating` → `qr_issued` → `paid
   determine both values. Failure ⇒ no charge.
 - Quote amount over the per-charge maximum or the window remaining ⇒ order `awaiting_human` + `cap_review`
   task.
-- The merchant must be active; provider rejections are definitive errors (fail closed + escalation).
+- The merchant must be active; provider rejections are definitive errors (nothing charged; retry-first, escalation
+  after the third attempt — see §6). Unreadable limits ⇒ no charge; the customer may retry.
+- Every customer-retryable `issue_charge` error carries `error.details` (`retryable`, `attempts_left`,
+  `charged: false`, `quote_valid_until`, `quote_valid_until_bo`, `customer_message`, `next_step`): agents say
+  `customer_message` word for word and never escalate on their own.
 
 ## 10. Webhooks
 

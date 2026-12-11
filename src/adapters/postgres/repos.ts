@@ -1547,6 +1547,14 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
           ],
         );
       },
+      async reopenFailed(id, expectedKey, nextKey, at) {
+        const r = await q(
+          `UPDATE charges SET status = 'creating', idempotency_key = $3, updated_at = $4
+           WHERE id = $1 AND status = 'failed' AND idempotency_key = $2`,
+          [id, expectedKey, nextKey, at],
+        );
+        return (r.rowCount ?? 0) === 1;
+      },
     },
     paymentEvents: {
       async insertIfNew(e) {

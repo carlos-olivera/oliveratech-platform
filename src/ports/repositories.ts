@@ -174,6 +174,11 @@ export interface ChargeRepo {
       Pick<Charge, 'status' | 'providerChargeId' | 'providerReference' | 'expiresAt' | 'qr' | 'updatedAt'>
     >,
   ): Promise<void>;
+  /**
+   * Compare-and-set for a customer retry after a definitive provider rejection: a `failed` charge that
+   * still carries `expectedKey` goes back to `creating` with `nextKey`. False if another caller won.
+   */
+  reopenFailed(id: string, expectedKey: string, nextKey: string, at: Date): Promise<boolean>;
 }
 
 export interface PaymentEventRepo {

@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 import { DomainError, notFound } from '../domain/errors.js';
-import type { Charge, Order, Quote } from '../domain/model.js';
+import type { Charge, ChargeQr, Order, Quote } from '../domain/model.js';
 import { formatMoney } from '../domain/money.js';
+import { formatBoliviaNumericDateTime } from '../domain/time.js';
 import { ProviderError, type ProviderCharge, type ProviderLimits } from '../ports/payments.js';
 import type { Repos } from '../ports/repositories.js';
 import { assertBillingReady } from './billing-identity-service.js';
@@ -10,12 +11,25 @@ import { isOrderPaid, loadOrder, transitionOrder } from './orders.js';
 import { sameRefs } from './quote-service.js';
 import type { RcBalanceService } from './rc-balance-service.js';
 
+/** Provider attempts per quote: a definitive rejection is offered to the customer as a retry first. */
+export const MAX_CHARGE_ATTEMPTS = 3;
+
 /**
  * Idempotency key for the provider's `Idempotency-Key` header (8–64 chars). Derived only from the
- * quote id: one quote → at most one charge, so retries always reuse the same key.
+ * quote id and the attempt number: retries of one attempt always reuse the same key. Attempt 1 keeps
+ * the original derivation (`charge:<quoteId>`); a new attempt only starts after a definitive rejection.
  */
-export function chargeIdempotencyKey(quoteId: string): string {
-  return `oat-q-${createHash('sha256').update(`charge:${quoteId}`).digest('hex').slice(0, 40)}`;
+export function chargeIdempotencyKey(quoteId: string, attempt = 1): string {
+  const seed = attempt <= 1 ? `charge:${quoteId}` : `charge:${quoteId}:${attempt}`;
+  return `oat-q-${createHash('sha256').update(seed).digest('hex').slice(0, 40)}`;
+}
+
+/** Attempt number of a stored charge, from its key. An unrecognised key counts as the last attempt. */
+export function chargeAttemptOf(c: Pick<Charge, 'quoteId' | 'idempotencyKey'>): number {
+  for (let n = 1; n <= MAX_CHARGE_ATTEMPTS; n++) {
+    if (chargeIdempotencyKey(c.quoteId, n) === c.idempotencyKey) return n;
+  }
+  return MAX_CHARGE_ATTEMPTS;
 }
 
 /**
@@ -24,6 +38,77 @@ export function chargeIdempotencyKey(quoteId: string): string {
  */
 export function isTransientProviderError(e: ProviderError): boolean {
   return e.httpStatus === null || e.httpStatus >= 500 || e.httpStatus === 429;
+}
+
+/**
+ * A 2xx answer we could not read: the provider did create (or know) the charge, so it is NOT a
+ * rejection. Outcome-unknown: keep `creating`, the same-key retry gets the charge back.
+ */
+export function isUnreadableSuccess(e: ProviderError): boolean {
+  return (
+    e.providerCode === 'INVALID_RESPONSE' &&
+    e.httpStatus !== null &&
+    e.httpStatus >= 200 &&
+    e.httpStatus < 300
+  );
+}
+
+const hasUsableQr = (qr: ChargeQr | null | undefined): boolean =>
+  !!qr && !!(qr.payload || qr.imagePngBase64 || qr.imageUrl || qr.pageUrl);
+
+/**
+ * `error.details` of an issue_charge failure: the exact Spanish text the agent says and what it may do
+ * next, so retry-first is enforced by the tool response and not only by the prompt.
+ *  - `first`: momentary failure (also outcome-unknown / limits unreadable), retry when the customer agrees;
+ *  - `second`: one attempt left, the customer chooses a person or a later retry;
+ *  - `final`: no retries, a person was notified.
+ */
+export function chargeRetryDetails(
+  quote: Pick<Quote, 'validUntil'>,
+  kind: 'first' | 'second' | 'final',
+  attemptsLeft: number,
+): Record<string, unknown> {
+  const until = formatBoliviaNumericDateTime(quote.validUntil);
+  const base = {
+    charged: false,
+    quote_valid_until: quote.validUntil.toISOString(),
+    quote_valid_until_bo: until,
+  };
+  if (kind === 'final') {
+    return {
+      ...base,
+      retryable: false,
+      attempts_left: 0,
+      customer_message:
+        'No pude generar el QR y no se hizo ningún cobro. Una persona del equipo revisará tu pedido y te escribirá.',
+      next_step: 'Say customer_message word for word. Do not retry; a team member was notified.',
+    };
+  }
+  if (kind === 'second') {
+    return {
+      ...base,
+      retryable: true,
+      attempts_left: attemptsLeft,
+      customer_message:
+        'Volvió a fallar, disculpa. No se hizo ningún cobro. Puedo pasar tu caso a una persona del equipo para que ' +
+        `lo revise, o puedes intentarlo más tarde con la misma cotización (vigente hasta ${until} hora de Bolivia). ` +
+        '¿Qué prefieres?',
+      next_step:
+        'Say customer_message word for word. Open a case (open_case) or escalate ONLY if the customer chooses a ' +
+        'person; if they want to try later, issue_charge with the same quote_id later.',
+    };
+  }
+  return {
+    ...base,
+    retryable: true,
+    attempts_left: attemptsLeft,
+    customer_message:
+      'No pude generar el QR por un problema momentáneo con la pasarela de pagos. No se hizo ningún cobro y tu ' +
+      `cotización sigue vigente hasta ${until} hora de Bolivia. ¿Quieres que lo intente de nuevo ahora?`,
+    next_step:
+      'Say customer_message word for word. If the customer says yes, call issue_charge again with the same ' +
+      'quote_id. Do NOT open a case or escalate; do not create a new quote.',
+  };
 }
 
 export interface ChargeServiceOptions {
@@ -102,12 +187,31 @@ export class ChargeService {
       }
       return { status: 'charge_issued', charge: existing, reused: true };
     }
-    if (existing && existing.status !== 'creating') {
+    // A `failed` charge of a still-quoted order ended in a definitive provider rejection (nothing was
+    // charged): the customer may retry with a new attempt key until MAX_CHARGE_ATTEMPTS. Any other end
+    // state (expired, cancelled, rejected_mismatch, paid, …) is never reopened.
+    const retryAfterFailure =
+      existing?.status === 'failed' &&
+      order.state === 'quoted' &&
+      chargeAttemptOf(existing) < MAX_CHARGE_ATTEMPTS;
+    if (existing && existing.status !== 'creating' && !retryAfterFailure) {
       throw new DomainError(
         'quote_not_chargeable',
         `A charge for this quote already ended as ${existing.status}; a new quote is required`,
       );
     }
+    // Definitive rejections so far (the current `creating` attempt is still open).
+    const failedAttempts = !existing
+      ? 0
+      : existing.status === 'failed'
+        ? chargeAttemptOf(existing)
+        : chargeAttemptOf(existing) - 1;
+    const retryLater = (code: 'provider_error' | 'charge_in_progress', message: string) =>
+      new DomainError(
+        code,
+        message,
+        chargeRetryDetails(quote, 'first', MAX_CHARGE_ATTEMPTS - failedAttempts),
+      );
 
     if (order.state !== 'quoted') throw new DomainError('quote_not_chargeable', `Order is ${order.state}`);
     const now = clock.now();
@@ -133,8 +237,9 @@ export class ChargeService {
     try {
       limits = await this.limits();
     } catch (e) {
+      // Nothing was created at the provider: the customer can retry.
       this.ctx.logger.warn('provider limits unavailable; refusing to charge', { quoteId, err: e });
-      throw new DomainError('provider_error', 'Payment provider limits could not be read; charge not issued');
+      throw retryLater('provider_error', 'Payment provider limits could not be read; charge not issued');
     }
     const limitReason =
       quote.amountMinor > limits.perChargeMaxMinor
@@ -180,19 +285,77 @@ export class ChargeService {
         await repos.charges.insert(charge);
       } catch (e) {
         if (e instanceof DomainError && e.code === 'conflict') {
-          throw new DomainError(
-            'charge_in_progress',
-            'A charge for this quote is being created; retry shortly',
-          );
+          throw retryLater('charge_in_progress', 'A charge for this quote is being created; retry shortly');
         }
         throw e;
       }
+    } else if (charge.status === 'failed') {
+      // New attempt after a definitive rejection: new key, same row (one charge row per quote).
+      const nextKey = chargeIdempotencyKey(quote.id, chargeAttemptOf(charge) + 1);
+      if (!(await repos.charges.reopenFailed(charge.id, charge.idempotencyKey, nextKey, now))) {
+        throw retryLater('charge_in_progress', 'A charge for this quote is being created; retry shortly');
+      }
+      charge = { ...charge, status: 'creating', idempotencyKey: nextKey, updatedAt: now };
     }
     return this.createAtProvider(order, quote, charge);
   }
 
+  /**
+   * Definitive provider rejection of attempt n (nothing was charged). Attempts before the last keep the
+   * order `quoted` so the customer can retry (the second one opens one payment_review task for ops
+   * visibility); the last attempt holds the order for a person.
+   */
+  private async onDefinitiveRejection(
+    order: Order,
+    quote: Quote,
+    charge: Charge,
+    e: ProviderError,
+  ): Promise<DomainError> {
+    const attempt = chargeAttemptOf(charge);
+    const reason = `provider_error:${e.providerCode}`;
+    const refs = { chargeId: charge.id, quoteId: quote.id, attempt: String(attempt) };
+    const now = this.ctx.clock.now();
+    this.ctx.logger.warn('provider rejected createCharge', {
+      chargeId: charge.id,
+      errorCode: e.providerCode,
+      httpStatus: e.httpStatus,
+      attempt,
+    });
+    const final = attempt >= MAX_CHARGE_ATTEMPTS;
+    await this.ctx.tx.run(async (tx) => {
+      await tx.charges.update(charge.id, { status: 'failed', updatedAt: now });
+      const o = await loadOrder(tx, order.id);
+      if (final) {
+        await transitionOrder(tx, o, 'awaiting_human', now, reason);
+        await this.escalate(tx, o, reason, refs);
+      } else if (attempt === MAX_CHARGE_ATTEMPTS - 1) {
+        await this.escalate(tx, o, reason, refs);
+      }
+    });
+    const left = MAX_CHARGE_ATTEMPTS - attempt;
+    if (final) {
+      return new DomainError(
+        'provider_error',
+        `Payment provider rejected the charge (${e.providerCode}); escalated`,
+        chargeRetryDetails(quote, 'final', 0),
+      );
+    }
+    return new DomainError(
+      'provider_error',
+      `Payment provider rejected the charge (${e.providerCode}); nothing was charged, the customer may retry`,
+      chargeRetryDetails(quote, left >= 2 ? 'first' : 'second', left),
+    );
+  }
+
   private async createAtProvider(order: Order, quote: Quote, charge: Charge): Promise<IssueChargeResult> {
     const sleep = this.opts.sleep ?? defaultSleep;
+    // Outcome unknown: the open attempt is not consumed (a retry reuses the same key).
+    const retryLater = (message: string) =>
+      new DomainError(
+        'charge_in_progress',
+        message,
+        chargeRetryDetails(quote, 'first', MAX_CHARGE_ATTEMPTS - chargeAttemptOf(charge) + 1),
+      );
     let pc: ProviderCharge | null = null;
     for (let attempt = 0; ; attempt++) {
       try {
@@ -212,10 +375,7 @@ export class ChargeService {
             continue;
           }
           // Leave the charge in `creating`; a later call retries with the same key.
-          throw new DomainError(
-            'charge_in_progress',
-            'Provider is still processing this charge; retry later',
-          );
+          throw retryLater('Provider is still processing this charge; retry later');
         }
         if (e instanceof ProviderError && isTransientProviderError(e)) {
           // 5xx / 429 / no HTTP status: the provider may or may not have created the charge. Keep
@@ -224,43 +384,29 @@ export class ChargeService {
             chargeId: charge.id,
             errorCode: e.providerCode,
           });
-          throw new DomainError(
-            'charge_in_progress',
-            'Payment provider temporarily unavailable; retry later (same idempotency key)',
-          );
+          throw retryLater('Payment provider temporarily unavailable; retry later (same idempotency key)');
+        }
+        if (e instanceof ProviderError && isUnreadableSuccess(e)) {
+          // 2xx we could not read: the provider created/knows the charge. Not a rejection: keep
+          // `creating`, no order transition, no escalation. Log only schema paths/codes (no payload data).
+          this.ctx.logger.warn('provider createCharge 2xx payload unreadable; outcome unknown', {
+            chargeId: charge.id,
+            httpStatus: e.httpStatus,
+            issues: e.details?.issues ?? [],
+          });
+          throw retryLater('Payment provider answer could not be read; retry later (same idempotency key)');
         }
         if (e instanceof ProviderError) {
-          // Definitive provider rejection (e.g. IDEMPOTENCY_KEY_REUSED is a bug on our side, merchant not
-          // active, validation). Fail closed and escalate.
-          await this.ctx.tx.run(async (tx) => {
-            await tx.charges.update(charge.id, { status: 'failed', updatedAt: this.ctx.clock.now() });
-            const o = await loadOrder(tx, order.id);
-            await transitionOrder(
-              tx,
-              o,
-              'awaiting_human',
-              this.ctx.clock.now(),
-              `provider_error:${e.providerCode}`,
-            );
-            await this.escalate(tx, o, `provider_error:${e.providerCode}`, {
-              chargeId: charge.id,
-              quoteId: quote.id,
-            });
-          });
-          throw new DomainError(
-            'provider_error',
-            `Payment provider rejected the charge (${e.providerCode}); escalated`,
-          );
+          // Definitive provider rejection (e.g. merchant not active, validation, IDEMPOTENCY_KEY_REUSED).
+          // Nothing was charged: retry-first, a person only after the last attempt.
+          throw await this.onDefinitiveRejection(order, quote, charge, e);
         }
         // Network/timeout: outcome unknown. Keep `creating`; retrying with the same key is safe.
         this.ctx.logger.warn('provider createCharge failed with unknown outcome', {
           chargeId: charge.id,
           err: e,
         });
-        throw new DomainError(
-          'charge_in_progress',
-          'Payment provider unavailable; retry later (same idempotency key)',
-        );
+        throw retryLater('Payment provider unavailable; retry later (same idempotency key)');
       }
     }
 
@@ -286,6 +432,7 @@ export class ChargeService {
       throw new DomainError(
         'provider_amount_mismatch',
         'Provider returned a different amount/currency; charge not offered to customer',
+        chargeRetryDetails(quote, 'final', 0),
       );
     }
 
@@ -334,7 +481,19 @@ export class ChargeService {
         await transitionOrder(tx, o, 'awaiting_human', now, `provider_charge_status:${pc.status}`);
         await this.escalate(tx, o, `provider_charge_status:${pc.status}`, { chargeId: charge.id });
       });
-      throw new DomainError('provider_error', `Provider returned a charge in status ${pc.status}; escalated`);
+      throw new DomainError(
+        'provider_error',
+        `Provider returned a charge in status ${pc.status}; escalated`,
+        chargeRetryDetails(quote, 'final', 0),
+      );
+    }
+    if (!hasUsableQr(pc.qr)) {
+      // `qr_issued` without any QR (no payload, image or link): never offer an empty QR. Outcome-unknown:
+      // keep `creating`; the same-key retry gets the charge (and, hopefully, its QR) back.
+      this.ctx.logger.warn('provider returned qr_issued without a usable QR; outcome unknown', {
+        chargeId: charge.id,
+      });
+      throw retryLater('Payment provider returned no usable QR; retry later (same idempotency key)');
     }
 
     const updated = await this.ctx.tx.run(async (tx) => {

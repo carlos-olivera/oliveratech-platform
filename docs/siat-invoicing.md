@@ -11,7 +11,7 @@
   Resend Inbound (signed webhook); the system matches it to the request, validates the PDF, stores it and sends it
   to the customer. The invoice is also available for download in "Mi cuenta" (PDF only; there is no XML).
 - **What the customer must give before the QR:** "¿A nombre de quién emitimos la factura? Necesito NIT o CI y razón
-  social" (and the invoice e-mail, optional). Both data are optional: **if the customer gives no NIT and razón
+  social. Si no nos das NIT y razón social, queda en blanco." (and the invoice e-mail, optional). Both data are optional: **if the customer gives no NIT and razón
   social, no invoice is issued** ("sin factura": no invoice is requested from the provider, there is no task, the
   order shows "Sin factura" in Mi cuenta). The choice must be recorded before the QR (complete data or "sin
   factura"); with neither of the two the QR is not issued (`datos_facturacion_faltantes`); with only one of the
@@ -508,7 +508,7 @@ The customer may leave NIT/CI **and** razón social blank: then no invoice is re
   `datos_facturacion_faltantes`, agents must ask), a complete identity, or `invoice_requested = false`. Only one
   of number and name → `datos_facturacion_incompletos`. "Sin factura" is never inferred from blanks alone: MCP
   needs `invoice_requested=false` explicitly; the portal form records it when its billing fieldset (which states
-  "Si no nos das NIT y razón social, no emitimos factura.") is submitted with both fields blank. No invoice
+  "Si no nos das NIT y razón social, queda en blanco.") is submitted with both fields blank. No invoice
   e-mail is kept for "sin factura".
 - An invoice e-mail with blank NIT and razón social is refused (`datos_facturacion_incompletos`): it shows the
   customer wants an invoice. With `INVOICE_REQUIRE_BILLING_IDENTITY=false` (legacy mode) a blank portal form

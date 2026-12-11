@@ -22,7 +22,7 @@ import { auditInvoice } from './invoice-audit.js';
 
 /** What agents ask before the QR (and what the portal shows). */
 export const BILLING_QUESTION_ES =
-  '¿A nombre de quién emitimos la factura? Necesito NIT o CI y razón social. La factura (PDF) llega por correo después de confirmado el pago.';
+  '¿A nombre de quién emitimos la factura? Necesito NIT o CI y razón social. Si no nos das NIT y razón social, queda en blanco.';
 
 /**
  * Billing identity (who the SIAT invoice is issued to), captured per order before the QR. Agents and the
@@ -257,8 +257,8 @@ export async function assertBillingReady(repos: Repos, order: Order): Promise<vo
   if (!b) {
     throw new DomainError(
       BILLING_ERRORS.missing,
-      `Faltan los datos de facturación. Antes del QR pregunta: "${BILLING_QUESTION_ES}" ` +
-        `y avisa: "${SIN_FACTURA_NOTICE_ES}" Regístralo con set_billing_details (NIT/CI y razón social, o invoice_requested=false si el cliente los deja en blanco).`,
+      `Faltan los datos de facturación. Antes del QR pregunta, en un solo mensaje: "${BILLING_QUESTION_ES}" ` +
+        `Regístralo con set_billing_details (NIT/CI y razón social, o invoice_requested=false si el cliente los deja en blanco).`,
     );
   }
   if (billingIdentityProblem(b) === BILLING_ERRORS.nitInvalid)

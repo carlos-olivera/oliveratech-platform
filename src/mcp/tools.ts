@@ -481,8 +481,13 @@ export const TOOLS: readonly ToolDefinition[] = [
     name: 'issue_charge',
     description:
       'Issue the payment QR for a valid, accepted quote (amount from code). Requires the invoice choice first ' +
-      '(set_billing_details: NIT/CI and razón social, or "sin factura"; otherwise error datos_facturacion_faltantes). Idempotent per quote. Pass through the returned ' +
-      'QR link exactly; never build or edit QR links. Payment is confirmed only by the provider webhook.',
+      '(set_billing_details: ask once "¿A nombre de quién emitimos la factura? Necesito NIT o CI y razón social. Si no ' +
+      'nos das NIT y razón social, queda en blanco."; a blank answer or "sin factura" = invoice_requested=false and never ' +
+      'blocks the purchase; otherwise error datos_facturacion_faltantes). Idempotent per quote. Pass through the returned ' +
+      'QR link exactly; never build or edit QR links. Payment is confirmed only by the provider webhook. On error, if ' +
+      'error.details.retryable is true, say error.details.customer_message word for word and call issue_charge again ' +
+      '(same quote_id) only after the customer says yes; follow error.details.next_step. Never escalate or open a case ' +
+      'on a provider error unless the customer chooses a person after the second failure.',
     capabilities: ['charge:issue'],
     readOnly: false,
     input: z.strictObject({ quote_id: id('quo') }),
@@ -533,13 +538,13 @@ export const TOOLS: readonly ToolDefinition[] = [
   define({
     name: 'set_billing_details',
     description:
-      'Record the invoice choice BEFORE issue_charge (the QR is refused until it is recorded). Ask: "¿A nombre de ' +
-      'quién emitimos la factura? Necesito NIT o CI y razón social, o dejarlo en blanco." and tell the customer once, without pressure: ' +
-      '"Si no nos das NIT y razón social, no emitimos factura." Then EITHER document_type + document_number + ' +
-      'legal_name (+ invoice_email optional): NIT, CI (complement only for CI, e.g. 1A), CEX, PAS or OD (OD with ' +
-      '99001 for a foreign company without a Bolivian registration); OR, only if the customer leaves both blank, ' +
-      'invoice_requested=false with no document or name (a blank answer means "sin factura": no invoice will be issued; ' +
-      'never block the purchase on it). Only one of ' +
+      'Record the invoice choice BEFORE issue_charge (the QR is refused until it is recorded). Ask exactly this, as ' +
+      'ONE message: "¿A nombre de quién emitimos la factura? Necesito NIT o CI y razón social. Si no nos das NIT y ' +
+      'razón social, queda en blanco." Do not add any other sentence about not issuing an invoice. Then EITHER ' +
+      'document_type + document_number + legal_name (+ invoice_email optional): NIT, CI (complement only for CI, ' +
+      'e.g. 1A), CEX, PAS or OD (OD with 99001 for a foreign company without a Bolivian registration); OR, if the ' +
+      'customer leaves both blank, omits them or says "sin factura", invoice_requested=false with no document or ' +
+      'name (no invoice is issued; never block the purchase on it). Only one of ' +
       'number and name → error datos_facturacion_incompletos. Never assume "sin factura" without the customer\'s ' +
       'answer. use_customer_record=true confirms the recorded NIT and legal name. Never takes amounts. After the ' +
       'QR the data is locked: this opens a case for a person instead.',

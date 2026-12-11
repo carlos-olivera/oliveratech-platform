@@ -11,7 +11,7 @@
   por Resend Inbound (webhook firmado); el sistema la asocia a la solicitud, valida el PDF, lo guarda y lo envía al
   cliente. La factura también queda en "Mi cuenta" para descargar (solo PDF; no hay XML).
 - **Qué debe dar el cliente antes del QR:** "¿A nombre de quién emitimos la factura? Necesito NIT o CI y razón
-  social" (y el correo para la factura, opcional). Ambos datos son opcionales: **si el cliente no da NIT y razón
+  social. Si no nos das NIT y razón social, queda en blanco." (y el correo para la factura, opcional). Ambos datos son opcionales: **si el cliente no da NIT y razón
   social, no se emite factura** ("sin factura": no se pide factura al proveedor, no hay tarea, el pedido figura
   "Sin factura" en Mi cuenta). La elección debe quedar registrada antes del QR (datos completos o "sin factura");
   sin ninguna de las dos el QR no se emite (`datos_facturacion_faltantes`); con solo uno de los dos, error
@@ -539,7 +539,7 @@ El cliente puede dejar en blanco el NIT/CI **y** la razón social: entonces no s
   `invoice_requested = false`. Solo uno de número y razón social → `datos_facturacion_incompletos`. "Sin factura"
   nunca se deduce solo de campos en blanco: MCP necesita `invoice_requested=false` de forma explícita; el
   formulario del portal lo registra cuando su grupo de campos de facturación (que indica "Si no nos das NIT y razón
-  social, no emitimos factura.") se envía con ambos campos en blanco. No se guarda correo de facturación para "sin
+  social, queda en blanco.") se envía con ambos campos en blanco. No se guarda correo de facturación para "sin
   factura".
 - Un correo de facturación con NIT y razón social en blanco se rechaza (`datos_facturacion_incompletos`): muestra
   que el cliente quiere una factura. Con `INVOICE_REQUIRE_BILLING_IDENTITY=false` (modo heredado) un formulario del

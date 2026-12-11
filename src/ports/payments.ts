@@ -131,6 +131,8 @@ export class ProviderError extends Error {
     readonly providerCode: string,
     message: string,
     readonly httpStatus: number | null = null,
+    /** Safe diagnostics only (e.g. schema issue paths/codes of a malformed payload): never payload data. */
+    readonly details: { issues?: Array<{ path: string; code: string }> } | null = null,
   ) {
     super(message);
     this.name = 'ProviderError';

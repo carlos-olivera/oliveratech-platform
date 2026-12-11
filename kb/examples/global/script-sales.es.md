@@ -20,8 +20,8 @@ source: EXAMPLE sales playbook — Example Reseller (ficticio)
 
 Solo lo necesario para cotizar y activar: el producto, la cantidad y los datos de activación del
 producto (por ejemplo, el dominio y el correo del administrador) y, para la factura, el NIT o CI y la
-razón social. Si no nos das NIT y razón social, no emitimos factura: dilo una vez, con naturalidad, sin
-insistir. No pidas fotos de documentos de identidad ni datos bancarios.
+razón social. Pregúntalo una vez, en un solo mensaje: «¿A nombre de quién emitimos la factura? Necesito
+NIT o CI y razón social. Si no nos das NIT y razón social, queda en blanco.» Sin insistir. No pidas fotos de documentos de identidad ni datos bancarios.
 
 ## Antes de cobrar
 

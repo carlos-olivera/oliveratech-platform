@@ -657,7 +657,7 @@ describe('billing identity before the QR', () => {
     expect(h.provider.calls).toHaveLength(0);
     const v = await h.call('sales', 'get_billing_details', { order_id: r.orderId });
     expect(v.data).toMatchObject({ required: true, billing: null, locked: false });
-    expect(v.data.sin_factura_notice).toBe('Si no nos das NIT y razón social, no emitimos factura.');
+    expect(v.data.sin_factura_notice).toBe('Si no nos das NIT y razón social, queda en blanco.');
     const set = await h.call('sales', 'set_billing_details', {
       order_id: r.orderId,
       document_type: 'CI',
