@@ -258,6 +258,8 @@ export async function createHarness(
     invoicing?: Partial<InvoicingSettings>;
     /** Price table (default: the fictitious example table). */
     prices?: PriceTable;
+    /** WORKSPACE_MONTHLY_ENABLED (default false: annual only). */
+    workspaceMonthly?: boolean;
   } = {},
 ): Promise<Harness> {
   const clock = opts.clock ?? new ManualClock('2026-03-10T12:00:00.000Z');
@@ -298,6 +300,7 @@ export async function createHarness(
         dns,
         wholesaler: workspaceWholesaler,
         existingTenantMxSuffixes: ['suite-provider.test'],
+        monthlyEnabled: opts.workspaceMonthly ?? false,
       }),
     )
     .register(virtualCardPlugin)

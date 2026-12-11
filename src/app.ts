@@ -224,6 +224,7 @@ export async function buildApp(config: Config, opts: { logger?: Logger } = {}): 
             })
           : new UnconfiguredWorkspaceWholesaler(),
         existingTenantMxSuffixes: config.WORKSPACE_EXISTING_TENANT_MX_SUFFIXES,
+        monthlyEnabled: config.WORKSPACE_MONTHLY_ENABLED,
       }),
     )
     .register(virtualCardPlugin)

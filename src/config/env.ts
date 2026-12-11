@@ -312,6 +312,11 @@ const schema = z
     WHATSAPP_FREE_SERVICE_MONTHLY: int(1000, 0, 10_000_000),
     WHATSAPP_FREE_SERVICE_WARN_AT: int(800, 0, 10_000_000),
     WORKSPACE_EXISTING_TENANT_MX_SUFFIXES: csv.default([]),
+    /**
+     * Monthly (1-month term) workspace plan, stage 1 (docs/products.md): adds the 1-month term to every
+     * workspace SKU (12 months stays the default). Off = annual only.
+     */
+    WORKSPACE_MONTHLY_ENABLED: bool.default(false),
 
     // Product analytics (PostHog). Enabled only when BOTH key and host are set; empty = unset.
     POSTHOG_API_KEY: unsetIfEmpty(

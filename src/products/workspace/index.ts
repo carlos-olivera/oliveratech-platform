@@ -103,9 +103,32 @@ export interface WorkspacePluginOptions {
    * domains need a transfer flow handled by humans.
    */
   existingTenantMxSuffixes?: string[];
+  /** WORKSPACE_MONTHLY_ENABLED: adds the 1-month term (default false = 12 months only). */
+  monthlyEnabled?: boolean;
+}
+
+/**
+ * Workspace SKUs. ws-plus / ws-enterprise are listed for invoicing (provider product codes) and quotes;
+ * without a price entry in the active table they stay non-quotable (`price_not_configured`).
+ */
+const WORKSPACE_SKUS = [
+  { sku: 'ws-starter', title: 'Starter seat' },
+  { sku: 'ws-standard', title: 'Standard seat' },
+  { sku: 'ws-plus', title: 'Business Plus seat' },
+  { sku: 'ws-enterprise', title: 'Enterprise Plus seat' },
+] as const;
+
+/**
+ * Terms of every workspace SKU. 12 months is the default (first) term. The 1-month term exists only with
+ * WORKSPACE_MONTHLY_ENABLED (stage 1: the first month is sold and activated; renewals are handled by a
+ * person) and is priced only by explicit `termMonths: 1` price entries — never 1/12 of the annual price.
+ */
+export function workspaceTermsMonths(monthlyEnabled: boolean): readonly number[] {
+  return monthlyEnabled ? [12, 1] : [12];
 }
 
 export function createWorkspacePlugin(opts: WorkspacePluginOptions): ProductTypePlugin<WorkspaceFacts> {
+  const terms = workspaceTermsMonths(opts.monthlyEnabled ?? false);
   // Normalized: lowercase, no leading/trailing dots (".suite.test" / "suite.test." → "suite.test").
   const existingSuffixes = (opts.existingTenantMxSuffixes ?? [])
     .map((s) =>
@@ -118,46 +141,13 @@ export function createWorkspacePlugin(opts: WorkspacePluginOptions): ProductType
   return {
     type: 'workspace',
     title: 'Productivity suite seats (reseller)',
-    skus: [
-      {
-        sku: 'ws-starter',
-        title: 'Starter seat',
-        pricingUnit: 'per_unit_month',
-        // 12 months only until monthly billing exists: the reseller provider's monthly cost exceeds 1/12 of
-        // the annual price.
-        termsMonths: [12],
-        minQuantity: 1,
-        maxQuantity: 300,
-      },
-      {
-        sku: 'ws-standard',
-        title: 'Standard seat',
-        pricingUnit: 'per_unit_month',
-        // 12 months only until monthly billing exists: the reseller provider's monthly cost exceeds 1/12 of
-        // the annual price.
-        termsMonths: [12],
-        minQuantity: 1,
-        maxQuantity: 300,
-      },
-      // Listed for invoicing (provider product codes) and quotes; without a price entry in the active
-      // table they stay non-quotable (`price_not_configured`). 12 months only, like every workspace SKU.
-      {
-        sku: 'ws-plus',
-        title: 'Business Plus seat',
-        pricingUnit: 'per_unit_month',
-        termsMonths: [12],
-        minQuantity: 1,
-        maxQuantity: 300,
-      },
-      {
-        sku: 'ws-enterprise',
-        title: 'Enterprise Plus seat',
-        pricingUnit: 'per_unit_month',
-        termsMonths: [12],
-        minQuantity: 1,
-        maxQuantity: 300,
-      },
-    ],
+    skus: WORKSPACE_SKUS.map((x) => ({
+      ...x,
+      pricingUnit: 'per_unit_month' as const,
+      termsMonths: [...terms],
+      minQuantity: 1,
+      maxQuantity: 300,
+    })),
     factsSchema: workspaceFactsSchema,
     lifecycle: {
       supports: ['new', 'renewal'],

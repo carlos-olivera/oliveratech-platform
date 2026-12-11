@@ -73,6 +73,7 @@ el proceso termina nombrando las variables (nunca sus valores).
 | `EMBEDDINGS_DIM`                                                        | `256`                           | debe ser 256 con Postgres                                                                           |
 | `DNS_RESOLVER`                                                          | `node`                          | `offline` para pruebas                                                                              |
 | `WORKSPACE_EXISTING_TENANT_MX_SUFFIXES`                                 | vacío                           | separados por comas                                                                                 |
+| `WORKSPACE_MONTHLY_ENABLED`                                             | `false`                         | plan mensual de workspace (etapa 1): agrega el plazo de 1 mes; ver [products.es.md](products.es.md) |
 | `WHATSAPP_ENABLED`                                                      | `false`                         | canal WhatsApp Cloud API; consulta [whatsapp.es.md](whatsapp.es.md) para cada variable `WHATSAPP_*` |
 | `WHATSAPP_WEBHOOK_PATH`                                                 | `/webhooks/whatsapp`            | la ruta solo existe cuando está habilitado                                                          |
 | `WHATSAPP_VERIFY_TOKEN`, `WHATSAPP_APP_SECRET`, `WHATSAPP_ACCESS_TOKEN` | —                               | secretos, obligatorios cuando está habilitado                                                       |
