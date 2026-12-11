@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import type { INVOICE_FAILURE_REASONS } from '../domain/analytics.js';
 import { businessDeadline } from '../domain/business-hours.js';
+import { monthsEs } from '../domain/customer-copy.js';
 import { DomainError, notFound } from '../domain/errors.js';
 import {
   addUsersRequestLines,
@@ -669,7 +670,7 @@ export class InvoiceIssuanceService {
       description:
         job.addUsersQuantity !== null
           ? `Usuarios adicionales × ${job.addUsersQuantity}`
-          : `${title} × ${order?.quantity ?? 1}${order?.termMonths ? ` (${order.termMonths} meses)` : ''}`,
+          : `${title} × ${order?.quantity ?? 1}${order?.termMonths ? ` (${monthsEs(order.termMonths)})` : ''}`,
       total: charge ? formatMoney(charge) : '',
     });
   }

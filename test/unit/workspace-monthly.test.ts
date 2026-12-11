@@ -6,6 +6,16 @@ import { createLogger } from '../../src/observability/logger.js';
 import { EXAMPLE_PRICE_TABLE } from '../../src/app.js';
 import { loadConfig } from '../../src/config/env.js';
 import {
+  addMonthsLaPaz,
+  dueMilestone,
+  extendedExpiry,
+  reminderMilestones,
+} from '../../src/domain/accounts.js';
+import { ManualClock } from '../../src/domain/clock.js';
+import { monthsEn, monthsEs } from '../../src/domain/customer-copy.js';
+import { addBoliviaDays, boliviaDay, boliviaDayStart } from '../../src/domain/time.js';
+import { dashboardPage } from '../../src/http/portal-views.js';
+import {
   computePrice,
   priceTableSchema,
   priceTableTermWarnings,
@@ -17,7 +27,7 @@ import {
   FakeWholesaler,
   type WorkspaceSubscriptionRequest,
 } from '../../src/products/workspace/index.js';
-import { createHarness } from '../helpers/harness.js';
+import { createHarness, paidCustomer } from '../helpers/harness.js';
 
 /**
  * Monthly workspace plan, stage 1 (WORKSPACE_MONTHLY_ENABLED): the first month is sold and activated like
@@ -347,5 +357,90 @@ describe('reseller provider wholesaler adapter: term and renewal guards (fake fe
     expect(form.get('auto-renew')).toBe('false');
     expect(form.get('invoice-option')).toBe('NoInvoice');
     expect(form.get('no-of-accounts')).toBe('2');
+  });
+});
+
+describe('monthly subscriptions', () => {
+  it('one month from 31 January is the last day of February (La Paz), leap years included', () => {
+    const jan31 = new Date('2026-01-31T15:00:00.000Z'); // 11:00 La Paz
+    expect(boliviaDay(addMonthsLaPaz(jan31, 1))).toBe('2026-02-28');
+    expect(boliviaDay(addMonthsLaPaz(new Date('2028-01-31T15:00:00.000Z'), 1))).toBe('2028-02-29');
+    // Extending a still-running monthly subscription starts from its current expiry.
+    const exp = addMonthsLaPaz(jan31, 1);
+    expect(boliviaDay(extendedExpiry(exp, new Date('2026-02-20T15:00:00.000Z'), 1))).toBe('2026-03-28');
+    // An expired one restarts from the payment.
+    expect(boliviaDay(extendedExpiry(exp, new Date('2026-03-05T15:00:00.000Z'), 1))).toBe('2026-04-05');
+  });
+
+  it('a 1-month order creates a 1-month subscription', async () => {
+    const h = await createHarness({
+      workspaceMonthly: true,
+      clock: new ManualClock('2026-01-31T15:00:00.000Z'),
+    });
+    const c = await paidCustomer(h, { termMonths: 1 });
+    expect(c.subscription).toMatchObject({ termMonths: 1, autoRenew: false });
+    expect(boliviaDay(c.subscription!.expiresAt)).toBe('2026-02-28');
+  });
+
+  it('reminder milestones: annual 30/15/7/1, monthly 7/1 only', () => {
+    expect(reminderMilestones(12)).toEqual([30, 15, 7, 1]);
+    expect(reminderMilestones(1)).toEqual([7, 1]);
+    const exp = new Date('2026-06-30T15:00:00.000Z');
+    const at = (n: number) =>
+      new Date(boliviaDayStart(addBoliviaDays(boliviaDay(exp), -n)).getTime() + 16 * 3_600_000);
+    expect([30, 15, 7, 1, 2].map((n) => dueMilestone(exp, at(n)))).toEqual([30, 15, 7, 1, null]);
+    expect([30, 15, 7, 1, 2].map((n) => dueMilestone(exp, at(n), 12))).toEqual([30, 15, 7, 1, null]);
+    expect([30, 15, 7, 1, 2].map((n) => dueMilestone(exp, at(n), 1))).toEqual([null, null, 7, 1, null]);
+  });
+
+  it('the reminder run skips 30/15 days for a monthly subscription and queues 7/1', async () => {
+    const h = await createHarness({ workspaceMonthly: true });
+    const c = await paidCustomer(h, { termMonths: 1 });
+    for (const ct of await h.repos.contacts.listForCustomer(c.customer.id))
+      if (ct.kind === 'email') await h.repos.contacts.markVerified(ct.id, h.clock.now());
+    const exp = c.subscription!.expiresAt;
+    const run = async (n: number) => {
+      h.clock.set(new Date(boliviaDayStart(addBoliviaDays(boliviaDay(exp), -n)).getTime() + 16 * 3_600_000));
+      return (await h.services.renewalReminders.run({ dryRun: false })).items.map((i) => i.milestoneDays);
+    };
+    expect(await run(15)).toEqual([]);
+    expect(await run(7)).toEqual([7]);
+    expect(await run(1)).toEqual([1, 1]); // e-mail + WhatsApp (skipped: no template) at the last milestone
+  });
+
+  it('Mi cuenta: a monthly subscription renews for 1 month by default; the term select preselects it', async () => {
+    const h = await createHarness({ workspaceMonthly: true });
+    const c = await paidCustomer(h, { termMonths: 1 });
+    const sub = c.subscription!;
+    await h.services.accounts.activateSubscription(sub.id, 'rc-fixture-1', 'board:t');
+    const q = await h.services.accounts.createRenewalQuote({
+      customerId: c.customer.id,
+      subscriptionId: sub.id,
+      agentId: 'x',
+    });
+    expect(q.quote).toMatchObject({ termMonths: 1, billableUnits: sub.seats });
+    expect(h.services.accounts.allowedTerms('workspace', sub.productSku)).toEqual([12, 1]);
+    const html = dashboardPage({
+      csrf: 'csrf-fixture',
+      now: h.clock.now(),
+      customer: c.customer,
+      accounts: [],
+      subscriptions: [{ s: { ...sub, status: 'active' }, plan: 'Starter seat', terms: [12, 1] }],
+      invoices: [],
+      contacts: [],
+      cases: [],
+      conversations: [],
+    });
+    expect(html).toContain('<option value="12">anual</option><option value="1" selected>mensual</option>');
+    expect(html).toContain('<dt>Período</dt><dd>mensual</dd>');
+  });
+
+  it('term wording is singular for one month', () => {
+    expect([monthsEs(1), monthsEs(12), monthsEn(1), monthsEn(12)]).toEqual([
+      '1 mes',
+      '12 meses',
+      '1 month',
+      '12 months',
+    ]);
   });
 });
