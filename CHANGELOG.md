@@ -7,6 +7,24 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+### Fixed (reseller provider: wallet held in USD but labelled BOB by the balance API)
+
+- **New `OT_RC_REPORTED_CURRENCY_LABEL`** (optional, 3 letters; default `OT_RC_ACCOUNT_CURRENCY`). The balance API
+  can label the wallet with one code (`sellingcurrencysymbol`) while it is held in another (the operator panel's).
+  With `OT_RC_ACCOUNT_CURRENCY=USD` every balance read used to fail closed (`rc_currency_mismatch`); keeping `BOB`
+  read a USD amount as bolivianos. A balance with the configured label is now read as the account currency
+  (never converted); any other label still fails closed. One `info` line at boot when label ≠ account currency
+  (codes only, no figures). Unset = previous behaviour.
+- **USD account, BOB quote without FX:** the fallback cost (SKU missing from the cost table) is converted at the
+  stored `USD/BOB` rate, else `OT_RC_FX_USD_BOB_FALLBACK` when set, rounded up (never understated); it used to be
+  unknown (`rc_cost_unknown` → cap review). In production with a USD account `OT_RC_FX_USD_BOB_FALLBACK` is no
+  longer filled with the fictitious development figure.
+- **Sums never mix currencies:** active reservations, reservation totals and awaiting-balance totals now count only
+  rows of the current account currency (a reservation has its gate's currency; one without a gate still counts).
+  The day cap and debit sums already filtered by currency. Rows keep their own currency; nothing is restated.
+- Docs: [reseller-provider-balance.md](docs/reseller-provider-balance.md) §0 rewritten, with recommended settings
+  for a USD wallet (fictitious figures); `.env.example`, threat model.
+
 ### Added / Fixed (monthly workspace plan, stage 1 — behind `WORKSPACE_MONTHLY_ENABLED`)
 
 - **Monthly plan, first month only.** `WORKSPACE_MONTHLY_ENABLED` (default `false` = annual only, unchanged) adds
