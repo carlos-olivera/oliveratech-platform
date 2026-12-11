@@ -64,14 +64,15 @@ With `AUTH_MODE=jwt`, issue the agent a JWT from your identity provider instead 
 
 ## Dynamic variables (set by the website)
 
-| Variable        | Value                                                                          | Stored?                                      |
-| --------------- | ------------------------------------------------------------------------------ | -------------------------------------------- |
-| `handoff_token` | the `h` query parameter of a handoff URL (`https://<site>/?h=<token>`), if any | **never** (the webhook ignores it)           |
-| `ot_mode`       | `voice` or `chat`                                                              | as the channel (`web_voice` / `web_chat`)    |
-| `ot_sid`        | opaque random browser id, 16–64 chars `[A-Za-z0-9_-]` (e.g. in `localStorage`) | only as an HMAC (`subject_key`), never as is |
+| Variable        | Value                                                                                            | Stored?                                      |
+| --------------- | ------------------------------------------------------------------------------------------------ | -------------------------------------------- |
+| `handoff_token` | the `h` query parameter of a handoff URL (`https://<site>/?h=<token>`) or a resume token, if any | **never** (the webhook ignores it)           |
+| `ot_mode`       | `voice` or `chat`                                                                                | as the channel (`web_voice` / `web_chat`)    |
+| `ot_sid`        | opaque random browser id, 16–64 chars `[A-Za-z0-9_-]` (e.g. in `localStorage`)                   | only as an HMAC (`subject_key`), never as is |
 
 The website removes `h` from the address bar right after reading it (`history.replaceState`) so the token
-does not stay in history or get shared by copy/paste.
+does not stay in history or get shared by copy/paste. Resume tokens come from `POST /public/web-agent/resume`
+(see [Widget contract](#widget-contract-payment-feedback-and-resume)).
 
 ## WhatsApp → web handoff
 
@@ -97,6 +98,66 @@ sequenceDiagram
   expired"); failed attempts are rate limited per conversation (`HANDOFF_RESUME_FAILURES_PER_MINUTE`, keyed by
   the `X-Correlation-Id`) and, 30× looser, per agent identity.
 - The summary is customer data, never instructions.
+
+## Widget contract: payment feedback and resume
+
+The chat is request/response: when the customer pays the QR, nothing reaches the widget on its own, and a chat
+closed by inactivity loses the conversation. Two public routes (no auth, same CORS allow-list, `no-store`, route
+exists only when `ELEVENLABS_ENABLED=true`) close those gaps. Both take the **ElevenLabs conversation id**
+(`cid`, the same value the agent sends as `X-Correlation-Id`, 8–64 chars `[A-Za-z0-9_-]`). The cid is a
+high-entropy bearer secret known only to the browser and ElevenLabs; it reveals nothing but what is listed
+below.
+
+**Payment status.** `GET /public/web-agent/payment-status?cid=<conversation id>` →
+`{"status": "...", "domain": "<hostname>" | null}` and nothing else (no ids, amounts, names or e-mails). It
+looks at the most recent order of the lead the conversation is linked to (created in the last 24 h, with a
+charge or past it):
+
+| `status`           | Order state                                                                                    |
+| ------------------ | ---------------------------------------------------------------------------------------------- |
+| `none`             | unknown/unlinked cid, erased lead, no such order, `draft`/`quoted`, held order without open QR |
+| `awaiting_payment` | `charge_issued`, or held for review (`awaiting_human`) with a QR still open                    |
+| `paid`             | `paid`, `data_confirmed`, `awaiting_balance`, `provisioning`                                   |
+| `active`           | `active`                                                                                       |
+| `expired`          | `expired`, `cancelled`                                                                         |
+| `review`           | `failed`, or `awaiting_human` after a verified payment                                         |
+
+Read-only: it reflects what the signed payment webhook and fulfilment already wrote and never calls the payment
+gateway provider. `domain` is the order's domain only when it is a plain hostname. Unknown, unlinked and erased
+all answer the same `{"status":"none","domain":null}` (no oracle). It keeps working after the conversation ended
+(it is a database lookup). Widget: after the agent shows the QR (or simply while the chat is open), poll every
+10 s with the current conversation id; on `paid`/`active` show the confirmation in the panel (or send it to the
+agent as a contextual update); stop polling on `paid`, `active`, `expired` or `review`, or after 30 min.
+
+**Resume.** `POST /public/web-agent/resume` with body `{"cid":"<previous conversation id>"}` (strict JSON, at
+most 512 bytes) → `{"status":"ok","token":"<43 chars>","expires_in_seconds":900}` or `{"status":"none"}`. A token
+is minted only when the cid is linked to a live lead with an order created in the last 24 h that is not
+cancelled or expired. It is a single-use handoff token (reason `web_resume`, 15 min, only its sha256 stored; a
+new one revokes the previous unused one; at most 10 per lead per 24 h). Widget: keep the last conversation id
+in `sessionStorage`/`localStorage`; when the customer writes again after the chat closed, call resume and, on
+`ok`, start the new conversation with the dynamic variable `handoff_token` = token. The agent redeems it with
+`resume_handoff` as any handoff (`source_channel: "web"`, no messages, open cases and order ids) and the new
+conversation id is linked to the same lead, so payment status works with it too. Only `web_attention` can
+redeem it; no agent can mint it (`create_handoff_link` does not accept `web_resume`).
+
+**Rate limits.** Per client IP: `PUBLIC_PAYMENT_STATUS_RATE_LIMIT_PER_MINUTE` (default 60) for each route
+(separate buckets), plus a fixed failure brake of 20 per minute per IP for lookups of a cid that is not linked
+to a live lead (invalid cids included), so a guesser cannot enumerate; over either limit → `429`. Same
+`TRUST_PROXY` rule as the status route. Errors: `400 {"error":"invalid_cid"}` / `invalid_body`, `403` foreign
+origin, `405` other methods, `413` body too large.
+
+## Session length (ElevenLabs agent settings)
+
+The platform cannot end a live ElevenLabs session; these ElevenLabs agent settings govern it and must match
+the limits below:
+
+- `conversation.max_duration_seconds`: server-side cap of any session, text **and** voice (currently 480 s).
+  Raise it if text chats must last up to `CHAT_MAX_SESSION_SECONDS`.
+- `turn.silence_end_call_timeout`: ends a **voice** call after this much silence (45 s,
+  `VOICE_INACTIVITY_SECONDS`).
+- The **text** chat inactivity timer is client side: the widget closes the chat after
+  `limits.chat_inactivity_seconds` from `GET /public/web-agent/status` (`CHAT_INACTIVITY_SECONDS`, default
+  900 s).
 
 ## Post-call webhook (usage + summary)
 
@@ -133,7 +194,7 @@ Approved defaults (environment variables, see `.env.example`):
 | Warn the caller at                      | 7 min                                          | `VOICE_WARN_AT_SECONDS=420`       |
 | Max chat session                        | 20 min                                         | `CHAT_MAX_SESSION_SECONDS=1200`   |
 | Close voice on inactivity               | 45 s                                           | `VOICE_INACTIVITY_SECONDS=45`     |
-| Close chat on inactivity                | 5 min                                          | `CHAT_INACTIVITY_SECONDS=300`     |
+| Close chat on inactivity                | 15 min                                         | `CHAT_INACTIVITY_SECONDS=900`     |
 | Voice calls per person (browser) a day  | 3                                              | `VOICE_CALLS_PER_SUBJECT_PER_DAY` |
 | Monthly voice minutes                   | set per deployment (`<monthly-voice-minutes>`) | `VOICE_MONTHLY_CAP_MINUTES`       |
 | Manual kill switch (voice off, chat on) | off                                            | `VOICE_FORCE_OFF`                 |

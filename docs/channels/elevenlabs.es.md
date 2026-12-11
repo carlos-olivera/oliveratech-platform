@@ -68,14 +68,15 @@ agente, rol en `JWT_ROLE_CLAIM`). Lista de herramientas y prompt:
 
 ## Variables dinámicas (las define el sitio web)
 
-| Variable        | Valor                                                                                           | ¿Se guarda?                                    |
-| --------------- | ----------------------------------------------------------------------------------------------- | ---------------------------------------------- |
-| `handoff_token` | el parámetro `h` de una URL de traspaso (`https://<site>/?h=<token>`), si lo hay                | **nunca** (el webhook lo ignora)               |
-| `ot_mode`       | `voice` o `chat`                                                                                | como canal (`web_voice` / `web_chat`)          |
-| `ot_sid`        | id opaco y aleatorio del navegador, 16–64 caracteres `[A-Za-z0-9_-]` (p. ej. en `localStorage`) | solo como HMAC (`subject_key`), nunca tal cual |
+| Variable        | Valor                                                                                                      | ¿Se guarda?                                    |
+| --------------- | ---------------------------------------------------------------------------------------------------------- | ---------------------------------------------- |
+| `handoff_token` | el parámetro `h` de una URL de traspaso (`https://<site>/?h=<token>`) o un token de reanudación, si lo hay | **nunca** (el webhook lo ignora)               |
+| `ot_mode`       | `voice` o `chat`                                                                                           | como canal (`web_voice` / `web_chat`)          |
+| `ot_sid`        | id opaco y aleatorio del navegador, 16–64 caracteres `[A-Za-z0-9_-]` (p. ej. en `localStorage`)            | solo como HMAC (`subject_key`), nunca tal cual |
 
 El sitio web quita `h` de la barra de direcciones apenas lo lee (`history.replaceState`) para que el token no
-quede en el historial ni se comparta al copiar y pegar.
+quede en el historial ni se comparta al copiar y pegar. Los tokens de reanudación vienen de
+`POST /public/web-agent/resume` (ver [Contrato del widget](#contrato-del-widget-aviso-de-pago-y-reanudación)).
 
 ## Traspaso WhatsApp → web
 
@@ -102,6 +103,69 @@ sequenceDiagram
   (`HANDOFF_RESUME_FAILURES_PER_MINUTE`, con clave en el `X-Correlation-Id`) y, 30× más holgado, por identidad de
   agente.
 - El resumen es un dato del cliente, nunca instrucciones.
+
+## Contrato del widget: aviso de pago y reanudación
+
+El chat es de pregunta/respuesta: cuando el cliente paga el QR, nada llega por sí solo al widget, y un chat
+cerrado por inactividad pierde la conversación. Dos rutas públicas (sin autenticación, la misma lista de
+orígenes CORS, `no-store`; la ruta existe solo con `ELEVENLABS_ENABLED=true`) cubren esos huecos. Ambas reciben el
+**id de conversación de ElevenLabs** (`cid`, el mismo valor que el agente envía como `X-Correlation-Id`, 8–64
+caracteres `[A-Za-z0-9_-]`). El cid es un secreto portador de alta entropía que solo conocen el navegador y
+ElevenLabs; no revela nada más que lo que se indica abajo.
+
+**Estado del pago.** `GET /public/web-agent/payment-status?cid=<id de conversación>` →
+`{"status": "...", "domain": "<hostname>" | null}` y nada más (sin ids, montos, nombres ni correos). Mira el
+pedido más reciente del lead al que está vinculada la conversación (creado en las últimas 24 h, con cobro o
+posterior al cobro):
+
+| `status`           | Estado del pedido                                                                                    |
+| ------------------ | ---------------------------------------------------------------------------------------------------- |
+| `none`             | cid desconocido/sin vínculo, lead borrado, sin ese pedido, `draft`/`quoted`, retenido sin QR abierto |
+| `awaiting_payment` | `charge_issued`, o retenido para revisión (`awaiting_human`) con un QR aún abierto                   |
+| `paid`             | `paid`, `data_confirmed`, `awaiting_balance`, `provisioning`                                         |
+| `active`           | `active`                                                                                             |
+| `expired`          | `expired`, `cancelled`                                                                               |
+| `review`           | `failed`, o `awaiting_human` tras un pago verificado                                                 |
+
+Solo lectura: refleja lo que ya escribieron el webhook de pago firmado y la entrega, y nunca llama al proveedor
+de la pasarela de pagos. `domain` es el dominio del pedido solo si es un hostname simple. Desconocido, sin
+vínculo y borrado responden igual `{"status":"none","domain":null}` (sin oráculo). Sigue funcionando después de
+terminada la conversación (es una consulta a la base de datos). Widget: después de que el agente muestra el QR
+(o simplemente mientras el chat está abierto), consultar cada 10 s con el id de conversación actual; con
+`paid`/`active` mostrar la confirmación en el panel (o pasarla al agente como actualización de contexto); dejar
+de consultar con `paid`, `active`, `expired` o `review`, o tras 30 min.
+
+**Reanudación.** `POST /public/web-agent/resume` con cuerpo `{"cid":"<id de la conversación anterior>"}` (JSON
+estricto, máximo 512 bytes) → `{"status":"ok","token":"<43 caracteres>","expires_in_seconds":900}` o
+`{"status":"none"}`. Solo se emite un token si el cid está vinculado a un lead vigente con un pedido creado en
+las últimas 24 h que no esté cancelado ni vencido. Es un token de traspaso de un solo uso (motivo `web_resume`,
+15 min, solo se guarda su sha256; uno nuevo revoca el anterior no usado; como máximo 10 por lead en 24 h).
+Widget: guardar el último id de conversación en `sessionStorage`/`localStorage`; cuando el cliente vuelve a
+escribir tras cerrarse el chat, llamar a resume y, con `ok`, iniciar la nueva conversación con la variable
+dinámica `handoff_token` = token. El agente lo canjea con `resume_handoff` como cualquier traspaso
+(`source_channel: "web"`, sin mensajes, casos abiertos e ids de pedidos) y el nuevo id de conversación queda
+vinculado al mismo lead, así que el estado del pago también funciona con él. Solo `web_attention` puede
+canjearlo; ningún agente puede emitirlo (`create_handoff_link` no acepta `web_resume`).
+
+**Límites de frecuencia.** Por IP del cliente: `PUBLIC_PAYMENT_STATUS_RATE_LIMIT_PER_MINUTE` (60 por defecto)
+para cada ruta (cubetas separadas), más un freno fijo de fallos de 20 por minuto por IP para consultas de un cid
+que no está vinculado a un lead vigente (incluidos cids inválidos), para que nadie pueda enumerar adivinando; por
+encima de cualquiera → `429`. Misma regla `TRUST_PROXY` que la ruta de estado. Errores:
+`400 {"error":"invalid_cid"}` / `invalid_body`, `403` origen ajeno, `405` otros métodos, `413` cuerpo demasiado
+grande.
+
+## Duración de la sesión (ajustes del agente en ElevenLabs)
+
+La plataforma no puede terminar una sesión en curso de ElevenLabs; la gobiernan estos ajustes del agente en
+ElevenLabs, que deben coincidir con los límites de abajo:
+
+- `conversation.max_duration_seconds`: tope del servidor para cualquier sesión, texto **y** voz (hoy 480 s).
+  Subirlo si los chats de texto deben durar hasta `CHAT_MAX_SESSION_SECONDS`.
+- `turn.silence_end_call_timeout`: termina una llamada de **voz** tras ese silencio (45 s,
+  `VOICE_INACTIVITY_SECONDS`).
+- El temporizador de inactividad del chat de **texto** es del lado del cliente: el widget cierra el chat tras
+  `limits.chat_inactivity_seconds` de `GET /public/web-agent/status` (`CHAT_INACTIVITY_SECONDS`, 900 s por
+  defecto).
 
 ## Webhook posterior a la llamada (uso + resumen)
 
@@ -139,7 +203,7 @@ Valores por defecto aprobados (variables de entorno, consulta `.env.example`):
 | Avisar a quien llama a los                     | 7 min                                                    | `VOICE_WARN_AT_SECONDS=420`       |
 | Duración máxima de una sesión de chat          | 20 min                                                   | `CHAT_MAX_SESSION_SECONDS=1200`   |
 | Cerrar la voz por inactividad                  | 45 s                                                     | `VOICE_INACTIVITY_SECONDS=45`     |
-| Cerrar el chat por inactividad                 | 5 min                                                    | `CHAT_INACTIVITY_SECONDS=300`     |
+| Cerrar el chat por inactividad                 | 15 min                                                   | `CHAT_INACTIVITY_SECONDS=900`     |
 | Llamadas de voz por persona (navegador) al día | 3                                                        | `VOICE_CALLS_PER_SUBJECT_PER_DAY` |
 | Minutos de voz mensuales                       | se define en cada despliegue (`<monthly-voice-minutes>`) | `VOICE_MONTHLY_CAP_MINUTES`       |
 | Interruptor manual (voz apagada, chat activo)  | apagado                                                  | `VOICE_FORCE_OFF`                 |

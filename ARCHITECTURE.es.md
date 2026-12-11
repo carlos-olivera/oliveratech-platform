@@ -30,7 +30,8 @@ src/
     pricing/price-table.ts   esquema de la tabla de precios + computePrice()
     send-policy.ts           bandas de salida: auto / draft_for_approval / never
     whatsapp.ts              ventana de servicio de 24 h, clasificación de entrantes, orden de estados
-    web-agent.ts             tokens de traspaso, disponibilidad de voz bajo el tope mensual, alarmas de canal
+    web-agent.ts             tokens de traspaso, disponibilidad de voz bajo el tope mensual, alarmas de canal,
+                             mapeo del estado público del pago (solo status + dominio), límites de reanudación web
     accounts.ts              clientes, contactos, suscripciones (nunca se renuevan solas), plazos en meses de
                              La Paz, hitos de recordatorio, helpers de hash de OTP/sesión/CSRF
     time.ts                  visualización en America/La_Paz, días/meses calendario, horario laboral (voz)
@@ -77,7 +78,8 @@ src/
                    executor.ts (authz → rate limit → validación → handler → auditoría), auth.ts, rate-limit.ts
   http/            servidor node:http: POST /mcp, POST <WEBHOOK_PATH>, GET+POST <WHATSAPP_WEBHOOK_PATH>,
                    POST /webhooks/elevenlabs/post-call, POST /webhooks/email/resend (Resend Inbound),
-                   GET /public/web-agent/status, POST /public/analytics/event (relay de la landing,
+                   GET /public/web-agent/status, GET /public/web-agent/payment-status,
+                   POST /public/web-agent/resume, POST /public/analytics/event (relay de la landing,
                    analytics-relay.ts), GET /healthz,
                    /cuenta/* (portal "Mi cuenta", renderizado en el servidor, portal.ts + portal-views.ts;
                    GET / en el host del portal redirige a /cuenta),
@@ -91,10 +93,10 @@ src/
   observability/   logger JSON con redacción obligatoria
   app.ts           raíz de composición (conecta adaptadores a puertos según la configuración)
   main.ts          punto de entrada HTTP
-migrations/        SQL de solo anexado, 001_init … 012_workspace_setups (WhatsApp, analítica, traspaso/voz, cuentas de
+migrations/        SQL de solo anexado, 001_init … 013_web_resume (WhatsApp, analítica, traspaso/voz, cuentas de
                    clientes, identidad de facturación, facturación SIAT, control de saldo del proveedor reseller, topes/tipo de
                    cambio del proveedor reseller, avisos de pedido, contactos de la compra, configuración del administrador
-                   de Workspace), checksums.json
+                   de Workspace, motivo de traspaso de reanudación web), checksums.json
 ```
 
 Las dependencias apuntan hacia adentro: `domain` no importa nada fuera de sí mismo; `application` depende de
@@ -402,7 +404,13 @@ una vez (`resume_handoff`, actualización condicional atómica) y obtiene el con
 fila de uso por conversación (sin transcripción, sin audio); una conversación vinculada a un lead (mediante el
 `X-Correlation-Id` del agente) recibe el resumen redactado como nota del CRM. La disponibilidad de voz bajo el
 tope mensual es una regla pura del dominio que se expone al widget mediante `GET /public/web-agent/status`;
-`get_channel_usage` informa el uso y las alarmas. Detalles:
+`get_channel_usage` informa el uso y las alarmas. Motivos de traspaso: los de WhatsApp (`quote`, `purchase`,
+`long_support`, `voice_note`, `other`), `account` (emitido desde "Mi cuenta") y `web_resume` (emitido por código
+para el mismo navegador, nunca por un agente). Aviso de pago para el widget de pregunta/respuesta:
+`GET /public/web-agent/payment-status?cid=<id de conversación>` devuelve solo `{status, domain}` del pedido
+reciente del lead vinculado (solo lectura, nunca llama al proveedor), y `POST /public/web-agent/resume` emite un
+token `web_resume` de 15 minutos que el widget pasa como `handoff_token` cuando se reabre un chat cerrado.
+Detalles:
 [docs/channels/elevenlabs.es.md](docs/channels/elevenlabs.es.md).
 
 ### Cuentas de clientes ("Mi cuenta")
