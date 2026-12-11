@@ -40,6 +40,8 @@ const CONTACT_PHONE_TYPED = '7000-0000';
 const CONTACT_PHONE = '+59170000000';
 const TEMPLATE = 'service_activated';
 const PAY_THEN_TELL = 'Cuando pagues, escríbeme "ya pagué" y te confirmo.';
+const PAY_THEN_TELL_WEB =
+  'Cuando pagues, te confirmo aquí mismo. Si no ves la confirmación en unos minutos, escríbeme "ya pagué".';
 
 type Result = { ok: boolean; data?: any; error?: any };
 
@@ -245,6 +247,7 @@ describe('payment pipeline end to end (web agent, incident 2026-12-11)', () => {
     expect(issued.ok).toBe(true);
     expect(issued.data.status).toBe('charge_issued');
     expect(issued.data.next_step).toContain(`«${PAY_THEN_TELL}»`);
+    expect(issued.data.next_step).toContain(`«${PAY_THEN_TELL_WEB}»`);
     expect(issued.data.next_step).toMatch(/get_order_status/);
     // The invoice was left blank: the QR step never says the invoice is e-mailed.
     expect(issued.data.next_step).not.toMatch(/invoice \(factura\) is e-mailed/);

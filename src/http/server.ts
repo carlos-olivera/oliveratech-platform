@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { WEB_SID_RE } from '../application/web-conversation-service.js';
+import { WEB_CID_RE } from '../domain/web-agent.js';
 import type { Services } from '../application/services.js';
 import { RateLimiter } from '../domain/rate-limit.js';
 import { RcAdminError } from '../domain/rc-limits.js';
@@ -26,6 +27,12 @@ export interface HttpOptions {
     allowedOrigins: readonly string[];
     originPattern: RegExp | null;
     ratePerMinute: number;
+    /**
+     * Per-IP limit of the payment-status and resume routes (PUBLIC_PAYMENT_STATUS_RATE_LIMIT_PER_MINUTE,
+     * default 60); each route has its own bucket. Lookups of an unknown cid also take from a tighter
+     * per-IP failure brake (PUBLIC_CID_MISSES_PER_MINUTE).
+     */
+    paymentStatusRatePerMinute?: number;
     /** Take the client IP from the last X-Forwarded-For entry (set by our trusted proxy). */
     trustProxy: boolean;
   } | null;
@@ -87,6 +94,13 @@ export function bearerMatches(header: string | undefined, token: string): boolea
 
 export const ELEVENLABS_WEBHOOK_ROUTE = '/webhooks/elevenlabs/post-call';
 export const PUBLIC_STATUS_ROUTE = '/public/web-agent/status';
+export const PUBLIC_PAYMENT_STATUS_ROUTE = '/public/web-agent/payment-status';
+export const PUBLIC_RESUME_ROUTE = '/public/web-agent/resume';
+export const DEFAULT_PAYMENT_STATUS_RATE_PER_MINUTE = 60;
+/** Per-IP brake on lookups of a cid that is not linked to a live lead (against enumeration). */
+export const PUBLIC_CID_MISSES_PER_MINUTE = 20;
+const PUBLIC_RESUME_MAX_BODY_BYTES = 512;
+const resumeBody = z.strictObject({ cid: z.string().max(64) });
 export const ANALYTICS_RELAY_ROUTE = '/public/analytics/event';
 export const EMAIL_INBOUND_WEBHOOK_ROUTE = '/webhooks/email/resend';
 
@@ -150,7 +164,7 @@ export function clientIpOf(req: IncomingMessage, trustProxy: boolean): string {
   return req.socket.remoteAddress ?? 'unknown';
 }
 
-const CORRELATION_RE = /^[A-Za-z0-9_-]{8,64}$/;
+const CORRELATION_RE = WEB_CID_RE;
 
 export function createHttpServer(deps: {
   services: Services;
@@ -162,6 +176,13 @@ export function createHttpServer(deps: {
   const { services, executor, authenticator, logger, options } = deps;
   const statusLimiter = options.publicStatus
     ? new RateLimiter(options.publicStatus.ratePerMinute, services.ctx.clock)
+    : null;
+  const paymentRate =
+    options.publicStatus?.paymentStatusRatePerMinute ?? DEFAULT_PAYMENT_STATUS_RATE_PER_MINUTE;
+  const paymentStatusLimiter = options.publicStatus ? new RateLimiter(paymentRate, services.ctx.clock) : null;
+  const resumeLimiter = options.publicStatus ? new RateLimiter(paymentRate, services.ctx.clock) : null;
+  const cidMissLimiter = options.publicStatus
+    ? new RateLimiter(PUBLIC_CID_MISSES_PER_MINUTE, services.ctx.clock)
     : null;
   const rcReleaseCfg = options.rcRelease && services.rcRelease ? options.rcRelease : null;
   const rcReleaseLimiter = rcReleaseCfg
@@ -323,32 +344,101 @@ export function createHttpServer(deps: {
     return clientIpOf(req, options.publicStatus?.trustProxy ?? false);
   }
 
-  async function handlePublicStatus(req: IncomingMessage, res: ServerResponse, url: URL) {
+  /**
+   * Origin allow-list and CORS preamble shared by the public widget routes. Returns the CORS headers to
+   * add, or null when the response was already sent (403 for a foreign origin, 204 for a preflight).
+   */
+  function publicCors(
+    req: IncomingMessage,
+    res: ServerResponse,
+    methods: string,
+  ): Record<string, string> | null {
     const cfg = options.publicStatus;
-    if (!cfg || !statusLimiter) return json(res, 404, { error: 'not_found' });
+    if (!cfg) return null;
     const origin = typeof req.headers.origin === 'string' ? req.headers.origin : null;
     const allowed =
       origin !== null && (cfg.allowedOrigins.includes(origin) || (cfg.originPattern?.test(origin) ?? false));
-    if (origin !== null && !allowed) return json(res, 403, { error: 'forbidden' }, { vary: 'Origin' });
+    if (origin !== null && !allowed) {
+      json(res, 403, { error: 'forbidden' }, { vary: 'Origin' });
+      return null;
+    }
     const cors: Record<string, string> = allowed
       ? { 'access-control-allow-origin': origin as string, vary: 'Origin' }
       : { vary: 'Origin' };
     if (req.method === 'OPTIONS') {
       res.writeHead(204, {
         ...cors,
-        'access-control-allow-methods': 'GET, OPTIONS',
+        'access-control-allow-methods': methods,
+        ...(methods.includes('POST') ? { 'access-control-allow-headers': 'content-type' } : {}),
         'access-control-max-age': '600',
         'cache-control': 'no-store',
       });
       res.end();
-      return;
+      return null;
     }
+    return cors;
+  }
+
+  async function handlePublicStatus(req: IncomingMessage, res: ServerResponse, url: URL) {
+    if (!options.publicStatus || !statusLimiter) return json(res, 404, { error: 'not_found' });
+    const cors = publicCors(req, res, 'GET, OPTIONS');
+    if (!cors) return;
     if (req.method !== 'GET')
       return json(res, 405, { error: 'method_not_allowed' }, { ...cors, allow: 'GET, OPTIONS' });
     if (!statusLimiter.take(clientIp(req))) return json(res, 429, { error: 'rate_limited' }, cors);
     const sid = url.searchParams.get('sid');
     if (!sid || !WEB_SID_RE.test(sid)) return json(res, 400, { error: 'invalid_sid' }, cors);
     json(res, 200, await services.webConversations.status(sid), cors);
+  }
+
+  /** GET ?cid=<ElevenLabs conversation id>: status + domain of the recent purchase only (no oracle). */
+  async function handlePublicPaymentStatus(req: IncomingMessage, res: ServerResponse, url: URL) {
+    if (!options.publicStatus || !paymentStatusLimiter || !cidMissLimiter)
+      return json(res, 404, { error: 'not_found' });
+    const cors = publicCors(req, res, 'GET, OPTIONS');
+    if (!cors) return;
+    if (req.method !== 'GET')
+      return json(res, 405, { error: 'method_not_allowed' }, { ...cors, allow: 'GET, OPTIONS' });
+    const ip = clientIp(req);
+    if (!paymentStatusLimiter.take(ip) || !cidMissLimiter.peek(ip))
+      return json(res, 429, { error: 'rate_limited' }, cors);
+    const cid = url.searchParams.get('cid');
+    if (!cid || !WEB_CID_RE.test(cid)) {
+      cidMissLimiter.take(ip);
+      return json(res, 400, { error: 'invalid_cid' }, cors);
+    }
+    const r = await services.webConversations.paymentStatus(cid);
+    if (!r.known) cidMissLimiter.take(ip);
+    json(res, 200, r.view, cors);
+  }
+
+  /** POST {"cid"}: single-use handoff token for a recent purchase of the same browser, else {status:'none'}. */
+  async function handlePublicResume(req: IncomingMessage, res: ServerResponse) {
+    if (!options.publicStatus || !resumeLimiter || !cidMissLimiter)
+      return json(res, 404, { error: 'not_found' });
+    const cors = publicCors(req, res, 'POST, OPTIONS');
+    if (!cors) return;
+    if (req.method !== 'POST')
+      return json(res, 405, { error: 'method_not_allowed' }, { ...cors, allow: 'POST, OPTIONS' });
+    const ip = clientIp(req);
+    if (!resumeLimiter.take(ip) || !cidMissLimiter.peek(ip))
+      return json(res, 429, { error: 'rate_limited' }, cors);
+    let cid: string;
+    try {
+      const raw = (await readRawBody(req, PUBLIC_RESUME_MAX_BODY_BYTES)).toString('utf8');
+      cid = resumeBody.parse(JSON.parse(raw)).cid;
+    } catch (e) {
+      if (e instanceof BodyTooLarge) return json(res, 413, { error: 'payload_too_large' }, cors);
+      cidMissLimiter.take(ip);
+      return json(res, 400, { error: 'invalid_body' }, cors);
+    }
+    if (!WEB_CID_RE.test(cid)) {
+      cidMissLimiter.take(ip);
+      return json(res, 400, { error: 'invalid_cid' }, cors);
+    }
+    const r = await services.handoffs.createWebResumeLink(cid);
+    if (r.status !== 'ok') cidMissLimiter.take(ip);
+    json(res, 200, r, cors);
   }
 
   async function handleRcRelease(req: IncomingMessage, res: ServerResponse) {
@@ -461,6 +551,9 @@ export function createHttpServer(deps: {
       if (options.whatsapp && route === options.whatsapp.path) return handleWhatsApp(req, res, url);
       if (options.elevenlabs && route === ELEVENLABS_WEBHOOK_ROUTE) return handleElevenLabs(req, res);
       if (options.publicStatus && route === PUBLIC_STATUS_ROUTE) return handlePublicStatus(req, res, url);
+      if (options.publicStatus && route === PUBLIC_PAYMENT_STATUS_ROUTE)
+        return handlePublicPaymentStatus(req, res, url);
+      if (options.publicStatus && route === PUBLIC_RESUME_ROUTE) return handlePublicResume(req, res);
       if (options.emailInbound && route === EMAIL_INBOUND_WEBHOOK_ROUTE) return handleEmailInbound(req, res);
       if (options.analyticsRelay && route === ANALYTICS_RELAY_ROUTE)
         return options.analyticsRelay.handle(req, res);

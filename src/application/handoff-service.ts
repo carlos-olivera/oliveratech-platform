@@ -8,6 +8,10 @@ import {
   HANDOFF_TOKEN_RE,
   handoffOpenBucket,
   hashHandoffToken,
+  WEB_CID_RE,
+  WEB_RECENT_ORDER_MS,
+  WEB_RESUME_MAX_PER_LEAD_PER_DAY,
+  WEB_RESUME_TTL_MINUTES,
 } from '../domain/web-agent.js';
 import { redactString } from '../observability/logger.js';
 import { customerAgentContext } from './account-views.js';
@@ -19,13 +23,18 @@ export const HANDOFF_SUMMARY_MESSAGES = 10;
 export const HANDOFF_SUMMARY_TEXT_MAX = 300;
 /** Roles whose MCP calls (with an X-Correlation-Id) link a web conversation to a lead. */
 export const WEB_LINK_ROLES: readonly AgentRole[] = ['web_attention', 'attention'];
-const CORRELATION_RE = /^[A-Za-z0-9_-]{8,64}$/;
+const CORRELATION_RE = WEB_CID_RE;
 /** The per-agent failure brake is this many times looser than the per-conversation one. */
 export const AGENT_FAILURE_FACTOR = 30;
 /** Upper bound on what resume_handoff accepts as input; the format itself is checked by the service. */
 export const HANDOFF_TOKEN_INPUT_MAX = 200;
 /** Customer-scoped links ("Mi cuenta" → web agent) per customer per rolling 24 h. */
 export const ACCOUNT_HANDOFF_MAX_PER_DAY = 10;
+/** `created_by` of web resume links (minted by code from the public endpoint, never by an agent). */
+export const WEB_RESUME_ACTOR = 'system:web-resume';
+
+export type WebResumeResult =
+  { status: 'none' } | { status: 'ok'; token: string; expires_in_seconds: number };
 
 /** 32 random bytes, base64url (43 chars). Never stored, logged, audited or sent to analytics. */
 export function generateHandoffToken(): string {
@@ -163,6 +172,58 @@ export class HandoffService {
     return { handoffId: link.id, url: `${settings.publicWebBaseUrl}/?h=${token}`, expiresAt: link.expiresAt };
   }
 
+  /**
+   * Web resume (POST /public/web-agent/resume): the website asks for a single-use token for a conversation id
+   * of the same browser whose chat closed. Minted only when the cid is linked to a live lead with an order
+   * created in the last 24 h that is not cancelled/expired; the website passes it as `handoff_token` and the
+   * web agent redeems it with resume_handoff. Anything else (unknown cid, erased lead, no such order, daily
+   * limit reached) is the same `{status:'none'}`. The token is returned once and never stored or logged.
+   */
+  async createWebResumeLink(cid: string): Promise<WebResumeResult> {
+    if (!WEB_CID_RE.test(cid)) return { status: 'none' };
+    const { clock, ids } = this.ctx;
+    const token = generateHandoffToken();
+    const now = clock.now();
+    const link = await this.ctx.tx.run(async (tx) => {
+      const prior = await tx.webConversations.getLink(cid);
+      if (!prior) return null;
+      // Locked: serializes count → revoke → insert for the lead, and orders us with erasure.
+      const lead = await tx.leads.lockForUpdate(prior.leadId);
+      if (!lead || lead.erasedAt) return null;
+      const since = now.getTime() - WEB_RECENT_ORDER_MS;
+      const resumable = (await tx.orders.listForLead(lead.id)).some(
+        (o) => o.createdAt.getTime() > since && o.state !== 'cancelled' && o.state !== 'expired',
+      );
+      if (!resumable) return null;
+      const recent = await tx.handoffs.countCreatedForLeadSince(
+        lead.id,
+        'web_resume',
+        new Date(now.getTime() - DAY_MS),
+      );
+      if (recent >= WEB_RESUME_MAX_PER_LEAD_PER_DAY) return null;
+      await tx.handoffs.revokeOpenForLead(lead.id, 'web_resume', now);
+      const h: HandoffLink = {
+        id: ids.next('hof'),
+        tokenHash: hashHandoffToken(token),
+        leadId: lead.id,
+        threadId: null,
+        customerId: null,
+        reason: 'web_resume',
+        createdBy: WEB_RESUME_ACTOR,
+        createdAt: now,
+        expiresAt: new Date(now.getTime() + WEB_RESUME_TTL_MINUTES * 60_000),
+        consumedAt: null,
+        consumedBy: null,
+        revokedAt: null,
+      };
+      await tx.handoffs.insert(h);
+      return h;
+    });
+    if (!link) return { status: 'none' };
+    this.ctx.logger.info('web resume link issued', { handoffId: link.id, leadId: link.leadId });
+    return { status: 'ok', token, expires_in_seconds: WEB_RESUME_TTL_MINUTES * 60 };
+  }
+
   async resume(input: { token: string; identity: AgentIdentity; clientCorrelationId: string | null }) {
     const { repos, clock } = this.ctx;
     const agentId = input.identity.agentId;
@@ -213,6 +274,34 @@ export class HandoffService {
         expires_at: link.expiresAt.toISOString(),
         customer_scope_bound: bound,
         customer: await customerAgentContext(repos, customer, now),
+        summary: {
+          messages: [],
+          open_cases: (await repos.cases.listOpenForLead(lead.id)).map((c) => ({
+            case_id: c.id,
+            category: c.category,
+            status: c.status,
+          })),
+          order_ids: (await repos.orders.listForLead(lead.id)).map((o) => o.id),
+        },
+      };
+    }
+    if (link.reason === 'web_resume') {
+      // Same browser, chat closed: continues the lead's recent purchase. Web agent only; no thread messages.
+      if (input.identity.role !== 'web_attention') throw fail();
+      await this.linkConversation(input.identity, input.clientCorrelationId, lead.id, link.id);
+      analyticsOf(this.ctx).emit('handoff_link_opened', lead.id, {
+        reason: link.reason,
+        minutes_since_sent: handoffOpenBucket((now.getTime() - link.createdAt.getTime()) / 60_000),
+      });
+      this.ctx.logger.info('web resume link redeemed', { handoffId: link.id, leadId: lead.id });
+      return {
+        status: 'ok' as const,
+        lead_id: lead.id,
+        display_name: lead.displayName,
+        locale: lead.locale,
+        source_channel: 'web' as const,
+        handoff_reason: link.reason,
+        expires_at: link.expiresAt.toISOString(),
         summary: {
           messages: [],
           open_cases: (await repos.cases.listOpenForLead(lead.id)).map((c) => ({

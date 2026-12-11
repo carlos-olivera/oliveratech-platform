@@ -7,6 +7,7 @@ import type {
   Consent,
   FollowUp,
   HandoffLink,
+  HandoffReason,
   Interaction,
   Lead,
   LedgerEntry,
@@ -350,6 +351,10 @@ export interface HandoffRepo {
   countCreatedForCustomerSince(customerId: string, since: Date): Promise<number>;
   /** Revokes every unconsumed, unrevoked customer-scoped link of the customer; returns how many. */
   revokeOpenForCustomer(customerId: string, at: Date): Promise<number>;
+  /** Links of the lead with this reason created strictly after `since` (web-resume rate limit). */
+  countCreatedForLeadSince(leadId: string, reason: HandoffReason, since: Date): Promise<number>;
+  /** Revokes every unconsumed, unrevoked link of the lead with this reason; returns how many. */
+  revokeOpenForLead(leadId: string, reason: HandoffReason, at: Date): Promise<number>;
   /**
    * Atomic single use: marks the link consumed only if it is unconsumed, unrevoked and not expired at
    * `at` (Postgres: one conditional UPDATE … RETURNING). Null for anything else — callers must not

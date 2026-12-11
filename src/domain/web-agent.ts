@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import type { OrderState } from './order/state-machine.js';
 import { BUSINESS_HOURS, isBoliviaBusinessHours } from './time.js';
 
 /**
@@ -31,6 +32,89 @@ export function handoffOpenBucket(minutes: number): HandoffOpenBucket {
   return 'gt_24h';
 }
 
+// ---------------------------------------------------------------- public payment status / web resume
+
+/** ElevenLabs conversation id as sent in X-Correlation-Id and accepted by the public cid endpoints. */
+export const WEB_CID_RE = /^[A-Za-z0-9_-]{8,64}$/;
+/** Orders considered by the public payment status and the web resume token (rolling window). */
+export const WEB_RECENT_ORDER_MS = 24 * 3_600_000;
+/** Web resume tokens: lifetime and links per lead per rolling 24 h. */
+export const WEB_RESUME_TTL_MINUTES = 15;
+export const WEB_RESUME_MAX_PER_LEAD_PER_DAY = 10;
+
+export const PUBLIC_PAYMENT_STATUSES = [
+  'none',
+  'awaiting_payment',
+  'paid',
+  'active',
+  'expired',
+  'review',
+] as const;
+export type PublicPaymentStatus = (typeof PUBLIC_PAYMENT_STATUSES)[number];
+
+/** The whole public payment-status body: nothing else (no ids, amounts, names or e-mails) ever. */
+export interface PublicPaymentStatusView {
+  status: PublicPaymentStatus;
+  domain: string | null;
+}
+export const NO_PAYMENT_STATUS: PublicPaymentStatusView = { status: 'none', domain: null };
+
+/** States in which a charge was issued at some point (an order in them is a purchase in progress or done). */
+const POST_CHARGE_STATES: readonly OrderState[] = [
+  'charge_issued',
+  'paid',
+  'data_confirmed',
+  'awaiting_balance',
+  'provisioning',
+  'active',
+  'failed',
+  'awaiting_human',
+  'expired',
+  'cancelled',
+];
+export function isPostChargeState(state: OrderState): boolean {
+  return POST_CHARGE_STATES.includes(state);
+}
+
+/**
+ * Public status of an order for the website widget. `awaiting_human` depends on whether code verified a
+ * payment (`paid`: under review) or a QR is still open (`openQr`: the customer may still pay).
+ */
+export function publicPaymentStatus(
+  state: OrderState,
+  held: { paid: boolean; openQr: boolean } = { paid: false, openQr: false },
+): PublicPaymentStatus {
+  switch (state) {
+    case 'charge_issued':
+      return 'awaiting_payment';
+    case 'paid':
+    case 'data_confirmed':
+    case 'awaiting_balance':
+    case 'provisioning':
+      return 'paid';
+    case 'active':
+      return 'active';
+    case 'expired':
+    case 'cancelled':
+      return 'expired';
+    case 'failed':
+      return 'review';
+    case 'awaiting_human':
+      return held.paid ? 'review' : held.openQr ? 'awaiting_payment' : 'none';
+    default:
+      return 'none';
+  }
+}
+
+/** Strict hostname (labels of letters, digits and inner hyphens; alphabetic TLD), ≤ 253 chars. */
+const PUBLIC_DOMAIN_RE = /^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
+
+/** The order's domain fact when it is a plain hostname, else null (never free text). */
+export function publicDomainOf(facts: Record<string, unknown>): string | null {
+  const d = facts.domain;
+  return typeof d === 'string' && PUBLIC_DOMAIN_RE.test(d) ? d : null;
+}
+
 // ---------------------------------------------------------------- voice limits
 
 export interface VoiceLimits {
@@ -50,7 +134,7 @@ export const DEFAULT_VOICE_LIMITS: VoiceLimits = {
   warnAtSeconds: 420,
   chatMaxSessionSeconds: 1200,
   voiceInactivitySeconds: 45,
-  chatInactivitySeconds: 300,
+  chatInactivitySeconds: 900,
   callsPerSubjectPerDay: 3,
   forceOff: false,
 };

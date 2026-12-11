@@ -2183,6 +2183,21 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
         );
         return r.rowCount ?? 0;
       },
+      async countCreatedForLeadSince(leadId, reason, since) {
+        const r = await q(
+          'SELECT COUNT(*) AS n FROM handoff_links WHERE lead_id = $1 AND reason = $2 AND created_at > $3',
+          [leadId, reason, since],
+        );
+        return num(r.rows[0]?.n ?? 0);
+      },
+      async revokeOpenForLead(leadId, reason, at) {
+        const r = await q(
+          `UPDATE handoff_links SET revoked_at = $3
+           WHERE lead_id = $1 AND reason = $2 AND consumed_at IS NULL AND revoked_at IS NULL`,
+          [leadId, reason, at],
+        );
+        return r.rowCount ?? 0;
+      },
       // One conditional UPDATE: concurrent consumers race on the row lock and only one sees it unconsumed.
       consume: (tokenHash, agentId, at) =>
         one(
