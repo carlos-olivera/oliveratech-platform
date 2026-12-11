@@ -13,7 +13,7 @@ de conocimiento son compartidos por todos los tipos de producto.
 | `type`, `title`                           | Id del tipo de producto (`[a-z0-9-]`, usado en las herramientas como `product_type`) y título visible                                                                                                                                                                  |
 | `skus`                                    | `SkuDefinition[]`: `sku`, `title`, `pricingUnit` (`per_unit_month` = precio × cantidad × meses, `per_unit` = precio × cantidad), `termsMonths` opcional (plazos permitidos; cualquier otro plazo → `term_not_supported`), `minQuantity`, `maxQuantity`                 |
 | `factsSchema`                             | Esquema zod estricto de los datos que aporta el cliente (escalares planos). El texto del cliente es un dato: valídalo y normalízalo aquí.                                                                                                                              |
-| `lifecycle`                               | `supports` (`new`, `renewal`), `cancellation: 'case_only'` (nunca automatizada), `notes`                                                                                                                                                                               |
+| `lifecycle`                               | `supports` (`new`, `renewal`), `cancellation: 'case_only'` (nunca automatizada), `manualRenewal` opcional (las renovaciones pagadas quedan retenidas para una persona, nunca se aprovisionan), `notes`                                                                 |
 | `checkEligibility(facts)`                 | El código decide la elegibilidad antes de cualquier cotización: `{ eligible, reasons[], requiresHuman? }`. `requiresHuman` retiene el pedido en `awaiting_human` con una tarea `cap_review`. Los motivos son códigos estables sin PII.                                 |
 | `confirmationFields`                      | Campos que el cliente debe confirmar dos veces (declarados + leídos de vuelta) antes del aprovisionamiento: `name`, `description`, `schema`, `normalize` opcional, `mustMatchFact` opcional (el valor confirmado debe ser igual a ese dato usado para la elegibilidad) |
 | `validateConfirmation?(confirmed, facts)` | Verificaciones entre campos; devuelve códigos de motivo                                                                                                                                                                                                                |
@@ -42,6 +42,15 @@ de conocimiento son compartidos por todos los tipos de producto.
    que un producto tenga un precio distinto para una renovación o un traspaso que para una venta nueva.
    `get_prices` acepta un `operation` opcional (por defecto `new`) y `create_quote` usa el `operation` de la
    cotización.
+   Una entrada también puede llevar un `termMonths` opcional (entero positivo). Para un plazo pedido T, gana una
+   entrada con `termMonths === T` (primero la específica de la operación, luego la genérica); las entradas **sin**
+   `termMonths` se aplican solo al plazo por defecto del SKU (el primer elemento de `termsMonths`; los SKU sin
+   plazos no cambian). Un plazo que no es el por defecto solo se puede cotizar con su propia entrada
+   (`price_not_configured` si no) — nunca se cotiza con el precio de otro plazo. El precio unitario sigue siendo
+   por usuario-mes; unidades facturables = cantidad × plazo. Sin `term_months`, `get_prices` devuelve un ítem por
+   (SKU, plazo ofrecido), etiquetado con `term_months` / `term_label`; un plazo no por defecto sin entrada propia
+   no se lista. `load-prices` valida el esquema (rechaza entradas duplicadas por plazo) y advierte sobre entradas
+   de plazos que hoy no se ofrecen.
 4. **Publica las políticas requeridas** en la KB para cada clave de `requiredPolicyKeys` (`kind: policy`, con el
    `policy_key` correspondiente y, opcionalmente, `product_type`). Si falta alguna política requerida,
    `create_quote` **falla cerrado** con `policy_not_available`.
@@ -65,8 +74,10 @@ tabla de precios.
 ### `workspace` (licencias de suite de productividad, reventa)
 
 - SKUs `ws-starter`, `ws-standard`, `ws-plus` (licencia Business Plus), `ws-enterprise` (licencia Enterprise
-  Plus); `per_unit_month`, plazo de 12 meses únicamente (`termsMonths: [12]`; cualquier otro plazo →
-  `term_not_supported`), cantidad 1–300; soporta `new` y `renewal`. Un SKU sin entrada de precio en la tabla
+  Plus); `per_unit_month`, plazo de 12 meses (`termsMonths: [12]`; cualquier otro plazo → `term_not_supported`),
+  cantidad 1–300; soporta `new` y `renewal` (`manualRenewal: true`: una renovación pagada queda retenida para una
+  persona, ver abajo). Con `WORKSPACE_MONTHLY_ENABLED=true` los cuatro SKU ofrecen `[12, 1]` (12 sigue siendo el
+  plazo por defecto). Un SKU sin entrada de precio en la tabla
   activa aparece en `get_prices` como no disponible y no se puede cotizar (`price_not_configured`).
 - Datos: `{ domain }` (normalizado en minúsculas, sin punto final, hostname validado).
 - Elegibilidad mediante un puerto `DnsResolver` (NS, MX, TXT): sin registros ⇒ `domain_not_resolvable`; host
@@ -86,7 +97,38 @@ tabla de precios.
   `OT_RC_ENABLED=true`, detrás de la compuerta de saldo: ver [reseller-provider-balance.es.md](reseller-provider-balance.es.md)),
   `UnconfiguredWorkspaceWholesaler` (por defecto en los demás casos; siempre falla con
   `wholesaler_not_configured` para que los pedidos se escalen) y `FakeWholesaler` (pruebas, idempotente por
-  clave).
+  clave). La solicitud lleva la `operation` del pedido; el adaptador del proveedor reseller rechaza una renovación
+  (`renewal_requires_manual`) y un plazo ausente o inválido (`rc_term_missing`) sin llamar al proveedor.
+
+#### Plan mensual — etapa 1 (`WORKSPACE_MONTHLY_ENABLED`)
+
+Decisión del dueño: un plan prepago de **1 mes** para los cuatro SKU de workspace. La etapa 1 vende y activa
+**solo el primer mes**; cada mes siguiente lo renueva **manualmente** una persona.
+
+- **Apagado (por defecto)**: exactamente el comportamiento solo anual (`termsMonths: [12]`).
+- **Encendido**: `termsMonths: [12, 1]`. Una cotización de 1 mes requiere una entrada de precio explícita
+  `termMonths: 1` por SKU (si no, `price_not_configured`; nunca 1/12 del precio anual). `get_prices` lista
+  entonces el ítem mensual (`term_months: 1`, `term_label: monthly`) junto al anual; los agentes lo ofrecen solo
+  cuando aparece.
+- **Primer mes**: un pedido nuevo normal — la llamada de alta de pedido del proveedor reseller con `months=1`,
+  `auto-renew=false` y `NoInvoice` (el proveedor vende Workspace con plazo de 1 mes para alta y renovación). La
+  suscripción dura un mes (`addMonthsLaPaz`: 31 de enero → 28/29 de febrero).
+- **Control de saldo**: el costo mayorista usa la cifra `monthly` de la tabla de costos (por puesto); sin ella,
+  el monto de la cotización (`fallback_quote`), nunca el costo mensual del plan anual
+  ([reseller-provider-balance.es.md §2](reseller-provider-balance.es.md)).
+- **Factura**: una línea con el código mensual (`GWS-…-MO`), `Cantidad` = usuarios
+  ([siat-invoicing.es.md §4](siat-invoicing.es.md)).
+- **Renovaciones** (mensuales y anuales): nunca automáticas. Una renovación pagada pasa a `awaiting_human`
+  (`renewal_requires_manual`, una tarea `account_review`); una persona renueva en el panel del proveedor reseller y
+  ejecuta `pnpm board subscription-apply-order <orderId>` ([automatic-sale.es.md §1](automatic-sale.es.md)). Las
+  suscripciones mensuales reciben solo los recordatorios de 7 y 1 día; "Mi cuenta" las renueva por 1 mes por
+  defecto.
+- **Diferido a la etapa 2**: ciclos mensuales y un QR por ciclo, recordatorios automáticos (D-5/D-1/D0/D+3),
+  avisos de suspensión y cierre, agregar usuarios a una suscripción mensual, cambiar entre mensual y anual, y la
+  llamada automática de renovación del proveedor.
+- **Para encenderlo**: cargar una tabla de precios con entradas `termMonths: 1` (`pnpm board load-prices`),
+  opcionalmente agregar `"monthly"` a las entradas de `OT_RC_COST_TABLE_JSON`, revisar los códigos mensuales
+  (claves `<type>/<sku>@1` de `INVOICE_PRODUCT_CODES_JSON`), definir `WORKSPACE_MONTHLY_ENABLED=true` y reiniciar.
 
 ### `virtual-card` (stub)
 

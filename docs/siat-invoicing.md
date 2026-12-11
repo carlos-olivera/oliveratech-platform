@@ -219,6 +219,9 @@ INVOICE_PROVIDER_FROM>>`, tag `category=invoice_request`. The Message-ID and the
   12 months (as before), `<type>/<sku>@1` for 1 month, e.g. `{"workspace/ws-starter@1":"<CODE>"}`; any other key
   is a boot error. Legacy `<sku>-renewal` ids map to their base SKU. Any other term or an unmapped SKU →
   `needs_review`, task `no_provider_product_code`. Never guessed.
+- **Monthly plan, stage 1** ([products.md](products.md)): each paid month is its own charge and invoice — the
+  first month at payment, each manually completed renewal at its own payment — with one monthly-code line. The
+  "sin factura" rule is unchanged. Deferred to stage 2: invoicing per automatic monthly cycle.
 - `ws-plus` (`Business Plus seat`) and `ws-enterprise` (`Enterprise Plus seat`) exist in the catalogue but have no
   price entry in the example table: they stay non-quotable (`price_not_configured`) until the owner loads prices.
 - Amounts come only from the paid charge and the quote snapshot (never the current price table): `Cantidad` =
