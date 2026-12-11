@@ -7,6 +7,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+### Fixed: the agent recorded "sin factura" without asking
+
+- `confirm_provisioning_data` now returns `next_step`: ask the approved invoice question word for word in a new
+  message and wait for the answer; `set_billing_details` only with what the customer answered, never "sin factura"
+  on the agent's own initiative (seen in a simulated web purchase).
+
 ### Fixed: QR never shown when the payment gateway returns qr.payload=null (image only); retry-first on QR failures enforced by issue_charge error details; billing question copy
 
 - **Payment gateway adapter**: `POST /v1/charges` may answer `201` with `qr.payload: null` (QR delivered as an image
