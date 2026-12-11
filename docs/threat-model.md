@@ -27,7 +27,7 @@ flowchart LR
   CH -- Bearer token --> MCP[/POST /mcp/]
   PROV[Payment provider] -- signed webhook --> WH[/webhook path/]
   EL[ElevenLabs] -- HMAC post-call webhook --> ELW[/webhooks/elevenlabs/post-call/]
-  WEB[Website widget - public] --> ST[/GET /public/web-agent/status/]
+  WEB[Website widget - public] --> ST[/GET /public/web-agent/status, payment-status; POST resume/]
   BRW[Customer browser - untrusted] -- cookie + CSRF --> PORTAL[/cuenta/*/]
   PORTAL --> CORE
   CORE --> RES[Resend - sign-in codes, invoice and notice e-mails, approved reminders]
@@ -454,6 +454,31 @@ Only with `OT_RC_ENABLED=true` (details: [reseller-provider-balance.md](reseller
   WhatsApp Manager reports it APPROVED / UTILITY (read-only Graph call with the existing token, fail closed,
   nothing logged but reason codes). A crash-recovery sweep re-runs the guarded `advance` for paid orders whose
   activation step never ran; it never touches `provisioning` (possible reseller provider purchase) or held orders.
+
+### 22. Public payment status and web resume: bearer conversation id (S, I, E, D)
+
+_Two unauthenticated routes for the website widget: `GET /public/web-agent/payment-status?cid=` and
+`POST /public/web-agent/resume` (details: [channels/elevenlabs.md](channels/elevenlabs.md))._
+
+- **Bearer:** the key is the ElevenLabs conversation id, a high-entropy value known only to the customer's browser
+  and ElevenLabs (and sent by the agent as `X-Correlation-Id`). Whoever holds it learns only what the customer
+  already sees in that chat.
+- **What they reveal:** payment status returns exactly `{status, domain}` (status from code-set order states; the
+  domain only when it is a plain hostname) — no ids, amounts, names, e-mails. Resume returns a single-use handoff
+  token (reason `web_resume`, 15 min, sha256 stored only, a newer one revokes the older unused one, ≤ 10 per lead
+  per 24 h, minted only for a live lead with a non-cancelled/non-expired order of the last 24 h). Redeeming it
+  reveals what any handoff does (lead display name, locale, open cases, order ids; no messages) and only to
+  `web_attention`. No agent can mint `web_resume` (`create_handoff_link` accepts WhatsApp reasons only). The raw
+  token is never stored or logged.
+- **No oracle:** unknown cid, unlinked conversation, erased lead and no qualifying order give the same body
+  (`{status:'none', domain:null}` / `{status:'none'}`). Malformed cids get `400`.
+- **Enumeration and abuse:** strict cid format, per-IP rate limit (`PUBLIC_PAYMENT_STATUS_RATE_LIMIT_PER_MINUTE`,
+  default 60, separate buckets per route) plus a 20/min per-IP failure brake on lookups of unlinked cids (in
+  process; same `TRUST_PROXY` rule as the status route), CORS limited to the configured origins, `no-store`, 512-byte
+  strict JSON body on resume. Residual: a distributed guesser is bounded by the cid entropy, not by the brake.
+- **Integrity:** both are read-only with respect to orders and payments; they never call the payment gateway
+  provider and reflect only states written by the verified webhook and fulfilment. Resume only writes a handoff
+  row (and, on redemption, a conversation → lead link).
 
 ## Residual risks and open items
 

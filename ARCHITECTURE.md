@@ -27,7 +27,8 @@ src/
     pricing/price-table.ts   price-table schema + computePrice()
     send-policy.ts           outbound bands: auto / draft_for_approval / never
     whatsapp.ts              24 h service window, inbound classification, status ordering
-    web-agent.ts             handoff tokens, voice availability under the monthly cap, channel alarms
+    web-agent.ts             handoff tokens, voice availability under the monthly cap, channel alarms,
+                             public payment status mapping (status + domain only), web resume limits
     accounts.ts              customers, contacts, subscriptions (never auto-renew), terms in La Paz months,
                              reminder milestones, OTP/session/CSRF hashing helpers
     time.ts                  America/La_Paz display, calendar days/months, business hours (voice)
@@ -71,7 +72,8 @@ src/
                    executor.ts (authz → rate limit → validation → handler → audit), auth.ts, rate-limit.ts
   http/            node:http server: POST /mcp, POST <WEBHOOK_PATH>, GET+POST <WHATSAPP_WEBHOOK_PATH>,
                    POST /webhooks/elevenlabs/post-call, POST /webhooks/email/resend (Resend Inbound),
-                   GET /public/web-agent/status, POST /public/analytics/event (landing relay,
+                   GET /public/web-agent/status, GET /public/web-agent/payment-status,
+                   POST /public/web-agent/resume, POST /public/analytics/event (landing relay,
                    analytics-relay.ts), GET /healthz,
                    /cuenta/* ("Mi cuenta" portal, server-rendered, portal.ts + portal-views.ts; GET / on the
                    portal host redirects to /cuenta),
@@ -84,8 +86,9 @@ src/
   observability/   JSON logger with mandatory redaction
   app.ts           composition root (wires adapters to ports from config)
   main.ts          HTTP entry point
-migrations/        append-only SQL, 001_init … 009_rc_limits (WhatsApp, analytics, handoff/voice, customer
-                   accounts, billing identity, SIAT invoicing, reseller provider balance gate, reseller provider caps/FX), checksums.json
+migrations/        append-only SQL, 001_init … 011_web_resume (WhatsApp, analytics, handoff/voice, customer
+                   accounts, billing identity, SIAT invoicing, reseller provider balance gate, reseller provider caps/FX,
+                   order notices, web resume handoff reason), checksums.json
 ```
 
 Dependencies point inwards: `domain` imports nothing outside itself; `application` depends on `domain`
@@ -368,7 +371,13 @@ single-use link (`create_handoff_link`, token stored as sha256 only); the web ag
 verifies the `ElevenLabs-Signature` HMAC over the raw body and stores one usage row per conversation (no
 transcript, no audio); a conversation linked to a lead (via the agent's `X-Correlation-Id`) gets the redacted
 summary as a CRM note. Voice availability under the monthly cap is a pure domain rule exposed to the widget
-by `GET /public/web-agent/status`; `get_channel_usage` reports usage and alarms. Details:
+by `GET /public/web-agent/status`; `get_channel_usage` reports usage and alarms. Handoff reasons: the
+WhatsApp ones (`quote`, `purchase`, `long_support`, `voice_note`, `other`), `account` (minted by "Mi cuenta")
+and `web_resume` (minted by code for the same browser, never by an agent). Payment feedback for the
+request/response widget: `GET /public/web-agent/payment-status?cid=<conversation id>` returns only
+`{status, domain}` of the linked lead's recent order (read-only, never calls the provider), and
+`POST /public/web-agent/resume` mints a 15-minute `web_resume` token the widget passes as `handoff_token` when a
+closed chat is reopened. Details:
 [docs/channels/elevenlabs.md](docs/channels/elevenlabs.md).
 
 ### Customer accounts ("Mi cuenta")

@@ -28,7 +28,7 @@ flowchart LR
   CH -- Bearer token --> MCP[/POST /mcp/]
   PROV[Payment provider] -- signed webhook --> WH[/webhook path/]
   EL[ElevenLabs] -- HMAC post-call webhook --> ELW[/webhooks/elevenlabs/post-call/]
-  WEB[Website widget - public] --> ST[/GET /public/web-agent/status/]
+  WEB[Website widget - public] --> ST[/GET /public/web-agent/status, payment-status; POST resume/]
   BRW[Customer browser - untrusted] -- cookie + CSRF --> PORTAL[/cuenta/*/]
   PORTAL --> CORE
   CORE --> RES[Resend - sign-in codes, invoice and notice e-mails, approved reminders]
@@ -509,6 +509,33 @@ Solo con `OT_RC_ENABLED=true` (detalles: [reseller-provider-balance.es.md](resel
   falla cerrada, solo se registran códigos de motivo). Un barrido de recuperación ante caídas vuelve a ejecutar el
   `advance` protegido para pedidos pagados cuyo paso de activación nunca corrió; nunca toca `provisioning`
   (posible compra al proveedor reseller) ni pedidos retenidos.
+
+### 22. Estado público del pago y reanudación web: id de conversación como portador (S, I, E, D)
+
+_Dos rutas sin autenticación para el widget del sitio: `GET /public/web-agent/payment-status?cid=` y
+`POST /public/web-agent/resume` (detalles: [channels/elevenlabs.es.md](channels/elevenlabs.es.md))._
+
+- **Portador:** la clave es el id de conversación de ElevenLabs, un valor de alta entropía que solo conocen el
+  navegador del cliente y ElevenLabs (y que el agente envía como `X-Correlation-Id`). Quien lo tiene solo se entera
+  de lo que el cliente ya ve en ese chat.
+- **Qué revelan:** el estado del pago devuelve exactamente `{status, domain}` (status a partir de estados del pedido
+  fijados por código; el dominio solo si es un hostname simple) — sin ids, montos, nombres ni correos. La
+  reanudación devuelve un token de traspaso de un solo uso (motivo `web_resume`, 15 min, solo se guarda su sha256,
+  uno nuevo revoca el anterior no usado, ≤ 10 por lead en 24 h, emitido solo para un lead vigente con un pedido de
+  las últimas 24 h que no esté cancelado ni vencido). Canjearlo revela lo mismo que cualquier traspaso (nombre
+  visible del lead, idioma, casos abiertos, ids de pedidos; sin mensajes) y solo a `web_attention`. Ningún agente
+  puede emitir `web_resume` (`create_handoff_link` acepta solo motivos de WhatsApp). El token en claro nunca se
+  guarda ni se registra.
+- **Sin oráculo:** cid desconocido, conversación sin vínculo, lead borrado y sin pedido que califique dan el mismo
+  cuerpo (`{status:'none', domain:null}` / `{status:'none'}`). Los cids malformados reciben `400`.
+- **Enumeración y abuso:** formato estricto del cid, límite por IP (`PUBLIC_PAYMENT_STATUS_RATE_LIMIT_PER_MINUTE`, 60
+  por defecto, cubetas separadas por ruta) más un freno de fallos de 20/min por IP para consultas de cids sin
+  vínculo (en proceso; misma regla `TRUST_PROXY` que la ruta de estado), CORS limitado a los orígenes configurados,
+  `no-store`, cuerpo JSON estricto de 512 bytes en la reanudación. Residual: a un adivinador distribuido lo acota la
+  entropía del cid, no el freno.
+- **Integridad:** ambas son de solo lectura respecto de pedidos y pagos; nunca llaman al proveedor de la pasarela de
+  pagos y solo reflejan estados escritos por el webhook verificado y la entrega. La reanudación solo escribe una
+  fila de traspaso (y, al canjearse, un vínculo conversación → lead).
 
 ## Riesgos residuales y puntos abiertos
 
