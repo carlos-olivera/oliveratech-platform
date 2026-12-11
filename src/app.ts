@@ -254,6 +254,7 @@ export async function buildApp(config: Config, opts: { logger?: Logger } = {}): 
   const whatsapp = config.WHATSAPP_ENABLED
     ? {
         client: new GraphWhatsAppClient({
+          baseUrl: config.WHATSAPP_GRAPH_BASE_URL,
           accessToken: config.WHATSAPP_ACCESS_TOKEN as string,
           phoneNumberId: config.WHATSAPP_PHONE_NUMBER_ID as string,
           graphVersion: config.WHATSAPP_GRAPH_VERSION,
@@ -274,6 +275,7 @@ export async function buildApp(config: Config, opts: { logger?: Logger } = {}): 
         // Approval gate of code-sent templates (read-only Graph call, cached 10 min); only when one is configured.
         templateStatus: config.LICENSE_ACTIVE_WA_TEMPLATE
           ? new GraphWhatsAppTemplateStatusReader({
+              baseUrl: config.WHATSAPP_GRAPH_BASE_URL,
               accessToken: config.WHATSAPP_ACCESS_TOKEN as string,
               wabaId: config.WHATSAPP_WABA_ID as string,
               graphVersion: config.WHATSAPP_GRAPH_VERSION,
@@ -340,6 +342,7 @@ export async function buildApp(config: Config, opts: { logger?: Logger } = {}): 
           apiKey: config.RESEND_API_KEY,
           authFrom: config.AUTH_EMAIL_FROM,
           noticesFrom: config.NOTICES_EMAIL_FROM ?? config.AUTH_EMAIL_FROM,
+          baseUrl: config.RESEND_API_BASE_URL.replace(/\/+$/, ''),
           logger,
         })
       : new UnconfiguredEmailSender();

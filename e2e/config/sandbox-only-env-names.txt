@@ -1,0 +1,16 @@
+# Variables the sandbox adds to the platform process on top of the production names. Anything else is drift.
+# name | reason
+PORT | injected by the hosting platform in production (not part of the service variables)
+OT_RC_API_BASE_URL | production uses the code default (the real reseller provider host); the sandbox points it at the simulator
+WHATSAPP_GRAPH_BASE_URL | P1: production uses the code default (the real Graph host)
+RESEND_API_BASE_URL | P2: production uses the code default (the real Resend host)
+RESEND_DOWNLOAD_HOST_SUFFIXES | inbound attachments are downloaded from the simulator instead of the Resend download hosts
+OT_RC_ADMIN_SETUP_ENABLED | owner decision D2 (automatic reseller admin setup); feature flag of the pending feature, ignored by main
+WHATSAPP_REQUIRE_CONTACT_EMAIL | owner decision D1, set only in the flag-ON phase (name to be replaced by the real flag once it exists)
+NODE_OPTIONS | loads the in-process egress guard
+NODE_EXTRA_CA_CERTS | trusts the per-run sandbox CA
+OT_E2E_SANDBOX | guard: must be 1 or the guard exits
+OT_E2E_SERVICE | guard: service label in violation records
+OT_E2E_GUARD_MODE | guard: per-service mode (app, sims, ops)
+OT_E2E_ALLOWED_HOSTS | guard: host allow list
+OT_E2E_REQUIRED_URL_VARS | guard: variables whose code default is a real host and must therefore be set

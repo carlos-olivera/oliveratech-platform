@@ -1,0 +1,24 @@
+{
+  "_notice": "EXAMPLE / FICTITIOUS figures for the e2e sandbox only. Not real prices of any business.",
+  "version": "e2e-sandbox-1",
+  "chargeCurrency": "BOB",
+  "fx": [{ "from": "USD", "to": "BOB", "rate": "7.000000", "bufferBps": 250 }],
+  "prices": [
+    { "productType": "workspace", "sku": "ws-starter", "currency": "USD", "unitPriceMinor": 720 },
+    { "productType": "workspace", "sku": "ws-standard", "currency": "USD", "unitPriceMinor": 1440 },
+    {
+      "productType": "workspace",
+      "sku": "ws-starter",
+      "currency": "USD",
+      "unitPriceMinor": 860,
+      "termMonths": 1
+    },
+    {
+      "productType": "workspace",
+      "sku": "ws-standard",
+      "currency": "USD",
+      "unitPriceMinor": 1720,
+      "termMonths": 1
+    }
+  ]
+}

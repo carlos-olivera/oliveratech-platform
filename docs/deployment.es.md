@@ -303,3 +303,12 @@ Todo lo demás devuelve 404. Termina TLS en el host o en un proxy inverso; regis
   `SELECT … FOR UPDATE SKIP LOCKED`, así que varias réplicas pueden procesar en paralelo sin procesar el mismo
   evento dos veces; los índices únicos del libro mayor además evitan el doble registro.
 - Las cachés de límites del proveedor y de la tabla de precios son por proceso.
+
+## 9. Condición de despliegue (sandbox e2e)
+
+Antes de desplegar un commit: `pnpm e2e` (contratos T1 + sandbox T2 parecido a producción, sin secretos) está
+en verde para ese commit exacto — el `gitSha` del informe es el sha desplegado y `dirty` es `false`; los
+fallos esperados solo se aceptan con su marca de bug conocido, y un acierto inesperado obliga a quitar antes la
+marca. Si cambia un prompt de agente (prompts del orquestador o del agente web), además debe haber una corrida
+T3 (`pnpm e2e:conversation`) en verde en los últimos 7 días con el hash del prompt desplegado. Ver
+[testing/e2e-runbook.es.md](testing/e2e-runbook.es.md).

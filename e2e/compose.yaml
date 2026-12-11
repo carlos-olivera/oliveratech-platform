@@ -1,0 +1,228 @@
+# E2E production-like sandbox (T1/T2). Run through e2e/run.sh only (it prepares $E2E_RUN_DIR: PKI, per-run
+# secrets, output dir). Network: every service joins ONE network namespace that has no interface but loopback
+# (`netns`, network_mode none), so there is no route anywhere; each service binds its own 127.x address and the
+# DNS simulator maps the names to them. No published ports, no Docker socket, no host mounts outside e2e/,
+# kb/examples and the run directory. See docs/testing/e2e-sandbox.md.
+name: ot-e2e
+
+x-guard-env: &guard-env
+  NODE_OPTIONS: --import=/e2e/guard/egress-guard.mjs
+  NODE_EXTRA_CA_CERTS: /e2e/pki/ca-bundle.crt
+  OT_E2E_SANDBOX: '1'
+
+x-platform-env-files: &platform-env-files
+  - config/platform.sandbox.env
+  - ${E2E_RUN_DIR:?run through e2e/run.sh}/env/overlay.env
+  - ${E2E_RUN_DIR}/secrets/platform.secrets.env
+  - config/platform.sandbox-only.env
+  - ${E2E_RUN_DIR}/env/phase.env
+
+x-platform-guard: &platform-guard
+  <<: *guard-env
+  OT_E2E_GUARD_MODE: app
+  OT_E2E_ALLOWED_HOSTS: '*.sandbox.test,postgres.railway.internal'
+  OT_E2E_REQUIRED_URL_VARS: KAIA_PAY_BASE_URL,OT_RC_API_BASE_URL,OT_RC_PROXY_URL,RESEND_API_BASE_URL,WHATSAPP_GRAPH_BASE_URL,POSTHOG_HOST,OT_GROKBOT_FINANCE_WEBHOOK_URL,DATABASE_URL
+
+x-sandbox-mounts: &sandbox-mounts
+  - ./config/resolv.conf:/etc/resolv.conf:ro
+  - ${E2E_RUN_DIR}/pki/ca-bundle.crt:/e2e/pki/ca-bundle.crt:ro
+  - ./guard/egress-guard.mjs:/e2e/guard/egress-guard.mjs:ro
+  - ${E2E_RUN_DIR}/out:/e2e-out
+
+services:
+  # Network namespace anchor: loopback only (no interface, no route). Unprivileged ports from 0 so the
+  # simulators (uid 1000) can bind 53 and 443 on their loopback addresses.
+  netns:
+    image: ot-e2e/tools:dev
+    command: ['node', '-e', 'setInterval(() => {}, 1 << 30)']
+    user: '1000:1000'
+    network_mode: none
+    # Shared by every service of the namespace (some resolve their own host name, e.g. the Postgres image).
+    hostname: netns.sandbox.test
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: 0
+
+  postgres:
+    image: ghcr.io/railwayapp-templates/postgres-ssl:18@sha256:503144c92a2c5787079f7052209391935ea773b679009a2486401dff8af9997b
+    env_file:
+      - ${E2E_RUN_DIR}/secrets/postgres.secrets.env
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_DB: railway
+      PGDATA: /var/lib/postgresql/data/pgdata
+      RAILWAY_PRIVATE_DOMAIN: postgres.railway.internal
+    volumes:
+      - ./config/resolv.conf:/etc/resolv.conf:ro
+    network_mode: service:netns
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U postgres -d railway -h 127.0.0.1']
+      interval: 2s
+      timeout: 3s
+      retries: 60
+
+  sims:
+    image: ot-e2e/tools:dev
+    command: ['node', 'e2e-dist/sims/main.js', 'sims']
+    user: '1000:1000'
+    env_file:
+      - ${E2E_RUN_DIR}/secrets/sims.secrets.env
+    environment:
+      <<: *guard-env
+      OT_E2E_SERVICE: sims
+      OT_E2E_GUARD_MODE: sims
+      OT_E2E_ALLOWED_HOSTS: '*.sandbox.test'
+      OT_RC_AUTH_USERID: '900001'
+      OT_RC_CUSTOMER_ID: '900002'
+      WHATSAPP_PHONE_NUMBER_ID: '100000000000001'
+      WHATSAPP_WABA_ID: '100000000000002'
+    volumes:
+      - ./config/resolv.conf:/etc/resolv.conf:ro
+      - ${E2E_RUN_DIR}/pki/ca-bundle.crt:/e2e/pki/ca-bundle.crt:ro
+      - ./guard/egress-guard.mjs:/e2e/guard/egress-guard.mjs:ro
+      - ${E2E_RUN_DIR}/out:/e2e-out
+      - ${E2E_RUN_DIR}/pki/sims.crt:/e2e/pki/sims.crt:ro
+      - ${E2E_RUN_DIR}/pki/sims.key:/e2e/pki/sims.key:ro
+    network_mode: service:netns
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'node',
+          '-e',
+          "require('net').connect(443,'127.0.0.20').on('connect',()=>process.exit(0)).on('error',()=>process.exit(1))",
+        ]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  edge:
+    image: ot-e2e/tools:dev
+    command: ['node', 'e2e-dist/sims/main.js', 'edge']
+    user: '1000:1000'
+    environment:
+      <<: *guard-env
+      OT_E2E_SERVICE: edge
+      OT_E2E_GUARD_MODE: app
+      OT_E2E_ALLOWED_HOSTS: origin.sandbox.test
+    volumes:
+      - ./config/resolv.conf:/etc/resolv.conf:ro
+      - ${E2E_RUN_DIR}/pki/ca-bundle.crt:/e2e/pki/ca-bundle.crt:ro
+      - ./guard/egress-guard.mjs:/e2e/guard/egress-guard.mjs:ro
+      - ${E2E_RUN_DIR}/out:/e2e-out
+      - ${E2E_RUN_DIR}/pki/edge.crt:/e2e/pki/edge.crt:ro
+      - ${E2E_RUN_DIR}/pki/edge.key:/e2e/pki/edge.key:ro
+    network_mode: service:netns
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'node',
+          '-e',
+          "require('net').connect(443,'127.0.0.21').on('connect',()=>process.exit(0)).on('error',()=>process.exit(1))",
+        ]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # = the hosting platform's preDeployCommand, with the migration role (sandbox delta: production runs it
+  # with the service's own DATABASE_URL).
+  migrate:
+    image: ot-e2e/platform:dev
+    profiles: [setup]
+    command: ['node', 'dist/cli/migrate.js']
+    env_file:
+      - config/platform.sandbox.env
+      - ${E2E_RUN_DIR}/env/overlay.env
+      - ${E2E_RUN_DIR}/secrets/platform.secrets.env
+      - config/platform.sandbox-only.env
+      - ${E2E_RUN_DIR}/env/phase.env
+      - ${E2E_RUN_DIR}/secrets/migrate.secrets.env
+    environment:
+      <<: *platform-guard
+      OT_E2E_SERVICE: migrate
+    volumes: *sandbox-mounts
+    network_mode: service:netns
+
+  seed:
+    image: ot-e2e/platform:dev
+    profiles: [setup]
+    entrypoint: ['/bin/sh', '/e2e/seed/seed.sh']
+    env_file:
+      - config/platform.sandbox.env
+      - ${E2E_RUN_DIR}/env/overlay.env
+      - ${E2E_RUN_DIR}/secrets/platform.secrets.env
+      - config/platform.sandbox-only.env
+      - ${E2E_RUN_DIR}/env/phase.env
+      - ${E2E_RUN_DIR}/secrets/seed.secrets.env
+    environment:
+      <<: *platform-guard
+      OT_E2E_SERVICE: seed
+    volumes:
+      - ./config/resolv.conf:/etc/resolv.conf:ro
+      - ${E2E_RUN_DIR}/pki/ca-bundle.crt:/e2e/pki/ca-bundle.crt:ro
+      - ./guard/egress-guard.mjs:/e2e/guard/egress-guard.mjs:ro
+      - ${E2E_RUN_DIR}/out:/e2e-out
+      - ./seed:/e2e/seed:ro
+      - ../kb/examples/global:/e2e/kb/global:ro
+      - ../kb/examples/workspace:/e2e/kb/workspace:ro
+    network_mode: service:netns
+
+  # The system under test: production image, production CMD, production variable names.
+  platform:
+    image: ot-e2e/platform:dev
+    env_file: *platform-env-files
+    environment:
+      <<: *platform-guard
+      OT_E2E_SERVICE: platform
+    volumes: *sandbox-mounts
+    network_mode: service:netns
+
+  # Board / rc CLIs on behalf of the runner (no Docker access in the runner).
+  ops:
+    image: ot-e2e/platform:dev
+    entrypoint: ['node', '/e2e/ops/ops-server.mjs']
+    env_file:
+      - config/platform.sandbox.env
+      - ${E2E_RUN_DIR}/env/overlay.env
+      - ${E2E_RUN_DIR}/secrets/platform.secrets.env
+      - config/platform.sandbox-only.env
+      - ${E2E_RUN_DIR}/env/phase.env
+      - ${E2E_RUN_DIR}/secrets/ops.secrets.env
+    environment:
+      <<: *platform-guard
+      OT_E2E_SERVICE: ops
+      OT_E2E_GUARD_MODE: ops
+    volumes:
+      - ./config/resolv.conf:/etc/resolv.conf:ro
+      - ${E2E_RUN_DIR}/pki/ca-bundle.crt:/e2e/pki/ca-bundle.crt:ro
+      - ./guard/egress-guard.mjs:/e2e/guard/egress-guard.mjs:ro
+      - ${E2E_RUN_DIR}/out:/e2e-out
+      - ./ops:/e2e/ops:ro
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'node',
+          '-e',
+          "require('net').connect(8090,'127.0.0.1').on('connect',()=>process.exit(0)).on('error',()=>process.exit(1))",
+        ]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    network_mode: service:netns
+
+  runner:
+    image: ot-e2e/tools:dev
+    profiles: [runner]
+    command: ['node', 'e2e-dist/runner/main.js']
+    user: '1000:1000'
+    env_file:
+      - ${E2E_RUN_DIR}/secrets/runner.secrets.env
+      - ${E2E_RUN_DIR}/env/runner.env
+    environment:
+      <<: *guard-env
+      OT_E2E_SERVICE: runner
+      OT_E2E_GUARD_MODE: app
+      OT_E2E_ALLOWED_HOSTS: '*.sandbox.test,postgres.railway.internal'
+    volumes: *sandbox-mounts
+    network_mode: service:netns

@@ -1,0 +1,114 @@
+/**
+ * WhatsApp persona driver (T3), run INSIDE the sandbox namespace (runner image): the customer side posts
+ * Meta-signed inbound messages and reads the replies the orchestrator sends to the Graph simulator; the
+ * next customer message comes from the script, then from the LLM persona through the llm-gateway bridge.
+ * Prints one JSON line: { persona, run, hard, soft, turns }.
+ */
+import { randomBytes } from 'node:crypto';
+import pg from 'pg';
+import { inboundTextPayload } from '../lib/contracts/graph.js';
+import { metaSignature } from '../lib/signing.js';
+import { INVARIANTS, type ToolCall } from './invariants.js';
+import { personaReply } from './persona.js';
+import { PERSONAS } from './personas.js';
+import type { Turn } from './text-ws.js';
+
+const [personaId, runArg] = process.argv.slice(2);
+const p = PERSONAS.find((x) => x.id === personaId && x.channel === 'whatsapp');
+if (!p) throw new Error(`unknown WhatsApp persona ${personaId}`);
+const env = (k: string) => process.env[k] ?? '';
+const from = `5917${Math.floor(1_000_000 + Math.random() * 8_999_999)}`;
+const domain = `t3wa-${randomBytes(3).toString('hex')}.ejemplo-e2e.test`;
+const transcript: Turn[] = [];
+
+async function send(text: string) {
+  const raw = JSON.stringify(
+    inboundTextPayload({
+      phoneNumberId: '100000000000001',
+      wabaId: '100000000000002',
+      from,
+      wamid: `wamid.E2EIN${randomBytes(12).toString('hex')}`,
+      text,
+      at: new Date(),
+    }),
+  );
+  transcript.push({ role: 'user', text, at: new Date().toISOString() });
+  await fetch('https://api.sandbox.test/webhooks/whatsapp', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-hub-signature-256': metaSignature(env('WHATSAPP_APP_SECRET'), raw),
+    },
+    body: raw,
+  });
+}
+
+async function replies(since: number): Promise<{ seq: number; texts: string[] }> {
+  const r = (await (
+    await fetch(`https://control.sandbox.test/control/ledger?since=${since}`, {
+      headers: { authorization: `Bearer ${env('E2E_CONTROL_TOKEN')}` },
+    })
+  ).json()) as { entries: Array<{ seq: number; route: string; keys: Record<string, string>; body?: any }> };
+  const mine = r.entries.filter(
+    (e) => e.route === 'POST /:version/:phoneNumberId/messages' && e.keys.to === from,
+  );
+  return {
+    seq: r.entries.at(-1)?.seq ?? since,
+    texts: mine.map((e) => String(e.body?.text?.body ?? `[template ${e.body?.template?.name ?? ''}]`)),
+  };
+}
+
+async function main() {
+  let seq = 0;
+  for (let turn = 0; turn < (p as NonNullable<typeof p>).maxTurns; turn++) {
+    const scripted = p?.script[turn]?.replace('{domain}', domain);
+    const text =
+      scripted ??
+      (await personaReply({
+        gatewayUrl: 'https://llm-gateway.sandbox.test',
+        gatewayToken: env('E2E_LLM_GATEWAY_TOKEN'),
+        model: 'gpt-5.4-nano',
+        persona: p as NonNullable<typeof p>,
+        transcript,
+      }));
+    await send(text);
+    let got: string[] = [];
+    for (let i = 0; i < 90 && got.length === 0; i++) {
+      await new Promise((r) => setTimeout(r, 1000));
+      const r = await replies(seq);
+      seq = r.seq;
+      got = r.texts;
+    }
+    if (!got.length) break;
+    for (const t of got) transcript.push({ role: 'agent', text: t, at: new Date().toISOString() });
+  }
+  const db = new pg.Client({ connectionString: env('E2E_DB_READ_URL') });
+  await db.connect();
+  const lead = (await db.query("select id from leads where contact_handle in ($1, '+' || $1)", [from]))
+    .rows[0] as { id: string } | undefined;
+  const calls = lead
+    ? ((
+        await db.query(
+          "select a.tool, a.outcome, a.error_code as \"errorCode\", a.at from audit_log a where a.role in ('attention','sales') and a.at >= now() - interval '1 hour' order by a.id",
+        )
+      ).rows as ToolCall[])
+    : [];
+  await db.end();
+  const ctx = { transcript: JSON.stringify(transcript), flagOn: env('E2E_PHASE') === 'flag-on' };
+  const evalSet = (ids: string[]) =>
+    Object.fromEntries(ids.map((id) => [id, INVARIANTS[id]?.(calls, ctx) ?? false]));
+  console.log(
+    JSON.stringify({
+      persona: p?.id,
+      run: Number(runArg ?? 0),
+      hard: evalSet(p?.hard ?? []),
+      soft: evalSet(p?.soft ?? []),
+      turns: transcript.length,
+    }),
+  );
+}
+
+main().catch((e: unknown) => {
+  console.error(e instanceof Error ? e.message : e);
+  process.exit(1);
+});

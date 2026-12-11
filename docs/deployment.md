@@ -293,3 +293,12 @@ Everything else returns 404. Terminate TLS at the host or a reverse proxy; regis
   several replicas can drain concurrently without processing the same event twice; unique ledger
   indexes additionally prevent double booking.
 - Provider-limit and price-table caches are per process.
+
+## 9. Release gate (e2e sandbox)
+
+Before deploying a commit: `pnpm e2e` (T1 contracts + T2 production-like sandbox, no secrets) is green for
+that exact commit — the report's `gitSha` equals the deployed sha and `dirty` is `false`; expected failures
+are allowed only with their known-bug mark, and an unexpected pass means the mark must be removed first. For
+a change to an agent prompt (orchestrator prompts or the web agent prompt), a T3 run
+(`pnpm e2e:conversation`) must also be green within the last 7 days with the deployed prompt's hash. See
+[testing/e2e-runbook.md](testing/e2e-runbook.md).
