@@ -24,6 +24,7 @@ export DATABASE_URL=postgres://postgres:dev@localhost:5432/postgres
 
 ```bash
 pnpm lint          # eslint (con tipos) + prettier --check
+pnpm check:links   # comprueba destinos y secciones de Markdown sin red
 pnpm typecheck
 pnpm test          # unitarios; también de integración cuando DATABASE_URL está definida
 pnpm kb:lint       # si modificaste kb/
