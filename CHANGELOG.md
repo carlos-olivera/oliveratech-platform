@@ -15,7 +15,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   domain are missing. The contact e-mail is the admin's alternate address (never asked twice); company = razón social
   → admin full name → domain; zip `0000`.
 - **After the provider order** (direct activation and release from the balance hold): reseller provider admin add
-  (`/api/gapps/{region}/admin/add.json`) exactly once per order (`workspace_setups`, migration 011, lease +
+  (`/api/gapps/{region}/admin/add.json`) exactly once per order (`workspace_setups`, migration 012, lease +
   SKIP LOCKED). Transient errors retried with exponential back-off (5 attempts), the order details read back before
   every retry ("created despite timeout" is detected); permanent errors → `failed` + board task. Provider status
   (`currentstatus` / `orderstatus`) recorded. No password is ever handled; request bodies are never logged.

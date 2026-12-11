@@ -82,7 +82,7 @@ says «activa» while the setup is `admin_pending` or `failed`:
 
 ## Data
 
-`migrations/011_workspace_setups.sql` (additive): `order_id` (PK → orders), `rc_order_id`, `status`, `attempts`,
+`migrations/012_workspace_setups.sql` (additive): `order_id` (PK → orders), `rc_order_id`, `status`, `attempts`,
 `notice_attempts`, `next_attempt_at`, lease (`locked_until`, `lock_token`), `last_error_code` (reason code, no PII),
 `provider_currentstatus`, `provider_orderstatus`, `admin_created_at`, `notice_sent_at`, `reminder_24h_sent_at`,
 `reminder_72h_sent_at`, `escalated_at`, `dns_txt_found_at`, `dns_mx_found_at`, timestamps. No names, e-mail
@@ -92,7 +92,7 @@ addresses, provider messages or passwords. Privacy: erasure redacts the order co
 ## Deploy runbook
 
 1. Deploy the code with the flag OFF (`OT_RC_ADMIN_SETUP_ENABLED=false`, default) and run the migration:
-   `pnpm migrate` (or `node dist/cli/migrate.js`) → applies `011_workspace_setups.sql`.
+   `pnpm migrate` (or `node dist/cli/migrate.js`) → applies `012_workspace_setups.sql`.
 2. Make sure the contact step stores a contact e-mail outside the customer's domain before the QR (web and
    WhatsApp); otherwise `issue_charge` refuses new Workspace orders once the flag is on.
 3. Add the cron service (Railway cron, same image and environment as the app, Postgres, `OT_RC_ENABLED=true`):

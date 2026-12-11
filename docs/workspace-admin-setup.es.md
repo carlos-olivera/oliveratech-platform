@@ -26,7 +26,7 @@ todo funciona como antes. Detalle completo (estados, fallos, datos): versión en
 
 ## Despliegue
 
-1. Migración: `pnpm migrate` (aplica `011_workspace_setups.sql`) con la bandera apagada.
+1. Migración: `pnpm migrate` (aplica `012_workspace_setups.sql`) con la bandera apagada.
 2. El paso de contacto debe guardar un correo de contacto fuera del dominio antes del QR.
 3. Servicio cron: `node dist/cli/rc-workspace-setup.js`, cada 15 minutos (`*/15 * * * *`).
 4. `OT_RC_ADMIN_SETUP_ENABLED=true` y volver a desplegar. Para revertir, poner la bandera en `false`.

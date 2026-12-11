@@ -11,7 +11,7 @@ import { StaticDnsResolver } from '../../src/products/workspace/index.js';
 import { createHarness, type Harness, payQuote, TEST_RC_COSTS, TEST_RC_PLANS } from '../helpers/harness.js';
 
 /**
- * Migration 011 (`workspace_setups`) and the Workspace admin setup on Postgres: additive and re-runnable, one
+ * Migration 012 (`workspace_setups`) and the Workspace admin setup on Postgres: additive and re-runnable, one
  * row per order enforced by the database, the SKIP LOCKED claim with a lease across two service instances
  * (admin add called once), and the guarded transitions. Runs only with DATABASE_URL; fresh schema per
  * scenario, dropped afterwards. Fixture data only.
@@ -113,10 +113,10 @@ describe.skipIf(!DATABASE_URL)('workspace admin setup on Postgres (integration)'
     return { orderId, quoteId };
   }
 
-  it('011 is re-runnable; one setup row per order enforced by the database; no PII columns', async () => {
+  it('012 is re-runnable; one setup row per order enforced by the database; no PII columns', async () => {
     const pool = await freshPool();
     expect(await migrate(pool)).toEqual([]);
-    await pool.query(await readFile(join(MIGRATIONS_DIR, '011_workspace_setups.sql'), 'utf8'));
+    await pool.query(await readFile(join(MIGRATIONS_DIR, '012_workspace_setups.sql'), 'utf8'));
     const client = fakeRc();
     const h = await pgHarness(pool, client, new ManualClock('2026-03-10T12:00:00.000Z'));
     const o = await paidOrder(h);

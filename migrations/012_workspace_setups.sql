@@ -1,4 +1,4 @@
--- 011_workspace_setups.sql — ADDITIVE ONLY (depends on 001). Google Workspace admin setup after the reseller
+-- 012_workspace_setups.sql — ADDITIVE ONLY (depends on 001). Google Workspace admin setup after the reseller
 -- provider order (docs/workspace-admin-setup.md), behind OT_RC_ADMIN_SETUP_ENABLED. One row per order, its own
 -- status (the order state keeps its meaning): admin_pending → admin_created → awaiting_domain_verification →
 -- active, plus failed. Holds ids, reason codes, provider status codes and timestamps only — no names, e-mail
