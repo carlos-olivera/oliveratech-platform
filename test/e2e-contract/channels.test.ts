@@ -8,6 +8,7 @@ import {
 } from '../../e2e/lib/contracts/graph.js';
 import { batchRequest } from '../../e2e/lib/contracts/posthog.js';
 import {
+  attachmentMeta,
   FIXTURE_SEND_RESPONSE as EMAIL_RESPONSE,
   receivedEmail,
   sendEmailRequest,
@@ -19,11 +20,11 @@ import {
   svixSignature,
   verifyFinanceHeader,
 } from '../../e2e/lib/signing.js';
-import { registerInbound, inbound } from '../../e2e/sims/hosts/sinks.js';
+import { attachmentResponse, registerInbound, inbound } from '../../e2e/sims/hosts/sinks.js';
 import { PostHogAnalyticsSink } from '../../src/adapters/analytics/index.js';
 import { ElevenLabsWebhookVerifier } from '../../src/adapters/elevenlabs/webhook.js';
 import { ResendEmailSender } from '../../src/adapters/email/index.js';
-import { parseReceivedEmail } from '../../src/adapters/email/resend-inbound.js';
+import { parseReceivedEmail, ResendInboundClient } from '../../src/adapters/email/resend-inbound.js';
 import { SvixWebhookVerifier } from '../../src/adapters/email/resend-webhook.js';
 import { HttpFinanceWebhookSender } from '../../src/adapters/reseller-provider/finance-webhook.js';
 import { GraphWhatsAppClient } from '../../src/adapters/whatsapp/graph-client.js';
@@ -70,6 +71,40 @@ describe('e-mail (Resend) contract', () => {
     expect(d.dmarc).toBe('pass');
     expect(d.inReplyTo).toBe('<m@mail.sandbox.test>');
     expect(d.attachments).toHaveLength(1);
+  });
+
+  it('attachment metadata of the simulator matches the contract and the platform client downloads the file', async () => {
+    const id = registerInbound({
+      from: 'facturas@proveedor-facturas.sandbox.test',
+      to: 'f@mail.sandbox.test',
+      subject: 'RE: x',
+      text: 'y',
+      inReplyTo: '<m@mail.sandbox.test>',
+      attachments: [{ filename: 'f.pdf', contentType: 'application/pdf', contentBase64: 'JVBERg==' }],
+    });
+    const [attId, file] = [...inbound.get(id)!.files.entries()][0]!;
+    const meta = attachmentResponse(id, attId, file);
+    expect(attachmentMeta.safeParse(meta).success).toBe(true);
+    const urls: string[] = [];
+    const f = (async (url: string | URL) => {
+      urls.push(String(url));
+      return String(url).startsWith('https://files.sandbox.test/')
+        ? new Response(file.body, { status: 200, headers: { 'content-type': file.type } })
+        : new Response(JSON.stringify(meta), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+    }) as unknown as typeof fetch;
+    const client = new ResendInboundClient({
+      apiKey: 're_e2esandboxfixture',
+      baseUrl: 'https://resend.sandbox.test',
+      downloadHostSuffixes: ['files.sandbox.test'],
+      logger: silentLogger,
+      fetchImpl: f,
+    });
+    const body = await client.downloadAttachment(id, attId, 1024);
+    expect(body.toString('latin1')).toBe('%PDF');
+    expect(urls[0]).toBe(`https://resend.sandbox.test/emails/receiving/${id}/attachments/${attId}`);
   });
 
   it('Svix signature of the runner verifies with the platform verifier', () => {

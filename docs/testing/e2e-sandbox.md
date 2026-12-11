@@ -1,8 +1,12 @@
-# E2E production-like sandbox — design (Phase 2, implemented)
+# E2E production-like sandbox — design (Phase 3, adapted to main 21f8df0)
 
 Status: **implemented and run** (T1 + T2 on a Docker host; T3 drivers validated with `--dry-run`).
-Base commit: `910f616` (origin/main). Operator checklist: [e2e-runbook.md](e2e-runbook.md). The independent
-design review of Phase 1 and what changed because of it are in the appendix (Review log).
+Base commit: `21f8df0` (origin/main, rebased; Phase 2 ran on `910f616`). Phase 3 re-pointed the suite at what
+main gained since: order contacts and `set_contact_details` before the QR, `find_my_order` /
+`send_order_lookup_code`, `transfer_not_available`, `extra_payment_received` (refund case), friendly tool errors,
+`terms_not_accepted.expected_policies` (PRs #45, #47) and the automatic Workspace admin setup
+(`OT_RC_ADMIN_SETUP_ENABLED`, migration 012, PR #46). Operator checklist: [e2e-runbook.md](e2e-runbook.md). The independent
+design review of Phase 1 and the PR review, and what changed because of them, are in the appendices (Review logs).
 
 Vocabulary: "payment gateway provider" = the Kaia-Pay merchant API the platform calls
 (`src/adapters/payments/kaia-pay/`); "reseller provider" = the wholesaler HTTP API
@@ -35,26 +39,27 @@ production variable set, process wiring in `src/main.ts`, timers, CLIs in the im
 
 ## 2. What the code and the host tell us
 
-| #   | Fact (verified)                                                                                                                                                                                   | Consequence                                                                                                                   |
-| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| C1  | `KaiaPayRestProvider` 10 s timeout; 5xx/429/no status = outcome unknown (same key); 4xx and malformed 2xx handled separately (`charge-service.ts`)                                                | faults are split into definitive (4xx) and transient (5xx), with the exact retry/key semantics asserted (§7.1)                |
-| C2  | The reseller client uses its own undici `ProxyAgent` (CONNECT, Basic proxy auth), keeps tunnels alive, refuses direct calls in production                                                         | a real CONNECT proxy simulator; "proxy down" also breaks kept-alive tunnels                                                   |
-| C3  | `main` implements only reseller balance + `add.json`; admin add / order details exist only in the uncommitted work of the concurrent worker (flag `OT_RC_ADMIN_SETUP_ENABLED`)                    | the simulator implements admin add + details with that adapter's parameters; D2 scenarios are expected-fail                   |
-| C4  | `ResendEmailSender` and the Graph clients accept `baseUrl`, but `app.ts` never passed it                                                                                                          | P1/P2 (§11)                                                                                                                   |
-| C5  | `OT_RC_API_BASE_URL` is **not** a production name: production uses the code default (the real host)                                                                                               | sandbox-only addition, and a guard "required URL variable" (unset would mean the real host)                                   |
-| C6  | The ElevenLabs account client is built only with `ELEVENLABS_API_KEY`, which production does not set                                                                                              | no `ELEVENLABS_API_BASE_URL` override needed; the guard denies the real host anyway                                           |
-| C7  | Eligibility uses c-ares (`dns.promises.resolveMx/Txt/Ns` via `import('node:dns/promises')`)                                                                                                       | an authoritative DNS simulator; the guard patches `dns/promises` too (verified by T1)                                         |
-| C8  | `WORKSPACE_EXISTING_TENANT_MX_SUFFIXES` is not set in production → existing-tenant detection is off                                                                                               | kept off (parity); reported as part of F5                                                                                     |
-| C9  | `preDeployCommand` runs with the service's own variables → production cannot use the documented `oat_migrator`/`oat_app` split with a single `DATABASE_URL`                                       | the sandbox runs the split (closer to the documented secure setup) and lists the delta (§12, finding R1)                      |
-| C10 | The `postgres-ssl:18` image (digest pinned) ships pgvector, requires `PGDATA` under `/var/lib/postgresql/data`, and issues a server certificate for `RAILWAY_PRIVATE_DOMAIN`                      | no image delta; the `DATABASE_SSL=true` variant trusts the image's own root                                                   |
-| C11 | Agent tokens: only `sha256` stored; `board create-agent … --token-env` registers by reference; quoting fails closed until the policies are published; `PRICE_SOURCE=db` needs `board load-prices` | a one-shot `seed` in the platform image                                                                                       |
-| C12 | `ChargeService` caches provider limits 30 s in process; the reseller low-balance alert is throttled 12 h in the DB                                                                                | S-PAY-08 runs first in each phase (the platform restarts between phases); scenarios never depend on a throttled alert         |
-| C13 | Async work (payment events, post-payment provisioning, notices, analytics batch every 5 s) arrives after the tool call returns                                                                    | assertions are keyed on the entity (quote id, domain, order id) and wait for the state, never on time windows                 |
-| C14 | **This Docker host drops container-to-container bridge traffic** (verified with throw-away containers on an internal and a normal bridge)                                                         | all sandbox services share ONE network namespace that has no interface but loopback (§4.2) — stricter than an internal bridge |
-| C15 | The agents SDK resolves its base URL from `OPENAI_BASE_URL` (verified offline inside the agents image, commit 87fb588)                                                                            | the worker needs no code change; the model host stays denied by the guard                                                     |
-| C16 | `test/unit/repo-hygiene.test.ts` scans every file under the repo root for private keys and the legacy host name, and tracked files for the forbidden names/figures                                | the PKI and generated secrets live outside the tree (`$E2E_RUN_DIR`); reports in `e2e/out/` hold no key material              |
-| C17 | The platform logger redacts the boot flag `invoicingEmailProvider` (its key name matches the e-mail redaction rule)                                                                               | S-BOOT-01 accepts it as present-but-redacted (minor finding R3)                                                               |
-| C18 | This host's shell exports variables named like production credentials                                                                                                                             | `run.sh` re-executes itself in a scrubbed environment and still refuses if one of those names is set (§5.3)                   |
+| #   | Fact (verified)                                                                                                                                                                                                                                                           | Consequence                                                                                                                                                                             |
+| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| C1  | `KaiaPayRestProvider` 10 s timeout; 5xx/429/no status = outcome unknown (same key); 4xx and malformed 2xx handled separately (`charge-service.ts`)                                                                                                                        | faults are split into definitive (4xx) and transient (5xx), with the exact retry/key semantics asserted (§7.1)                                                                          |
+| C2  | The reseller client uses its own undici `ProxyAgent` (CONNECT, Basic proxy auth), keeps tunnels alive, refuses direct calls in production                                                                                                                                 | a real CONNECT proxy simulator; "proxy down" also breaks kept-alive tunnels                                                                                                             |
+| C3  | `main` calls balance, `add.json`, `admin/add.json` and `details.json` (`HttpResellerProviderClient`); the admin setup runs post-commit, retries with back-off (60 s base) via the server sweep / `pnpm rc:workspace-setup`, and reads the details back before every retry | the simulator follows that client exactly (stateful admin, faults incl. "answer lost"); retries are made due by a recorded mutation, then the real CLI runs                             |
+| C4  | `ResendEmailSender` and the Graph clients accept `baseUrl`, but `app.ts` never passed it                                                                                                                                                                                  | P1/P2 (§11)                                                                                                                                                                             |
+| C5  | `OT_RC_API_BASE_URL` is **not** a production name: production uses the code default (the real host)                                                                                                                                                                       | sandbox-only addition, and a guard "required URL variable" (unset would mean the real host)                                                                                             |
+| C6  | The ElevenLabs account client is built only with `ELEVENLABS_API_KEY`, which production does not set                                                                                                                                                                      | no `ELEVENLABS_API_BASE_URL` override needed; the guard denies the real host anyway                                                                                                     |
+| C7  | Eligibility uses c-ares (`dns.promises.resolveMx/Txt/Ns` via `import('node:dns/promises')`)                                                                                                                                                                               | an authoritative DNS simulator; the guard patches `dns/promises` too (verified by T1)                                                                                                   |
+| C8  | `WORKSPACE_EXISTING_TENANT_MX_SUFFIXES` is not set in production → existing-tenant detection is off, so main's transfer block never fires                                                                                                                                 | kept off in phase `default` (parity, S-XFER-01 expected-fail); set in phase `variant` (S-XFER-02 proves the block)                                                                      |
+| C8b | New flags on main: `OT_WA_REQUIRE_CONTACT_EMAIL` (D1, default **true**, not a production variable → production requires the e-mail), `ORDER_LOOKUP_CODE_KEY` (optional; unset → derived from `AUTH_CODE_PEPPER`), `OT_RC_ADMIN_SETUP_ENABLED` (D2, default false)         | D1: phase `default` = unset (= on), phase `variant` = false; lookup key left unset as in production; admin setup **on** in the sandbox as the owner-decided expected production setting |
+| C9  | `preDeployCommand` runs with the service's own variables → production cannot use the documented `oat_migrator`/`oat_app` split with a single `DATABASE_URL`                                                                                                               | the sandbox runs the split (closer to the documented secure setup) and lists the delta (§12, finding R1)                                                                                |
+| C10 | The `postgres-ssl:18` image (digest pinned) ships pgvector, requires `PGDATA` under `/var/lib/postgresql/data`, and issues a server certificate for `RAILWAY_PRIVATE_DOMAIN`                                                                                              | no image delta; the `DATABASE_SSL=true` variant trusts the image's own root                                                                                                             |
+| C11 | Agent tokens: only `sha256` stored; `board create-agent … --token-env` registers by reference; quoting fails closed until the policies are published; `PRICE_SOURCE=db` needs `board load-prices`                                                                         | a one-shot `seed` in the platform image                                                                                                                                                 |
+| C12 | `ChargeService` caches provider limits 30 s in process; the reseller low-balance alert is throttled 12 h in the DB                                                                                                                                                        | S-PAY-08 runs first in each phase (the platform restarts between phases); scenarios never depend on a throttled alert                                                                   |
+| C13 | Async work (payment events, post-payment provisioning, notices, analytics batch every 5 s) arrives after the tool call returns                                                                                                                                            | assertions are keyed on the entity (quote id, domain, order id) and wait for the state, never on time windows                                                                           |
+| C14 | **Some Docker hosts drop container-to-container bridge traffic** (seen on the development host with throw-away containers on an internal and a normal bridge)                                                                                                             | all sandbox services share ONE network namespace that has no interface but loopback (§4.2) — stricter than an internal bridge                                                           |
+| C15 | The agents SDK resolves its base URL from `OPENAI_BASE_URL` (verified offline inside the agents image)                                                                                                                                                                    | the worker needs no code change; the model host stays denied by the guard                                                                                                               |
+| C16 | `test/unit/repo-hygiene.test.ts` scans every file under the repo root for private keys and the legacy host name, and tracked files for the forbidden names/figures                                                                                                        | the PKI and generated secrets live outside the tree (`$E2E_RUN_DIR`); reports in `e2e/out/` hold no key material                                                                        |
+| C17 | The platform logger redacts the boot flag `invoicingEmailProvider` (its key name matches the e-mail redaction rule)                                                                                                                                                       | S-BOOT-01 accepts it as present-but-redacted (minor finding R3)                                                                                                                         |
+| C18 | An operator shell may export variables named like production credentials                                                                                                                                                                                                  | `run.sh` re-executes itself in a scrubbed environment and passes on only the variable NAMES; preflight refuses a T2 run if one is a production credential name (§5.3)                   |
 
 ---
 
@@ -80,9 +85,10 @@ e2e/
   lib/signing.ts                  # provider signers re-implemented (never imported from src/)
   lib/contracts/{pay,rc,resend,graph,posthog,finance}.ts   # zod request/response contracts + sanitised fixtures
   sims/{main,dns,ledger,faults,http,world}.ts, sims/hosts/{pay,rc,sinks,control}.ts
-  ops/ops-server.mjs              # whitelisted board / rc CLIs inside the PLATFORM image, for the runner
+  ops/ops-server.mjs              # whitelisted board / rc CLIs (incl. rc-workspace-setup) inside the PLATFORM image
   seed/{seed.sh,prices.e2e.json}  # agents by reference, fictitious prices; policies from kb/examples
   runner/{main,context,framework,flows}.ts, runner/scenarios/*.ts
+  runner/precondition.ts          # T3: a paid order over MCP for the «ya pagué» personas
   scripts/preflight.ts            # layer C: secret generation, drift, flag parity, hygiene, compose lint, runtime env
   scripts/finalize.ts             # post-run checks + report.json / report.md
   conversation/                   # T3: elevenlabs-sandbox, text-ws, persona(s), invariants, llm-gateway, mcp-gate,
@@ -156,19 +162,20 @@ guarantee than `internal: true`.
 
 ### 4.5 Data flow per purchase step (web, S-WEB-01)
 
-| Step              | Runner action (as the ElevenLabs web agent; `X-Correlation-Id` = conversation id)       | Platform → outside                                                                                                 | Asserted                                                                                            |
-| ----------------- | --------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------- |
-| 1 eligibility     | `upsert_lead`, `check_eligibility`                                                      | c-ares NS/MX/TXT → DNS simulator                                                                                   | the three record types queried for the domain                                                       |
-| 2 quote           | `create_quote`                                                                          | reseller balance read via the proxy (gate)                                                                         | BOB amount from the fictitious table; policies; gate `reserved`                                     |
-| 3 conditions      | `accept_quote_terms`                                                                    | —                                                                                                                  | accepted policy versions                                                                            |
-| 4 admin e-mail    | `confirm_provisioning_data {domain, adminEmail}`                                        | —                                                                                                                  | `next_step` carries the approved invoice question word for word                                     |
-| 5 invoice         | `set_billing_details` (CI + razón social + invoice e-mail)                              | —                                                                                                                  | billing identity                                                                                    |
-| 6 contact         | contact e-mail recorded as the lead's e-mail handle (the only contact field `main` has) | —                                                                                                                  | (web e-mail requirement: S-WEB-02)                                                                  |
-| 7 QR              | `issue_charge`                                                                          | `GET /v1/limits`, `POST /v1/charges`                                                                               | request contract, `oat-q-…` key, amount, `Pedido <12>` description, QR links passed through exactly |
-| 8 payment         | control → simulator signs and delivers `charge.paid`                                    | → edge → `/webhooks/payments/kaia-pay` (real verifier)                                                             | 200, one ledger entry                                                                               |
-| 9 reseller order  | — (post-commit)                                                                         | `CONNECT rc.sandbox.test:443` via `rc-proxy.sandbox.test:3128` (Basic auth) → balance, `add.json` (auto-renew off) | tunnelled, contract ok, one order                                                                   |
-| 9b notices        | —                                                                                       | Resend sink: invoice request to the provider address, licence-active e-mail                                        | request sent; licence e-mail to the **contact** (F3, expected-fail)                                 |
-| 10 admin add (D2) | —                                                                                       | expected `admin/add.json` with the confirmed admin, then details `Active`                                          | expected-fail (B7/D2); not reported active while the reseller order waits (F2, expected-fail)       |
+| Step              | Runner action (as the ElevenLabs web agent; `X-Correlation-Id` = conversation id)                    | Platform → outside                                                                                                 | Asserted                                                                                              |
+| ----------------- | ---------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------- |
+| 1 eligibility     | `upsert_lead`, `check_eligibility`                                                                   | c-ares NS/MX/TXT → DNS simulator                                                                                   | the three record types queried for the domain                                                         |
+| 2 quote           | `create_quote`                                                                                       | reseller balance read via the proxy (gate)                                                                         | BOB amount from the fictitious table; policies; gate `reserved`                                       |
+| 3 conditions      | `accept_quote_terms`                                                                                 | —                                                                                                                  | accepted policy versions                                                                              |
+| 4 admin           | `confirm_provisioning_data {domain, adminEmail, adminFirstName, adminLastName}`                      | —                                                                                                                  | `next_step` carries the approved invoice question word for word                                       |
+| 5 invoice         | `set_billing_details` (CI + razón social + invoice e-mail)                                           | —                                                                                                                  | billing identity                                                                                      |
+| 6 contact         | `set_contact_details {contact_email, customer_confirmed}` (WhatsApp: `use_whatsapp_number` + e-mail) | —                                                                                                                  | masked view only; refusals in S-WEB-02 / S-WA-02 / S-WA-03                                            |
+| 7 QR              | `issue_charge`                                                                                       | `GET /v1/limits`, `POST /v1/charges`                                                                               | request contract, `oat-q-…` key, amount, `Pedido <12>` description, QR links passed through exactly   |
+| 8 payment         | control → simulator signs and delivers `charge.paid`                                                 | → edge → `/webhooks/payments/kaia-pay` (real verifier)                                                             | 200, one ledger entry                                                                                 |
+| 9 reseller order  | — (post-commit)                                                                                      | `CONNECT rc.sandbox.test:443` via `rc-proxy.sandbox.test:3128` (Basic auth) → balance, `add.json` (auto-renew off) | tunnelled, contract ok, one order                                                                     |
+| 9b notices        | —                                                                                                    | Resend sink: invoice request to the provider address                                                               | request sent                                                                                          |
+| 10 admin add (D2) | — (post-commit, same activation)                                                                     | `admin/add.json` (confirmed admin + names, alternate e-mail = contact e-mail) via the tunnel, then `details.json`  | one call after `add.json`, contract ok; reseller order `Active`; setup `awaiting_domain_verification` |
+| 10b notice        | —                                                                                                    | account-created e-mail (`workspace_account_created`)                                                               | to the **contact** e-mail once (F3); nothing to the admin mailbox; no licence-active e-mail (F2)      |
 
 WhatsApp: the runner posts Meta-signed inbound messages; the attention/sales tokens act as the orchestrator
 does; replies are asserted at the Graph simulator.
@@ -215,8 +222,11 @@ Blind spot (documented): the target of a CONNECT tunnel — the proxy simulator 
 ### 5.3 Layer C — secrets hygiene and drift (`run.sh`, `scripts/preflight.ts`)
 
 - `run.sh` re-executes itself under `env -i` keeping only tool paths and `E2E_*` (C18), so nothing exported
-  in the operator's shell reaches a build or a container; it still refuses to start if one of the production
-  credential names (or `BOARD_TOKEN`, model/ElevenLabs/hosting keys) is set.
+  in the operator's shell reaches a build or a container. The re-exec is marked by an internal first argument
+  (an inherited variable can no longer skip the scrub). Only the **names** of the shell's variables cross the
+  scrub (`E2E_HOST_ENV_NAMES`); `preflight check` refuses the T2 run if one of them is a production credential
+  name (or `BOARD_TOKEN`, model/ElevenLabs/hosting keys) and also checks its own scrubbed environment. T3
+  (`run.sh conversation`) refuses `RAILWAY_TOKEN` / `RAILWAY_API_TOKEN` before the scrub.
 - Per-run dummies, per service (§4.1). **Positive rule**: every generated credential carries the
   `e2esandbox` marker (`RESEND_WEBHOOK_SECRET` checked after base64-decoding; ≥ 16 key bytes); committed
   env files must contain no credential-named variable (`*_KEY`, `*_SECRET`, `*_TOKEN`, `*_PEPPER`,
@@ -225,14 +235,17 @@ Blind spot (documented): the target of a CONNECT tunnel — the proxy simulator 
   names must be listed with a reason; **flag parity** for the non-secret values known from production
   (`production-flags.txt`: modes, feature flags, `INVOICE_EMAIL_DIRECT_SEND=true`, `DATABASE_SSL=false` …);
   at run time `docker inspect` of the platform container must show exactly production ∪ sandbox-only names.
-- Compose lint (`docker compose config` JSON): bind mounts only under `e2e/`, `kb/examples/` or the run dir;
-  no ports, privileges, capabilities, host network, Docker socket or secrets directory.
+- Compose lint (`docker compose config` JSON): every service is the loopback-only anchor (`network_mode: none`)
+  or joined to it (`service:netns`) with no network; bind mounts only under `e2e/`, `kb/examples/` or the run
+  dir, never `e2e/.local`, the Docker socket or any directory named `secrets`; no ports, privileges or
+  capabilities.
 
 ### 5.4 Layer D — canaries (S-ISO-D, after every run)
 
 Zero requests to unknown hosts/routes; every request the platform sent matched its contract; reseller
 requests only through the tunnel; every CONNECT to the reseller host with valid credentials (an armed 407
-is a fault, not an unauthenticated request); zero DNS queries outside the sandbox. Ledger assertions in
+is a fault, not an unauthenticated request); zero DNS queries outside the sandbox. The canaries cannot pass
+vacuously: the DNS log must not be empty, and a full run must show reseller traffic and proxy CONNECTs. Ledger assertions in
 scenarios are keyed by entity (quote id, domain, recipient) — never by time window — because of async
 timers (C12, C13).
 
@@ -247,8 +260,14 @@ timers (C12, C13).
   the real non-secret policy figures; only an allow-listed set of names passes.
 - Sandbox-only additions (complete list, with reasons in the file): `PORT`, `OT_RC_API_BASE_URL` (C5),
   `WHATSAPP_GRAPH_BASE_URL` (P1), `RESEND_API_BASE_URL` (P2), `RESEND_DOWNLOAD_HOST_SUFFIXES`,
-  `OT_RC_ADMIN_SETUP_ENABLED` (D2 flag of the pending feature), `WHATSAPP_REQUIRE_CONTACT_EMAIL` (D1, flag-on
-  phase only; no flag exists yet — rename when the real one lands), and the guard variables.
+  `OT_RC_ADMIN_SETUP_ENABLED=true` (D2; main default false and not yet a production variable — **expected
+  production setting: true**, owner decision), `OT_WA_REQUIRE_CONTACT_EMAIL=false` and
+  `WORKSPACE_EXISTING_TENANT_MX_SUFFIXES` (phase `variant` only), and the guard variables. The production
+  names file stays the 84 names. `ORDER_LOOKUP_CODE_KEY` is not set (as in production: the code key is derived
+  from `AUTH_CODE_PEPPER`, so `send_order_lookup_code` is on).
+- Two runner phases (platform restarted in between): `default` = production values (+ the admin setup);
+  `variant` = `OT_WA_REQUIRE_CONTACT_EMAIL=false` + transfer detection on (`aspmx.l.google.com`, the DNS
+  simulator's suite MX). S-PAY-08 runs first in both.
 - `seed` (platform image): `board create-agent … --token-env` for 8 web lanes and the 7 orchestrator roles
   (tokens never printed), `board load-prices` (fictitious table marked EXAMPLE / FICTITIOUS), `kb-sync` of the
   example policies. Web lanes keep the production `RATE_LIMIT_PER_MINUTE` instead of raising it; the runner
@@ -289,14 +308,17 @@ The simulator never auto-sends `charge.expired`: expiry paths are explicit scena
 
 ### 7.2 Reseller provider (`rc.sandbox.test`) and the proxy
 
-Balance, `add.json` (validates auth-userid, api-key, customer id, plan, `invoice-option=NoInvoice`,
-`auto-renew=false`; orders start `InActive` / `WAITING_FOR_ADMIN_DETAILS`), `admin/add.json` (PROVISIONAL:
-parameters of the pending adapter — `order-id`, `email-address`, `first-name`, `last-name`,
-`alternate-email-address`, `name`, `company`, `zip`; `{status:"success"}` or `{status:"ERROR"}`; then the order
-is `Active`), `details.json` (`currentstatus`, `orderstatus`). Requests not arriving through the proxy hop are
-refused (403) and flagged. Proxy: real `CONNECT` with Basic auth, tunnels only to `rc.sandbox.test:443`;
-faults `bad_auth` (407), `down` (also destroys kept-alive tunnels), `rejected`, `5xx`, `hang`,
-`autorenew_on`.
+Shaped by the calls of `src/adapters/reseller-provider/http-client.ts`. Balance (GET, query); `add.json` (POST
+form: auth-userid, api-key, customer id, plan, `invoice-option=NoInvoice`, `auto-renew=false`; orders start
+`InActive` / `WAITING_FOR_ADMIN_DETAILS`); `admin/add.json` (POST form: `order-id`, `email-address`,
+`first-name`, `last-name`, `alternate-email-address`, `name`, `company`, `zip`; `{status:"success"}` → the order
+becomes `Active`; a second admin for the same order is refused, so a blind retry is visible); `details.json`
+(GET: `currentstatus`, `orderstatus` list). Faults per domain / order id: add order `rejected`, `5xx`, `hang`,
+`autorenew_on`; admin add `rejected` (permanent), `transient` (503), `temporary` (200 + "try again later", which
+the adapter classifies as transient), `created_then_drop` (admin created, connection dropped before the answer);
+details `5xx`, `error`. Requests not arriving through the proxy hop are refused (403) and flagged. Proxy: real
+`CONNECT` with Basic auth, tunnels only to `rc.sandbox.test:443`; faults `bad_auth` (407), `down` (also
+destroys kept-alive tunnels).
 
 ### 7.3 Sinks
 
@@ -313,19 +335,26 @@ reseller balance and orders, proxy up/down/drop tunnels, inbound e-mail registra
 
 No fake clock. Expiry is reached with explicit provider events; signatures use real time (stale = `t − 301`).
 The only DB writes the runner makes are **recorded, privileged time travel** (`report.json.mutations`):
-implemented for `rc_order_gates.sla_due_at` (S-RC-10, then the real `rc-sla-check` CLI through `ops`); the
+implemented for `rc_order_gates.sla_due_at` (S-RC-10, then the real `rc-sla-check` CLI through `ops`) and
+`workspace_setups.next_attempt_at` (S-RC-09/11/12: the admin-setup retry made due instead of waiting for the
+60 s back-off, then the real `rc-workspace-setup --no-dns` CLI through `ops`); the
 same mechanism is reserved for `quotes.valid_until` and `invoice_jobs.sla_due_at` (not needed by the current
 scenarios). Board / rc CLIs run in the platform image through `ops`.
 
-### 7.6 Contracts and T1 (`pnpm e2e:contract`, ~2 s, 24 tests)
+### 7.6 Contracts and T1 (`pnpm e2e:contract`, ~2 s, 28 tests)
 
 Simulator → platform: every fixture (production-observed charge with `qr.payload: null`, documented limits,
-balance, add order/rejection, Graph response, Resend response, received e-mail) parses in the real adapter;
+balance, add order/rejection, admin add (success, rejection → permanent, "try again later" and 503 → transient),
+order details (waiting / Active / ERROR / 503), Graph response, Resend response, received e-mail) parses in the real adapter;
 what the simulator generates validates against the contract **and** the adapter. Platform → simulator: the
-requests the adapters emit (charges + idempotency key, balance query, add-order form, Resend, Graph, PostHog
+requests the adapters emit (charges + idempotency key, balance query, add-order form, admin-add form,
+details query, Resend, Graph, PostHog
 batch, finance webhook) validate against the simulator contracts. Signers both ways (gateway, Meta, Svix,
 ElevenLabs, finance). Plus: env drift and flag parity, `loadConfig` in production mode accepts the sandbox
-environment, DNS conventions, and the guard (fail-closed cases, refusals before any packet or lookup).
+environment, DNS conventions, and the guard (fail-closed cases, refusals before any packet or lookup, every
+URL of a comma/semicolon list checked, an empty socket path treated as TCP, connected UDP peers checked). The
+received-attachment metadata of the simulator matches the contract and the platform's inbound client downloads
+the file with it.
 
 ---
 
@@ -337,32 +366,42 @@ only with `E2E_STRICT=1`), so concurrent fixes can land before their mark is rem
 
 ### 8.1 Bugs, findings and decisions
 
-| Id                | Ref              | Tier  | Expected behaviour (asserted)                                                                                                                  | main                                                  |
-| ----------------- | ---------------- | ----- | ---------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
-| S-PAY-01          | B1               | T1+T2 | `qr.payload:null` with image/links → `charge_issued`, no task, no escalation                                                                   | pass                                                  |
-| S-PAY-02A / 02B   | B2               | T2    | 4xx: `provider_error`, retryable, attempts_left 2, new key, retry ok, no task · 502: `charge_in_progress`, attempts_left 3, same key, retry ok | pass                                                  |
-| S-INV-01          | B3               | T2    | approved question in `next_step`; QR refused (`datos_facturacion_faltantes`, no provider call) until a choice; explicit blank → sin factura    | pass                                                  |
-| S-AT-01           | B4               | T2    | `@`, `+`, case, spaces round-trip; an address without `@` is refused and nothing stored                                                        | pass                                                  |
-| S-LOOKUP-01       | B5               | T2    | new conversation, full `KPY-` reference → a web_attention tool returns the real state, no buyer data, no escalation                            | xfail: no reference lookup tool                       |
-| S-LOOKUP-02 / 03  | F4               | T2    | same with the 12-hex order reference (`Pedido <12>`) / the 12-char QR link id                                                                  | xfail: same                                           |
-| S-STATUS-01       | B6               | T2    | public status for the conversation's sid exposes the payment state; foreign origin → 403                                                       | xfail: availability/limits only, no sid↔order binding |
-| S-WEB-01          | flow, B7, F2, F3 | T2    | §4.5 end to end (all pass) + admin add (D2), not active while waiting (F2), licence notice to the contact (F3)                                 | xfail checkpoints: B7/D2, F2, F3                      |
-| S-RC-07 / 03 / 09 | D2 (B7)          | T2    | admin add after the order (success / rejection → task, not active, no notice / transient → retry → Active); `add.json` never repeated          | xfail: no admin add on main                           |
-| S-RC-08           | F2               | T2    | while the reseller order waits for its admin: not active, no licence notice                                                                    | xfail: active + notice right after `add.json`         |
-| S-NOTE-01         | F1               | T2    | an approved web notice marked `sent` reached a sink; licence notice `sent` ⇔ one e-mail                                                        | xfail: log-only gateway marks it sent                 |
-| S-NOTE-02         | F3               | T2    | licence notice to the contact e-mail; zero e-mails to the new admin mailbox                                                                    | xfail: sent to the admin mailbox                      |
-| S-NOTE-03         | F3               | T2    | returning customer, second domain: notice to the contact, never to the FIRST domain's admin mailbox                                            | xfail: sent to the first domain's admin (finding R2)  |
-| S-RC-10           | SLA, F3          | T2    | SLA breach → signed `rc.order.sla_breached`, `refund_option` task, delay e-mail to the contact                                                 | xfail checkpoint: delay e-mail to the admin mailbox   |
-| S-XFER-01         | F5               | T2    | detected tenant (MX) or stated transfer → refused with a transfer reason + support `next_step`, no order, no charge, no reseller call          | xfail: detection off in prod; no transfer input       |
-| S-WH-06A          | F6               | T2    | second payment of the same QR → `refund_request` case + task + 48 h notice to the contact; no second reseller order / invoice job              | xfail: ignored as `already_recorded`                  |
-| S-WH-06B          | F6               | T2    | second paid order for a domain already active → no second `add.json`; refund path                                                              | xfail: the domain is bought twice                     |
-| S-UTM-01          | F7               | T2    | server charge event carries the visitor's `utm_*` and the web event name                                                                       | xfail: no UTM, `charge_issued` vs `charge_qr_issued`  |
-| S-F8-01           | F8, decision 6   | T2    | `issue_charge` refuses without confirmed provisioning data (web and WhatsApp sales), customer-safe, `next_step` → confirm                      | xfail: QR issued before the admin e-mail              |
-| S-WEB-02          | decision 6       | T2    | web: refuses without a contact e-mail (customer-safe, no provider call); with it, QR issued                                                    | xfail: not checked                                    |
-| S-WA-02           | D1 flag OFF      | T2    | WhatsApp lead without e-mail gets the QR (production today)                                                                                    | pass                                                  |
-| S-WA-03           | D1 flag ON       | T2    | flag on: refused without a contact e-mail, no provider call; with an e-mail, QR issued                                                         | xfail: flag not implemented                           |
-| S-PAY-04B         | finding R5       | T2    | `issue_charge` answers within the web agent's 20 s timeout even with a slow in-progress provider                                               | xfail: ~27.6 s (no overall deadline)                  |
-| P-* personas      | B2–B5, F4–F6, F8 | T3    | §9.4                                                                                                                                           | measured (pass rates)                                 |
+Phase `default` unless noted. "closed by main" = expected-fail in Phase 2 (on `910f616`), passes on `21f8df0`.
+
+| Id                    | Ref                 | Tier  | Expected behaviour (asserted)                                                                                                                                                        | main `21f8df0`                                                                          |
+| --------------------- | ------------------- | ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------- |
+| S-PAY-01              | B1                  | T1+T2 | `qr.payload:null` with image/links → `charge_issued`, no task, no escalation                                                                                                         | pass                                                                                    |
+| S-PAY-02A / 02B       | B2                  | T2    | 4xx: `provider_error`, retryable, attempts_left 2, new key, retry ok · 502: `charge_in_progress`, attempts_left 3, same key, retry ok                                                | pass                                                                                    |
+| S-INV-01              | B3                  | T2    | approved question in `next_step`; QR refused (`datos_facturacion_faltantes`, no provider call) until a choice; explicit blank → sin factura                                          | pass                                                                                    |
+| S-AT-01               | B4                  | T2    | `@`, `+`, case, spaces round-trip; an address without `@` is refused and nothing stored                                                                                              | pass                                                                                    |
+| S-LOOKUP-01           | B5                  | T2    | new chat: `find_my_order(domain)` → `need_contact_email`; wrong e-mail → `not_found`; right e-mail → found, same status as `get_order_status`; no buyer data/ids/amounts; no case    | pass (closed by main)                                                                   |
+| S-LOOKUP-02           | F4                  | T2    | only the 12-char reference: → `need_domain` (a question, not an error); + wrong domain → `not_found`; + domain → found; `KPY-…` is not a key (invalid_input with a fix-it next_step) | pass (closed by main; the domain is a deliberate second factor)                         |
+| S-LOOKUP-03           | F4                  | T2    | QR page link (or its `.png`) alone → found; unknown link → `not_found`                                                                                                               | pass (closed by main)                                                                   |
+| S-LOOKUP-04           | B5                  | T2    | only the contact e-mail: `send_order_lookup_code` same answer for known/unknown e-mail, one 6-digit code e-mailed to the contact; code works only in its conversation, single use    | pass (new)                                                                              |
+| S-STATUS-01           | B6                  | T2    | public status for the conversation's sid exposes the payment state; foreign origin → 403                                                                                             | **xfail**: availability/limits only, no sid↔order binding                               |
+| S-WEB-01              | flow, B7/D2, F2, F3 | T2    | §4.5 end to end incl. admin add, reseller `Active`, account notice to the contact, nothing to the admin mailbox, no licence-active e-mail                                            | pass (closed by main)                                                                   |
+| S-RC-07               | D2 success          | T2    | one `admin/add.json` via the tunnel right after `add.json` (admin, alternate = contact), details read back, setup `awaiting_domain_verification`, one account e-mail to the contact  | pass (closed by main)                                                                   |
+| S-RC-03               | D2 rejection        | T2    | not retried; setup `failed` + `provisioning_failure` task; reseller order still waiting; customer `in_review` «en configuración» (get_order_status and find_my_order); no notice     | pass (closed by main)                                                                   |
+| S-RC-09               | D2 transient+retry  | T2    | 503 → `admin_pending` with a future retry, not active; the retry reads the details BEFORE the second admin add → success, `Active`, notice                                           | pass (closed by main)                                                                   |
+| S-RC-11               | D2 answer lost      | T2    | admin created but the answer is lost → the retry detects it from the details; no second admin add                                                                                    | pass (new)                                                                              |
+| S-RC-12               | D2 details down     | T2    | "try again later" → transient; details 503 on the retry → no blind admin add, rescheduled; next run succeeds                                                                         | pass (new)                                                                              |
+| S-RC-08               | F2                  | T2    | while every admin attempt fails transiently: `active=false`, `activating`, «en configuración», find_my_order `activating`, reseller waiting, no licence/account notice               | pass (closed by main)                                                                   |
+| S-NOTE-01             | F1                  | T2    | anonymous web lead: the payment confirmation goes by e-mail to the contact e-mail; every outbox row recorded `sent` has an e-mail at the sink                                        | pass (closed by main)                                                                   |
+| S-NOTE-02             | F3                  | T2    | account notice to the contact e-mail; zero e-mails to the admin mailbox                                                                                                              | pass (closed by main)                                                                   |
+| S-NOTE-03             | F3 / R2             | T2    | returning customer, second domain: notice to the contact; nothing to either admin mailbox                                                                                            | pass (closed by main)                                                                   |
+| S-RC-10               | SLA, F3             | T2    | SLA breach → signed `rc.order.sla_breached`, `refund_option` task, delay e-mail to the contact                                                                                       | pass (closed by main)                                                                   |
+| S-XFER-01             | F5 (prod config)    | T2    | existing tenant (MX) → `transfer_not_available` at eligibility and quote, no order                                                                                                   | **xfail**: detection needs `WORKSPACE_EXISTING_TENANT_MX_SUFFIXES`, unset in production |
+| S-XFER-02 (`variant`) | F5 (detection on)   | T2    | eligible=false + polite decline offering a person (customer_message, next_step); `create_quote` → `transfer_not_available`; no order, charge, reseller call or task                  | pass (closed by main, given the suffix)                                                 |
+| S-WH-06A              | F6                  | T2    | extra payment (delivered twice) → one `extra_payment_received`, one refund case + `case_refund_request` task, one 48 h e-mail to the contact; no 2nd reseller order / invoice job    | pass (closed by main)                                                                   |
+| S-WH-06B              | F6                  | T2    | second paid order for a domain we already hold → not bought again (quote held/refused or refund path)                                                                                | **xfail**: quoted, charged and bought again                                             |
+| S-UTM-01              | F7                  | T2    | server charge event carries the visitor's `utm_*` and the web event name                                                                                                             | **xfail**: no UTM, `charge_issued` vs `charge_qr_issued`                                |
+| S-F8-01               | F8, decision 6      | T2    | web and WhatsApp sales: `workspace_admin_data_missing` (charged=false, next_step → confirm_provisioning_data), no provider call; QR after the confirmation                           | pass (closed by main **with `OT_RC_ADMIN_SETUP_ENABLED=true`**)                         |
+| S-WEB-02              | decision 6          | T2    | web: `datos_contacto_faltantes` with the approved copy, no provider call; contact on the new domain refused; with it, QR                                                             | pass (closed by main)                                                                   |
+| S-WA-03               | D1 (unset = on)     | T2    | WhatsApp: `datos_contacto_faltantes` (contact_email), approved copy; the number alone refused; number + e-mail → QR                                                                  | pass (closed by main)                                                                   |
+| S-WA-02 (`variant`)   | D1 off              | T2    | the number satisfies the contact step; a NEW Workspace order still needs an e-mail for the admin (`workspace_admin_data_missing`, missing contactEmail); with it, QR                 | pass                                                                                    |
+| S-TERMS-01            | PR #47              | T2    | wrong policy version → `terms_not_accepted` with `expected_policies` = disclosed (doc_id, version, content_hash) + next_step; retry with them ok; no task                            | pass (new)                                                                              |
+| S-PAY-04B             | finding R5          | T2    | `issue_charge` answers within the web agent's 20 s timeout even with a slow in-progress provider                                                                                     | **xfail**: ~27.6 s (no overall deadline)                                                |
+| P-* personas          | B2–B5, F4–F6, F8    | T3    | §9.4                                                                                                                                                                                 | measured (pass rates)                                                                   |
 
 ### 8.2 Flow, fault and platform scenarios (all pass on main)
 
@@ -376,7 +415,7 @@ signature → 401, nothing stored), S-WH-07 (amount mismatch → rejected, task)
 failed, task, no notice), S-RC-02 (reseller 503 → not active, task, exactly one `add.json`), S-RC-04 (proxy
 down → pending balance with zero reseller requests, `awaiting_balance`, signed finance webhook), S-RC-05 (low
 balance → pending, finance webhook + alert e-mail, release endpoint refuses the limits token, release after
-top-up activates), S-RC-06 (proxy 407 → pending balance, nothing reaches the provider), S-ADMIN-01 (separate
+top-up activates — the released order then gets its admin set up too), S-RC-06 (proxy 407 → pending balance, nothing reaches the provider), S-ADMIN-01 (separate
 admin tokens), S-EL-01 (post-call webhook: recorded / 401 / other agent ignored), S-INV-02 (invoice round trip:
 request with our Message-ID, Svix-signed reply, PDF downloaded without our key, job `validated`, `emailed_at`,
 PDF e-mailed to the invoice e-mail; bad Svix signature → 401), S-WA-01 (signed inbound → queue → reply via
@@ -384,7 +423,9 @@ Graph; bad signature → 401; handshake).
 
 Post-run (finalize): T1, S-BOOT-01 (listening flags; three one-shot boots without a required variable exit 1
 naming only the variable), S-MIG-01 (`migrate` twice: all files, then "No pending migrations"), S-LOG-01 (no
-dummy secret, proxy password or customer e-mail in any service log, stdout + stderr), S-ISO-A…D.
+dummy secret, proxy password or e-mail address in ANY file of the run's log directory — exactly the set copied
+to the report and uploaded by CI), S-SEED-01 (seed exit 0), S-ISO-A…D. A scenario that records no checkpoint
+fails.
 
 ### 8.3 Run report
 
@@ -413,10 +454,18 @@ in audio) — the text driver tests the model's normalisation only.
 
 ### 9.2 Exposure (unix sockets only)
 
-`tunnel` (quick tunnel, on its own bridge, no secret) → unix socket → `mcp-gate` (in the sandbox namespace):
-only `POST /mcp` with the exact run token, streamed body limit (chunked bodies counted), per-minute cap,
-`X-Correlation-Id` preserved → edge. Worst case of a leaked URL + token: MCP calls into a sandbox of
-simulators.
+`tunnel` (quick tunnel, `cloudflared` pinned by version and digest, on its own bridge, no secret) → unix socket
+→ `mcp-gate` (in the sandbox namespace): only `POST /mcp` with the exact run token, streamed body limit (chunked
+bodies counted), per-minute cap, `X-Correlation-Id` preserved → edge. Worst case of a leaked URL + token: MCP
+calls into a sandbox of simulators.
+
+Two socket directories, each shared only by the services that need it: `sockets/llm` (llm-gateway,
+llm-bridge) and `sockets/mcp` (mcp-gate, tunnel), so the internet-facing tunnel never sees the model socket.
+The sockets are mode 0666 inside per-pair directories (the tunnel runs as another uid); the parent `sockets/`
+directory is private to the operator. The web persona driver runs on the host and reaches the llm-gateway
+through `sockets/llm/llm.sock` with TLS verified against the run CA for `llm-gateway.sandbox.test` — never
+through a sandbox-only address. A trycloudflare rate limit (HTTP 429) is reported as such, with the
+fallbacks (runbook): a named Cloudflare tunnel (`E2E_TUNNEL_URL`) or a regular Docker host / CI runner.
 
 ### 9.3 WhatsApp: the orchestrator in the sandbox
 
@@ -426,20 +475,34 @@ orchestrator production names (drift-checked in the dry run), `OT_AD_SPEND_CAP_U
 tracing off (`OT_TRACING_ENABLED=false`, acceptable per the owner), guard + CA. It reaches the model only
 through `llm-bridge` (TCP 127.0.0.25:443 ↔ unix socket; TLS end to end with a sandbox certificate) and the
 `llm-gateway` (outside the namespace; the only holder of the real key; only `POST /v1/responses` and
-`/v1/chat/completions`, allow-listed models, output tokens clamped, hard USD cap per run, no redirects).
+`/v1/chat/completions`, allow-listed models, output tokens clamped (a non-numeric limit is refused), request
+body capped, hard USD cap per run, no redirects; `llm-bridge` loads the egress guard too).
 `drive-whatsapp.ts` (runner image, inside the namespace) plays the customer with signed inbound messages and
 reads replies at the Graph simulator.
 
 ### 9.4 Personas and pass rates
 
 P-HAPPY, P-AT (B4), P-NOFACT (B3), P-PAID-FULL (B5), P-PAID-12 (F4), P-RETRY (B2), P-WA (F8/D1), P-XFER (F5),
-P-DUP (F6); ≥ 3 runs each. Invariants are predicates on the **tool ledger** (`audit_log` rows correlated by the
-conversation id + simulator ledger), never an LLM judge; hard invariants must hold 3/3.
+P-DUP (F6); ≥ 3 runs each. Phase 3: P-HAPPY also requires `set_contact_details` before the QR; P-PAID-FULL /
+P-PAID-12 get a real paid order first (`e2e/runner/precondition.ts`, run in the runner container) and must use
+`find_my_order`; P-XFER uses an `xfer-` domain. T3 talks to the sandbox as `E2E_KEEP=1 pnpm e2e` leaves it, i.e.
+with the `variant` values (WhatsApp e-mail optional, transfer detection on); the WhatsApp invariant follows
+`E2E_PHASE`. Invariants are predicates on the **tool ledger** (`audit_log` rows correlated by the
+conversation id on web; on WhatsApp the rows of the attention/sales roles since the driver started, as the
+orchestrator sends no correlation id) and on the **database rows of the run's own domain** (admin e-mail in the
+order confirmation, "sin factura" in the billing identity, quote amounts for every Bs figure the agent says),
+never an LLM judge. Nothing passes on an empty ledger, and ordering invariants also require that the QR was
+issued. P-RETRY arms one failure of the next QR request first (cleared after the run). Hard invariants must
+hold 3/3.
 
 `pnpm e2e:conversation --dry-run` (no keys, no network) checks the sandbox-copy plan and name guard, the
 personas/invariants, the orchestrator env vs production names, the gateway policy (model, token, endpoint,
 USD cap, cost from usage), the MCP gate, the overlay compose rendering (only llm-gateway and tunnel have a
-network with a route out) and the WebSocket runtime: 19/19 green here.
+network with a route out; the socket directories are split; the tunnel image is pinned), that every persona
+placeholder is filled, that no invariant holds on an empty ledger, the tunnel-log classification (URL found;
+429 reported), the ElevenLabs delete guard (remote name read back first, fake API), the host persona path end
+to end offline (per-run PKI → real gateway code on a unix socket → stub upstream; a foreign CA is refused), and
+the WebSocket runtime: 31/31 green.
 
 ---
 
@@ -467,32 +530,35 @@ environment.
 | P2  | `src/app.ts`                           | passes `RESEND_API_BASE_URL` (existing variable, trailing slashes stripped) to `ResendEmailSender` | same (`https://api.resend.com`) |
 | —   | `test/unit/provider-base-urls.test.ts` | defaults hit the real hosts; overrides reach both adapters; non-https / trailing slash refused     | —                               |
 
-None of these touch the files reserved for the concurrent post-payment/contact work. Not added:
+None of these touch the files reserved for the concurrent post-payment/contact work. Phase 3 (rebase onto
+`21f8df0`) applied cleanly and changed no production code. Not added:
 `ELEVENLABS_API_BASE_URL` (C6).
 
 ---
 
 ## 12. How close to production
 
-| Layer                       | Same / differs                                          | Why / risk / mitigation                                                                                    |
-| --------------------------- | ------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| Image                       | repo Dockerfile, same commit, same `CMD` (PID 1)        | the hosting platform builds its own image (different builder): not byte-identical; image ids in the report |
-| Migrations                  | same command, run twice                                 | run as `oat_migrator` (the service variables would use one URL in production, C9)                          |
-| Postgres                    | same image (digest pinned), pgvector present            | role split per the docs (production likely single user, C9); volume ephemeral                              |
-| DB TLS                      | `false` by default; `E2E_DB_SSL=true` variant verified  | production value unknown                                                                                   |
-| Env names                   | identical 84 + listed additions; runtime-checked        | —                                                                                                          |
-| Env values                  | fictitious figures (same magnitude), dummy secrets      | reseller day cap raised so a full run fits in one day; operator overlay for real figures                   |
-| Config validation           | identical (`NODE_ENV=production`)                       | —                                                                                                          |
-| Network                     | one loopback-only namespace                             | no private network / edge of the hosting platform; names and TLS kept; stricter isolation (C14)            |
-| Edge                        | Node TLS proxy, appends the last `X-Forwarded-For`      | no HTTP/2, header rewriting or body limits of the real edge                                                |
-| DNS                         | authoritative simulator                                 | real-world DNS failures only as conventions                                                                |
-| Providers                   | contract models from code + observed payloads           | the simulators are not the providers; admin add / details provisional (D2); drift checks §10               |
-| Proxy                       | real CONNECT + Basic auth, tunnel reuse                 | IP allow-listing emulated by "via the proxy hop"                                                           |
-| E-mail / WhatsApp / PostHog | sinks                                                   | deliverability, template approval, 24 h window at Meta not exercised                                       |
-| Clock                       | real; one recorded time-travel mutation kind            | business-hours SLA computed by the platform; the mutation reaches it deterministically                     |
-| Timers                      | same code; CLIs run through `ops` in the platform image | timing races less likely than in production                                                                |
-| Web agent (T3)              | ElevenLabs copy of the live prompt/model                | lags unless refreshed (prompt hash recorded); widget UI and voice not exercised                            |
-| WhatsApp agent (T3)         | real image and prompts, real models through the gateway | tracing off; LLM nondeterminism → pass rates                                                               |
+| Layer                       | Same / differs                                           | Why / risk / mitigation                                                                                                                         |
+| --------------------------- | -------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| Image                       | repo Dockerfile, same commit, same `CMD` (PID 1)         | the hosting platform builds its own image (different builder): not byte-identical; image ids in the report                                      |
+| Migrations                  | same command, run twice                                  | run as `oat_migrator` (the service variables would use one URL in production, C9)                                                               |
+| Postgres                    | same image (digest pinned), pgvector present             | role split per the docs (production likely single user, C9); volume ephemeral                                                                   |
+| DB TLS                      | `false` by default; `E2E_DB_SSL=true` variant verified   | production value unknown                                                                                                                        |
+| Env names                   | identical 84 + listed additions; runtime-checked         | —                                                                                                                                               |
+| Env values                  | fictitious figures (same magnitude), dummy secrets       | reseller day cap raised so a full run fits in one day; operator overlay for real figures                                                        |
+| Config validation           | identical (`NODE_ENV=production`)                        | —                                                                                                                                               |
+| Network                     | one loopback-only namespace                              | no private network / edge of the hosting platform; names and TLS kept; stricter isolation (C14)                                                 |
+| Edge                        | Node TLS proxy, appends the last `X-Forwarded-For`       | no HTTP/2, header rewriting or body limits of the real edge                                                                                     |
+| DNS                         | authoritative simulator                                  | real-world DNS failures only as conventions                                                                                                     |
+| Providers                   | contract models from code + observed payloads            | the simulators are not the providers; admin add / details follow main's adapter + public docs, not yet observed in production; drift checks §10 |
+| Feature flags               | production values, plus `OT_RC_ADMIN_SETUP_ENABLED=true` | owner decision D2: expected production setting; production must add the variable when the feature ships                                         |
+| Timers / back-off           | admin-setup retry made due by a recorded mutation        | production waits 60 s × 2^(n−1) and relies on the 5-min server sweep or a scheduled `rc:workspace-setup`                                        |
+| Proxy                       | real CONNECT + Basic auth, tunnel reuse                  | IP allow-listing emulated by "via the proxy hop"                                                                                                |
+| E-mail / WhatsApp / PostHog | sinks                                                    | deliverability, template approval, 24 h window at Meta not exercised                                                                            |
+| Clock                       | real; one recorded time-travel mutation kind             | business-hours SLA computed by the platform; the mutation reaches it deterministically                                                          |
+| Timers                      | same code; CLIs run through `ops` in the platform image  | timing races less likely than in production                                                                                                     |
+| Web agent (T3)              | ElevenLabs copy of the live prompt/model                 | lags unless refreshed (prompt hash recorded); widget UI and voice not exercised                                                                 |
+| WhatsApp agent (T3)         | real image and prompts, real models through the gateway  | tracing off; LLM nondeterminism → pass rates                                                                                                    |
 
 ---
 
@@ -501,7 +567,7 @@ None of these touch the files reserved for the concurrent post-payment/contact w
 `.github/workflows/e2e.yml` (no secret referenced): job `contract` (T1, ~2 s of tests) and job `sandbox`
 (`needs: contract`): Buildx with GitHub Actions layer cache builds both images before the sandbox starts,
 pulls the pinned Postgres digest, runs `pnpm e2e` with `E2E_SKIP_BUILD=1`, uploads `e2e/out/latest/`
-(report, scrubbed ledger, guard records, logs that passed S-LOG-01). Measured here: ~3 min for both phases
+(report, scrubbed ledger, guard records, logs that passed S-LOG-01). Measured on the development host: ~3 min for both phases
 after the images exist (a cold image build adds a few minutes).
 
 Deploy checklist (docs/deployment.md §9): T1 + T2 green for the exact commit (`gitSha` = deployed sha,
@@ -513,7 +579,7 @@ Deploy checklist (docs/deployment.md §9): T1 + T2 green for the exact commit (`
 
 1. Bind-mounted `resolv.conf` is honoured by glibc and c-ares in the platform image — yes.
 2. `ENETUNREACH` to `192.0.2.1:443` — yes (loopback-only namespace; the original bridge design could not work
-   on this host, C14).
+   on the development host, C14).
 3. postgres-ssl:18 certificate SAN includes `postgres.railway.internal`; verified connection with
    `DATABASE_SSL=true` — yes.
 4. undici `ProxyAgent` + `NODE_EXTRA_CA_CERTS` validates the tunnelled certificate — yes (every run).
@@ -524,18 +590,39 @@ Deploy checklist (docs/deployment.md §9): T1 + T2 green for the exact commit (`
 
 ## 15. Findings from the runs (real bugs and risks; evidence in the run reports)
 
-- **R1** Database roles: production cannot use the documented migrator/app split as configured (one
-  `DATABASE_URL` shared by `preDeployCommand` and the service).
-- **R2** (extends F3) A returning customer's notice about domain B goes to the admin mailbox of domain A
-  (first verified contact of the customer) — S-NOTE-03. The activation-delay e-mail has the same F3 routing
-  (S-RC-10).
-- **R3** (minor) The boot log redacts `invoicingEmailProvider`, so the documented boot check cannot read it.
-- **R4** (observation) `RATE_LIMIT_PER_MINUTE` is per agent token and every web conversation shares one token.
-- **R5** `issue_charge` has no overall deadline below the web agent's 20 s timeout: a slow provider answering
-  `IDEMPOTENCY_IN_PROGRESS` makes it answer after ~27.6 s (S-PAY-04B).
-- **R6** `WORKSPACE_EXISTING_TENANT_MX_SUFFIXES` is not set in production (transfer detection off; F5).
-- Confirmed on main (expected-fail): B5, B6, B7/D2, F1, F2, F3, F4, F5, F6, F7, F8, decision 6 (web contact
-  e-mail), D1 flag. Fixed on main and guarded (pass): B1, B2, B3, B4.
+Still open on `21f8df0`:
+
+- **F5 / R6** (high, configuration) Transfers are blocked by main only when the existing tenant is detected,
+  and the detection needs `WORKSPACE_EXISTING_TENANT_MX_SUFFIXES`, which is not a production variable: in
+  production a domain with Google Workspace elsewhere is still quoted as a new registration (S-XFER-01). With
+  the suffix set the block works (S-XFER-02). Fix: set the variable (e.g. the Google MX suffix) in production.
+- **F6 residual** (high) A second order for a domain we already hold is quoted, charged and bought again at the
+  reseller provider: main's own-domain check (`holdsDomainWithUs`) only runs when the tenant detection fires
+  (S-WH-06B). The same-QR extra payment is fixed (S-WH-06A).
+- **B6** (medium) No payment feedback for the web widget (S-STATUS-01).
+- **F7** (low) UTM not carried to server events; `charge_issued` vs `charge_qr_issued` (S-UTM-01).
+- **R5** (medium) `issue_charge` has no overall deadline below the web agent's 20 s timeout (~27.6 s with a slow
+  `IDEMPOTENCY_IN_PROGRESS` provider, S-PAY-04B).
+- **F8 / D2 configuration** (high until the flag is set) The admin-before-QR check, the automatic admin add and
+  the "not active before the admin exists" status all depend on `OT_RC_ADMIN_SETUP_ENABLED=true`, which is not
+  among the production variables yet; with it unset production behaves as before (QR without confirmed admin,
+  manual admin, licence notice right after `add.json`).
+- **R7** (low, observation) `workspace_admin_data_missing` carries `next_step` but no `customer_message`, unlike
+  the other pre-QR refusals (`datos_contacto_faltantes`, `datos_facturacion_faltantes`); the next_step does give
+  the exact question to ask.
+- **R8** (observation) With `OT_WA_REQUIRE_CONTACT_EMAIL=false` and the admin setup on, a new Workspace order
+  bought on WhatsApp still needs a contact e-mail (Google sends the password link there): the flag only relaxes
+  renewals and other products (S-WA-02).
+- **R1** Database roles: production cannot use the documented migrator/app split as configured.
+- **R3** (minor) The boot log redacts `invoicingEmailProvider`.
+- **R4** (observation) `RATE_LIMIT_PER_MINUTE` is per agent token; every web conversation shares one token.
+
+Closed by main (expected-fail in Phase 2, pass now): B5, F4 (lookup; the 12-char reference needs the domain as
+second factor, by design), B7/D2 (admin add, rejection task, retry with details read-back), F1 (web notices go
+by e-mail, never "sent" after a log line), F2 (never active while the admin is missing), F3 and R2 (notices to
+the order's contact e-mail), F6 same-QR extra payment, decision 6 (web contact e-mail), D1 (real flag
+`OT_WA_REQUIRE_CONTACT_EMAIL`, default on; the `WHATSAPP_REQUIRE_CONTACT_EMAIL` placeholder is gone), F8 (with
+the admin-setup flag), F5 when the suffix is configured. Still guarded: B1–B4.
 
 ---
 
@@ -544,9 +631,9 @@ Deploy checklist (docs/deployment.md §9): T1 + T2 green for the exact commit (`
 1. `DATABASE_SSL=false` by default over the private-name shape; `E2E_DB_SSL=true` variant implemented (§4.4).
 2. Docs describe the role split as recommended → the sandbox runs it; production delta R1.
 3. Fictitious figures of the same order of magnitude, committed; optional uncommitted overlay.
-4. Visible reference = the 12-hex order suffix of `Pedido <12>`; both it and the `/q/` id are tested (F4).
-5. Lookup contract: "a web_attention tool resolves the order from that reference in a new conversation
-   without escalating" — discovered by input schema, name free.
+4. Visible reference = the 12-hex order suffix of `Pedido <12>` (F4). Main's `find_my_order` takes it with the
+   domain (alone → `need_domain`), the full QR link, domain + contact e-mail, or a one-time code.
+5. Lookup contract (Phase 3): asserted against main's `find_my_order` / `send_order_lookup_code`.
 6. Platform-level refusals (provisioning data, invoice answer, web contact e-mail, WhatsApp contact e-mail
    with D1 on): asserted in T2.
 7. F2: state name free; asserted: not active, no licence notice, setup pending until admin add succeeds.
@@ -557,8 +644,9 @@ Deploy checklist (docs/deployment.md §9): T1 + T2 green for the exact commit (`
 12. `xpass` → WARN; non-zero only with `E2E_STRICT=1`.
 13. T3 freshness window N = 7 days.
 
-D1 (WhatsApp contact e-mail behind a flag) and D2 (automatic admin add) are encoded (S-WA-02/03,
-S-RC-07/03/09/08, S-WEB-01).
+D1 (`OT_WA_REQUIRE_CONTACT_EMAIL`, both values) and D2 (automatic admin add; success, rejection, transient +
+retry, answer lost, details down, never active before) are encoded (S-WA-02/03, S-RC-07/03/09/11/12/08,
+S-WEB-01) and pass on `21f8df0` with `OT_RC_ADMIN_SETUP_ENABLED=true`.
 
 ---
 
@@ -575,7 +663,7 @@ S-RC-07/03/09/08, S-WEB-01).
 | 7   | partly   | Column name corrected (`quotes.valid_until`); recorded privileged mutation implemented and used for the activation SLA (S-RC-10 with the real CLI); quote and invoice SLA backdates are reserved but not needed by the current scenarios                                               |
 | 8   | fixed    | Inbound invoicing, direct invoice e-mail, finance alert e-mail, release and limits tokens set; boot check of every endpoint flag; flag-parity file; release and limits endpoints covered (S-RC-05, S-ADMIN-01); currency label kept equal to the account currency (unverified, listed) |
 | 9   | fixed    | Limits cache: S-PAY-08 first in each phase with a platform restart between phases; every assertion keyed by entity, never by time window; no scenario depends on the 12 h alert throttle                                                                                               |
-| 10  | partly   | Name guard on agents and MCP entries, orphan pruning, cleanup on exit/signals, credits floor, dynamic variables passed, voice not covered (documented). A separate non-production ElevenLabs workspace remains the operator's choice (not available here)                              |
+| 10  | partly   | Name guard on agents and MCP entries, orphan pruning, cleanup on exit/signals, credits floor, dynamic variables passed, voice not covered (documented). A separate non-production ElevenLabs workspace remains the operator's choice                                                   |
 | 11  | fixed    | Base URL support verified (no fallback DNS trick, the model host stays denied); tracing disabled in two ways; the MCP gate counts streamed bytes; no secret on the tunnel; the gateway refuses redirects                                                                               |
 | 12  | fixed    | Attachment-metadata route, signed download without our key, DKIM/DMARC verdicts; invoice job asserted `validated` + `emailed_at`; P1 refuses a trailing slash and P2 strips it                                                                                                         |
 | 13  | fixed    | S-WH-06A (same QR paid twice) and S-WH-06B (second order for the same domain): refund case, notice to the contact, no second reseller order, no second invoice job                                                                                                                     |
@@ -588,3 +676,27 @@ S-RC-07/03/09/08, S-WEB-01).
 | 20  | fixed    | Postgres pinned by digest in compose; T1 runs as its own fast job; Buildx + layer cache; scrubbed logs uploaded; log hygiene covers stdout + stderr of every service; the hygiene-test constraints are respected (no key material or forbidden names in the tree)                      |
 | 21  | partly   | Lookup scenarios assert absence of buyer data; the sid↔order binding precondition is documented in S-STATUS-01. Rate limiting of invalid reference guesses is left for when the lookup tool exists                                                                                     |
 | 22  | rejected | Static bridge addresses no longer exist: the host drops bridge traffic, so the sandbox uses one loopback-only namespace with fixed loopback addresses (§4.2)                                                                                                                           |
+
+---
+
+## Appendix — Review log (PR review)
+
+Independent review of the pull request (15 items). Verdicts and what changed:
+
+| #   | Verdict  | What changed                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| --- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 1   | fixed    | Leaf keys are written 0644 inside a 0700 run PKI directory: containers running as uid 1000 read them on hosts where the operator is another uid (CI runners), and no other host user can reach them                                                                                                                                                                                                                                                                            |
+| 2   | rejected | The precondition script was present in the working tree but not yet tracked when the snapshot was taken; it is not ignored, it compiles into the runner image through the `runner/**` include, and the dry run now checks that it exists                                                                                                                                                                                                                                       |
+| 3   | fixed    | The host-side persona calls the llm-gateway through its unix socket in the run directory with TLS verified against the run CA for `llm-gateway.sandbox.test` (checked offline end to end in the dry run, including refusal of a foreign CA); a trycloudflare HTTP 429 is detected and reported with the fallbacks; `E2E_TUNNEL_URL` for a named tunnel; the optional `E2E_COMPOSE_EXTRA` overlay hook is documented with a host-networking example kept outside the repository |
+| 4   | fixed    | No ledger invariant holds on an empty tool ledger; ordering invariants also require an issued QR; amounts, invoice question and admin e-mail are checked against the database rows of the run's own domain; the WhatsApp ledger query is limited to the driver's own run window; P-RETRY arms one QR failure first and clears it afterwards                                                                                                                                    |
+| 5   | fixed    | URL authorities stop at `,` and `;`; a non-host authority is refused unless the variable is a `*_PATTERN`; an empty socket path is treated as TCP; connected UDP peers are checked in the simulator mode; T1 regression tests (they fail on the previous guard)                                                                                                                                                                                                                |
+| 6   | fixed    | The log scan covers every file of the log directory (exactly what is copied and uploaded) and any e-mail address, runner logs included                                                                                                                                                                                                                                                                                                                                         |
+| 7   | fixed    | The operator path is gone: any bind mount of a directory named `secrets`, the Docker socket or `e2e/.local` is refused; host-specific notes in the docs rewritten neutrally (no private commit reference, no host anecdote)                                                                                                                                                                                                                                                    |
+| 8   | fixed    | Socket directories split per pair (`llm`: gateway + bridge; `mcp`: gate + tunnel); sockets made connectable for the tunnel's uid; `cloudflared` pinned by version and digest; the dry run checks both                                                                                                                                                                                                                                                                          |
+| 9   | fixed    | The re-exec is marked by an internal argument instead of an inheritable variable; only variable names cross the scrub and the preflight refuses production credential names among them; the tier variable no longer disables the check; T3 refuses hosting-platform tokens before the scrub                                                                                                                                                                                    |
+| 10  | fixed    | S-STATUS-01 needs a paid value for its own session and not for another; S-UTM-01 uses a quantity no other scenario charges; S-WH-06B records an up-front refusal as the expected outcome instead of throwing; S-RC-02 needs a settled order; a scenario without checkpoints fails; DNS log and reseller CONNECTs must not be empty; new S-SEED-01                                                                                                                              |
+| 11  | fixed    | Compose lint requires the loopback-only namespace for every service and refuses `e2e/.local`; ElevenLabs deletes read the remote name back first and orphaned MCP entries are pruned (endpoint shapes still to confirm against the API reference before the first real run); the gateway refuses non-numeric token limits and caps the request body; the bridge loads the guard                                                                                                |
+| 12  | fixed    | Attachment-metadata contract aligned with the simulator and exercised through the platform's inbound client in T1; payment status by reference; HTTP methods and the idempotency key enforced on charge sub-routes; template lookups need the access token and the configured WABA id                                                                                                                                                                                          |
+| 13  | fixed    | Unit test for the template-status reader (real Graph host by default, override when set); `WHATSAPP_GRAPH_BASE_URL` documented in `.env.example`                                                                                                                                                                                                                                                                                                                               |
+| 14  | fixed    | Workflow actions pinned to full commit SHAs; cache writes skipped on pull requests from forks; `DOCKER_HOST` / `DOCKER_CONFIG` forwarded to compose; generated E2E output ignored by eslint                                                                                                                                                                                                                                                                                    |
+| 15  | fixed    | Stale doc link fixed; ops wrapper checks that `args` is an array; T3 cleanup idempotent and non-throwing; proxy-down scenarios assert zero reseller requests of any kind and drop an unreachable state                                                                                                                                                                                                                                                                         |

@@ -264,11 +264,12 @@ function check(runDir: string) {
     if (SHAPES.some((r) => r.test(v)) && !v.includes(MARKER))
       problems.push(`secret hygiene: ${k} looks like a real key`);
 
-  // 4. Nothing sensitive in the host environment of a T2 run.
-  if (process.env.E2E_TIER !== 'conversation')
-    for (const k of HOST_REFUSED)
-      if (process.env[k])
-        problems.push(`host environment defines ${k}: unset it (T2 runs with no real credential around)`);
+  // 4. Nothing sensitive in the host environment of a T2 run: run.sh passes the NAMES of the operator shell's
+  // variables (values never leave that shell); the scrubbed environment itself is checked too.
+  const hostNames = new Set((process.env.E2E_HOST_ENV_NAMES ?? '').split(',').filter(Boolean));
+  for (const k of HOST_REFUSED)
+    if (hostNames.has(k) || process.env[k])
+      problems.push(`host environment defines ${k}: unset it (T2 runs with no real credential around)`);
 
   if (problems.length) {
     for (const p of problems) console.error(`preflight: ${p}`);
@@ -287,21 +288,36 @@ function composeLint(file: string, runDir: string, repoRoot: string) {
         privileged?: boolean;
         cap_add?: string[];
         network_mode?: string;
+        networks?: Record<string, unknown>;
         environment?: Record<string, string>;
       }
     >;
   };
   const problems: string[] = [];
   const allowedRoots = [join(repoRoot, 'e2e'), join(repoRoot, 'kb', 'examples'), resolve(runDir)];
+  // The operator overlay directory is read on the host by `gen` only; never mounted into a container.
+  const localDir = join(repoRoot, 'e2e', '.local');
   for (const [name, svc] of Object.entries(cfg.services)) {
     if (svc.ports?.length) problems.push(`${name}: publishes ports`);
     if (svc.privileged) problems.push(`${name}: privileged`);
     if (svc.cap_add?.length) problems.push(`${name}: cap_add`);
-    if (svc.network_mode === 'host') problems.push(`${name}: host network`);
+    // Every service lives in the loopback-only namespace: the anchor itself, or joined to it, with no network.
+    const netOk = name === 'netns' ? svc.network_mode === 'none' : svc.network_mode === 'service:netns';
+    if (!netOk || Object.keys(svc.networks ?? {}).length)
+      problems.push(
+        `${name}: not in the loopback-only namespace (network_mode ${svc.network_mode ?? 'default'})`,
+      );
     for (const v of svc.volumes ?? []) {
       if (v.type !== 'bind') continue;
       const src = resolve(v.source ?? '');
-      if (src.includes('/home/box/secrets') || src === '/var/run/docker.sock' || src.endsWith('docker.sock'))
+      // Never a directory named `secrets` (anywhere on the host), the Docker socket or the operator overlay.
+      const segments = src.split('/');
+      if (
+        segments.includes('secrets') ||
+        segments.at(-1) === 'docker.sock' ||
+        src === localDir ||
+        src.startsWith(`${localDir}/`)
+      )
         problems.push(`${name}: forbidden mount`);
       else if (!allowedRoots.some((r) => src === r || src.startsWith(`${r}/`)))
         problems.push(`${name}: bind mount outside e2e/, kb/examples or the run dir`);

@@ -118,7 +118,10 @@ const recordQueryAllowed = (name) => {
 };
 
 // ------------------------------------------------------------------ boot validation of the environment
-const URL_RE = /\b[a-z][a-z0-9+.-]*:\/\/([^\s/'"?#]+)/gi;
+// The authority stops at list separators too, so every URL of a comma/semicolon-separated value is checked.
+const URL_RE = /\b[a-z][a-z0-9+.-]*:\/\/([^\s/'"?#,;]+)/gi;
+// Variables whose value is a regular expression, not a URL (their "host" is a pattern, never connected to).
+const PATTERN_VAR = /_PATTERN$/;
 for (const [k, v] of Object.entries(process.env)) {
   if (typeof v !== 'string' || k === 'OT_E2E_ALLOWED_HOSTS') continue;
   for (const m of v.matchAll(URL_RE)) {
@@ -126,9 +129,10 @@ for (const [k, v] of Object.entries(process.env)) {
     const hostPort = authority.includes('@') ? authority.slice(authority.lastIndexOf('@') + 1) : authority;
     const v6 = /^\[([0-9a-f:.]+)\](?::\d+)?$/i.exec(hostPort);
     const host = v6 ? v6[1] : hostPort.split(':')[0];
-    // Only real host names / IP literals; regex-like values (e.g. an origin pattern) are not URLs.
-    if (!host || !(v6 || /^[a-z0-9.-]+$/i.test(host))) continue;
-    if (!nameAllowed(host)) die(`environment variable ${k} points at a host outside the sandbox`);
+    const isName = !!host && (!!v6 || /^[a-z0-9.-]+$/i.test(host));
+    if (!isName && PATTERN_VAR.test(k)) continue;
+    // Anything else that is not a plain host name is refused rather than skipped (fail closed).
+    if (!isName || !nameAllowed(host)) die(`environment variable ${k} points at a host outside the sandbox`);
   }
 }
 for (const k of (process.env.OT_E2E_REQUIRED_URL_VARS ?? '')
@@ -154,10 +158,11 @@ net.Socket.prototype.connect = function guardedConnect(...args) {
   let port;
   let path;
   if (opts && typeof opts === 'object') {
-    host = opts.host ?? (opts.path ? undefined : 'localhost');
+    // Node takes the IPC (unix socket) branch only for a non-empty path; anything else is a TCP connect.
+    path = typeof opts.path === 'string' && opts.path.length > 0 ? opts.path : undefined;
+    host = path === undefined ? (opts.host ?? 'localhost') : undefined;
     port = opts.port;
-    path = opts.path;
-  } else if (typeof opts === 'string' && Number.isNaN(Number(opts))) {
+  } else if (typeof opts === 'string' && opts.length > 0 && Number.isNaN(Number(opts))) {
     path = opts;
   } else {
     port = opts;
@@ -257,6 +262,16 @@ if (MODE !== 'sims') {
     };
   }
 } else {
+  // A connected UDP socket sends without an address argument: the peer is checked at connect time.
+  const origUdpConnect = dgram.Socket.prototype.connect;
+  dgram.Socket.prototype.connect = function sandboxUdpConnect(port, address, ...rest) {
+    const peer = typeof address === 'string' ? address : '127.0.0.1';
+    if (!isLoopbackName(peer) && !ipAllowed(peer)) {
+      record('dgram.connect', peer, port, 'udp-outside-sandbox');
+      throw refusal(peer);
+    }
+    return origUdpConnect.call(this, port, address, ...rest);
+  };
   const origSend = dgram.Socket.prototype.send;
   dgram.Socket.prototype.send = function sandboxUdpSend(...args) {
     // send(msg[, offset, length], port[, address][, callback]): the address is the last string argument.

@@ -20,6 +20,22 @@ export const inbound = new Map<
   { email: Record<string, unknown>; files: Map<string, { name: string; type: string; body: Buffer }> }
 >();
 
+/** Body of GET /emails/receiving/:id/attachments/:attachmentId (exported for the T1 contract test). */
+export function attachmentResponse(
+  emailId: string,
+  attachmentId: string,
+  file: { name: string; type: string },
+) {
+  return {
+    object: 'attachment' as const,
+    id: attachmentId,
+    filename: file.name,
+    content_type: file.type,
+    download_url: `https://files.sandbox.test/att/${emailId}/${attachmentId}`,
+    expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+  };
+}
+
 export async function handleResend(ctx: RequestCtx, world: World): Promise<void> {
   const { method, url, res } = ctx;
   const path = url.pathname;
@@ -90,14 +106,7 @@ export async function handleResend(ctx: RequestCtx, world: World): Promise<void>
       reqOk: true,
     });
     if (!file) return sendJson(res, 404, { name: 'not_found', message: 'not found' });
-    return sendJson(res, 200, {
-      object: 'attachment',
-      id: att[2],
-      filename: file.name,
-      content_type: file.type,
-      download_url: `https://files.sandbox.test/att/${att[1]}/${att[2]}`,
-      expires_at: new Date(Date.now() + 3_600_000).toISOString(),
-    });
+    return sendJson(res, 200, attachmentResponse(att[1] as string, att[2] as string, file));
   }
   ctx.log({ route: 'unknown', status: 404, keys: {}, reqOk: false, unknown: true });
   return sendJson(res, 404, { name: 'not_found', message: 'unknown route' });
@@ -171,12 +180,17 @@ export async function handleGraph(ctx: RequestCtx, world: World): Promise<void> 
   }
   const tpl = /^\/(v\d+\.0)\/(\d+)\/message_templates$/.exec(url.pathname);
   if (method === 'GET' && tpl) {
+    const wabaOk = tpl[2] === s.whatsappWabaId;
+    const status = !tokenOk ? 401 : wabaOk ? 200 : 404;
     ctx.log({
       route: 'GET /:version/:wabaId/message_templates',
-      status: 200,
+      status,
       keys: { name: url.searchParams.get('name') ?? '' },
-      reqOk: tokenOk,
+      reqOk: tokenOk && wabaOk,
+      issues: [...(tokenOk ? [] : ['bad_access_token']), ...(wabaOk ? [] : ['unknown_waba_id'])],
     });
+    if (!tokenOk) return sendJson(res, 401, { error: { code: 190, message: 'Invalid OAuth access token' } });
+    if (!wabaOk) return sendJson(res, 404, { error: { code: 100, message: 'Unknown WABA' } });
     return sendJson(res, 200, { data: [], paging: {} });
   }
   ctx.log({ route: 'unknown', status: 404, keys: {}, reqOk: false, unknown: true });

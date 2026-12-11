@@ -94,4 +94,25 @@ describe('provider base URL overrides', () => {
     ]);
     await app.close();
   });
+
+  it('read WhatsApp template status from the real Graph host by default and from the override when set', async () => {
+    for (const [override, host] of [
+      [undefined, 'https://graph.facebook.com'],
+      ['https://graph.example.test', 'https://graph.example.test'],
+    ] as const) {
+      const calls = stubFetch({ data: [{ name: 'licencia_activa', status: 'APPROVED', language: 'es' }] });
+      const app = await buildApp(
+        loadConfig({
+          ...WHATSAPP,
+          LICENSE_ACTIVE_WA_TEMPLATE: 'licencia_activa',
+          ...(override ? { WHATSAPP_GRAPH_BASE_URL: override } : {}),
+        }),
+      );
+      await app.services.ctx.whatsapp?.templateStatus?.lookup('licencia_activa', 'es');
+      expect(calls).toHaveLength(1);
+      expect(calls[0]?.startsWith(`${host}/v27.0/100000000000002/message_templates?`)).toBe(true);
+      await app.close();
+      vi.unstubAllGlobals();
+    }
+  });
 });

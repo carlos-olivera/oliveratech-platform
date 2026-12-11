@@ -11,6 +11,7 @@ import {
   acceptTerms,
   confirmAdmin,
   setBilling,
+  setContact,
 } from '../flows.js';
 
 async function chargeIssued(
@@ -181,47 +182,61 @@ export const WEBHOOKS: ScenarioDef[] = [
     title:
       'A second payment of the same QR opens a refund case and notifies the customer (never silently ignored)',
     expected:
-      'refund_request case + board task for the order; a 48 h refund notice e-mailed to the contact e-mail (never the admin mailbox); ' +
-      'no second reseller order and no second invoice job',
-    knownBug: 'F6: the second payment is ignored as already_recorded (no case, no notice)',
+      'extra_payment_received ledger entry (refund due); refund_request case + board task case_refund_request; one e-mail to the contact ' +
+      'e-mail promising the refund within 48 h (never the admin mailbox); a redelivery adds nothing; no second reseller order, no second invoice job',
     timeoutMs: 90_000,
     run: async (t) => {
       const { p } = await purchaseToActive(t);
-      const second = (await pay(t, p, { secondPayment: true })) as Json;
-      t.check('second payment delivery accepted', second.results?.[0]?.status === 200);
+      // The extra payment's event is delivered twice: the redelivery must add nothing.
+      const second = (await pay(t, p, { secondPayment: true, deliveries: 2 })) as Json;
+      t.check(
+        'second payment deliveries accepted (twice, same event id)',
+        second.results?.length === 2 && second.results.every((r: Json) => r.status === 200),
+      );
       const ev = await t.waitFor('second event processed', async () => {
         const row = await t.one<Json>('select status, outcome from payment_events where event_id = $1', [
           second.results?.[0]?.eventId,
         ]);
         return row && row.status !== 'pending' ? row : null;
       });
-      const refundCase = await t.one<Json>(
+      t.check(
+        'processed as an extra payment (refund due)',
+        /^extra_payment_refund_due/.test(String(ev?.outcome)),
+        ev,
+      );
+      const entry = await t.db<Json>(
+        "select id from ledger_entries where order_id = $1 and kind = 'extra_payment_received'",
+        [p.orderId],
+      );
+      t.check('one extra_payment_received ledger entry', entry.length === 1, entry.length);
+      const refundCase = await t.db<Json>(
         "select status from cases where order_id = $1 and category = 'refund_request'",
         [p.orderId],
       );
-      t.knownBug(
-        'refund_request case opened',
-        !!refundCase,
-        'F6: no refund case for a duplicate payment',
-        ev,
+      t.check('one refund_request case (the redelivery added none)', refundCase.length === 1, refundCase);
+      const task = await t.db<Json>(
+        "select id from board_tasks where order_id = $1 and reason = 'case_refund_request'",
+        [p.orderId],
       );
+      t.check('board task for a person', task.length === 1, task.length);
       const notice = await t.waitFor(
         'refund notice',
         async () => {
           const l = await t.ledger(
-            (e) =>
-              e.route === 'POST /emails' &&
-              e.keys.to === p.contactEmail &&
-              /reembolso|devoluci/i.test(e.keys.subject ?? ''),
+            (e) => e.route === 'POST /emails' && e.keys.tag === 'extra_payment_refund',
           );
           return l.length ? l : null;
         },
         8000,
       );
-      t.knownBug(
-        '48 h refund notice to the contact e-mail',
-        !!notice,
-        'F6: the customer is never told (the FAQ promises a refund in 48 h)',
+      t.check(
+        'one 48 h refund notice to the contact e-mail',
+        notice?.length === 1 &&
+          notice[0]?.keys.to === p.contactEmail &&
+          JSON.stringify(notice[0]?.body ?? '').includes('48 horas'),
+        notice?.map((e) =>
+          e.keys.to === p.adminEmail ? 'admin' : e.keys.to === p.contactEmail ? 'contact' : 'other',
+        ),
       );
       const add = await t.ledger(
         (e) => e.route === 'POST /api/gapps/:region/add.json' && e.keys.domain === p.domain,
@@ -239,19 +254,40 @@ export const WEBHOOKS: ScenarioDef[] = [
     tier: 'T2',
     title: 'A second paid order for a domain that already has an active licence is not provisioned again',
     expected:
-      'no second reseller add.json for the same domain; the second payment opens a refund case (or the second quote is refused up front)',
+      'no second reseller add.json for the same domain; the second quote is held/refused up front (or its payment opens a refund case)',
     knownBug:
-      'F6: a second order for the same domain is quoted, charged and provisioned again (second add.json)',
+      'F6 (residual): the own-domain check of main (holdsDomainWithUs) only runs when the existing-tenant detection fires; a second order ' +
+      'for a domain we already hold is quoted, charged and bought again at the reseller provider',
     timeoutMs: 120_000,
     run: async (t) => {
       const first = await purchaseToActive(t);
-      const p2 = await startPurchase(t, { domain: first.p.domain, contactEmail: first.p.contactEmail });
-      await acceptTerms(t, p2);
-      await confirmAdmin(t, p2);
-      await setBilling(t, p2);
-      const c = await issueCharge(t, p2);
-      if (c.ok) await pay(t, p2);
-      await waitState(t, p2.orderId, ['active', 'failed', 'awaiting_human', 'awaiting_balance'], 20_000);
+      t.check('first order active', first.final?.state === 'active', first.final?.state);
+      // An up-front refusal (eligibility or quote) is the expected fix: it must record an xpass, not throw.
+      let p2: Awaited<ReturnType<typeof startPurchase>> | null = null;
+      let refusedUpFront: string | null = null;
+      try {
+        p2 = await startPurchase(t, { domain: first.p.domain, contactEmail: first.p.contactEmail });
+      } catch (e) {
+        const msg = (e as Error).message;
+        if (!/^(domain not eligible|check_eligibility failed|create_quote failed)/.test(msg)) throw e;
+        refusedUpFront = msg.slice(0, 200);
+      }
+      let chargeOk = false;
+      let refundCase: Json | null = null;
+      if (p2) {
+        await acceptTerms(t, p2);
+        await confirmAdmin(t, p2);
+        await setBilling(t, p2);
+        await setContact(t, p2);
+        const c = await issueCharge(t, p2);
+        chargeOk = c.ok;
+        if (c.ok) await pay(t, p2);
+        await waitState(t, p2.orderId, ['active', 'failed', 'awaiting_human', 'awaiting_balance'], 20_000);
+        refundCase = await t.one<Json>(
+          "select id from cases where order_id = $1 and category = 'refund_request'",
+          [p2.orderId],
+        );
+      }
       const add = await t.ledger(
         (e) => e.route === 'POST /api/gapps/:region/add.json' && e.keys.domain === first.p.domain,
       );
@@ -261,14 +297,11 @@ export const WEBHOOKS: ScenarioDef[] = [
         'F6: the same domain is bought twice at the reseller provider',
         add.length,
       );
-      const refundCase = await t.one<Json>(
-        "select id from cases where order_id = $1 and category = 'refund_request'",
-        [p2.orderId],
-      );
       t.knownBug(
-        'second payment → refund case (or second quote refused)',
-        !!refundCase || !c.ok,
-        'F6: no refund path for a duplicate purchase',
+        'second quote held or refused (or its payment → refund case)',
+        !!refusedUpFront || !!refundCase || (!!p2 && !chargeOk),
+        'F6: no refund path for a duplicate purchase of a held domain',
+        refusedUpFront ?? undefined,
       );
     },
   },

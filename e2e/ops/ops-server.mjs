@@ -1,4 +1,4 @@
-// Runs whitelisted platform CLIs (board, rc-sla-check, rc-release) inside the PLATFORM image with the
+// Runs whitelisted platform CLIs (board, rc-sla-check, rc-release, rc-workspace-setup) inside the PLATFORM image with the
 // deployment environment, on behalf of the runner (which has no Docker access). Plain HTTP on the internal
 // network only, bearer = per-run ops token. Each CLI is a child Node process and loads the egress guard too.
 import { spawn } from 'node:child_process';
@@ -20,6 +20,7 @@ const ALLOWED = {
   ]),
   'rc-sla-check': null,
   'rc-release': null,
+  'rc-workspace-setup': null,
 };
 const digest = (v) => createHash('sha256').update(v).digest();
 
@@ -47,6 +48,7 @@ createServer((req, res) => {
     const allow = ALLOWED[cli];
     if (
       allow === undefined ||
+      !Array.isArray(args) ||
       (allow && !allow.has(args[0])) ||
       !args.every((a) => typeof a === 'string' && a.length < 200)
     ) {

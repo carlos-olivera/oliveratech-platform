@@ -39,8 +39,13 @@ const err = (code: string, message: string, details?: Record<string, unknown>) =
   error: { code, message, ...(details ? { details } : {}) },
 });
 
-export function findCharge(ref: { chargeId?: string; quoteId?: string }): SimCharge | null {
+export function findCharge(ref: {
+  chargeId?: string;
+  quoteId?: string;
+  reference?: string;
+}): SimCharge | null {
   if (ref.chargeId) return charges.get(ref.chargeId) ?? null;
+  if (ref.reference) return [...charges.values()].find((c) => c.data.reference === ref.reference) ?? null;
   const ids = ref.quoteId ? (byQuote.get(ref.quoteId) ?? []) : [];
   const last = ids.at(-1);
   return last ? (charges.get(last) ?? null) : null;
@@ -171,12 +176,15 @@ export async function handlePay(ctx: RequestCtx, world: World): Promise<void> {
   }
 
   if (method === 'GET' && path === '/v1/payments/status') {
-    const c = findCharge({ chargeId: url.searchParams.get('chargeId') ?? undefined });
+    // Same two lookups as the client: by charge id or by the payment reference.
+    const chargeId = url.searchParams.get('chargeId') ?? undefined;
+    const reference = url.searchParams.get('reference') ?? undefined;
+    const c = findCharge(chargeId ? { chargeId } : { reference });
     ctx.log({
       route: 'GET /v1/payments/status',
       status: c ? 200 : 404,
-      keys: { chargeId: c?.data.chargeId ?? '' },
-      reqOk: true,
+      keys: { chargeId: c?.data.chargeId ?? '', ...(reference ? { reference } : {}) },
+      reqOk: !!(chargeId || reference),
     });
     if (!c) return sendJson(res, 404, err('NOT_FOUND', 'Charge not found'));
     return sendJson(res, 200, {
@@ -200,6 +208,23 @@ export async function handlePay(ctx: RequestCtx, world: World): Promise<void> {
   if (m) {
     const c = charges.get(m[1] as string);
     const route = `${method} /v1/charges/:id${m[2] ?? ''}`;
+    // Methods as the client uses them: GET (charge, /qr), POST (/cancel with an Idempotency-Key, /refresh).
+    const expected = m[2] === '/cancel' || m[2] === '/refresh' ? 'POST' : 'GET';
+    if (method !== expected) {
+      ctx.log({ route, status: 405, keys: { chargeId: m[1] as string }, reqOk: false, issues: ['method'] });
+      return sendJson(res, 405, err('METHOD_NOT_ALLOWED', 'Method not allowed'));
+    }
+    const keyHeader = ctx.req.headers['idempotency-key'];
+    if (m[2] === '/cancel' && (typeof keyHeader !== 'string' || keyHeader.length === 0)) {
+      ctx.log({
+        route,
+        status: 400,
+        keys: { chargeId: m[1] as string },
+        reqOk: false,
+        issues: ['idempotency_key'],
+      });
+      return sendJson(res, 400, err('IDEMPOTENCY_KEY_REQUIRED', 'Idempotency-Key header required'));
+    }
     ctx.log({ route, status: c ? 200 : 404, keys: { chargeId: m[1] as string }, reqOk: true });
     if (!c) return sendJson(res, 404, err('NOT_FOUND', 'Charge not found'));
     if (m[2] === '/cancel' && method === 'POST') {

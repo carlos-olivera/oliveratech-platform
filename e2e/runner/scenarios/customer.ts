@@ -2,95 +2,35 @@ import { randomBytes } from 'node:crypto';
 import type { Json, TestCtx } from '../context.js';
 import { API } from '../context.js';
 import type { ScenarioDef } from '../framework.js';
-import { issueCharge, purchaseToActive, readyForCharge } from '../flows.js';
-import { licenceMails } from './reseller.js';
+import { issueCharge, pick, type Purchase, purchaseToActive, readyForCharge, waitSetup } from '../flows.js';
+import { accountMails } from './reseller.js';
 
 const WEB_ORIGIN = 'https://www.sandbox.test';
 
-/** tools/list for a role (the lookup scenarios discover the tool by its input schema, not by name). */
-async function listTools(t: TestCtx): Promise<Array<{ name: string; inputSchema: Json }>> {
-  const r = await t.http('POST', `${API}/mcp`, {
-    headers: {
-      authorization: `Bearer ${t.webToken}`,
-      'content-type': 'application/json',
-      accept: 'application/json, text/event-stream',
-      'mcp-protocol-version': '2025-06-18',
-    },
-    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
-  });
-  return r.json?.result?.tools ?? [];
+/** Buyer data that a coarse status answer must never carry. */
+function leaksBuyerData(text: string, p: Purchase) {
+  return [
+    '4512378',
+    'Cliente Prueba',
+    p.contactEmail ?? '@@',
+    p.adminEmail,
+    p.orderId,
+    p.quoteId,
+    String(p.amountMinor),
+  ].some((x) => text.includes(x));
 }
 
-/** A web_attention tool that takes a payment / order reference (contract decided by the owner: name free). */
-async function referenceLookupTool(t: TestCtx) {
-  const tools = await listTools(t);
-  for (const tool of tools) {
-    const props = Object.keys(tool.inputSchema?.properties ?? {});
-    const key = props.find((k) => /reference|referencia/i.test(k));
-    if (key) return { name: tool.name, key };
-  }
-  return null;
+async function noEscalation(t: TestCtx, p: Purchase) {
+  const esc = await t.db<Json>(
+    "select id from board_tasks where order_id = $1 and kind = 'escalation' and reason like 'case%'",
+    [p.orderId],
+  );
+  t.check('no escalation or case', esc.length === 0, esc.length);
 }
 
-function lookupScenario(
-  id: string,
-  ref: string,
-  title: string,
-  which: 'kpy' | 'order12' | 'qr',
-): ScenarioDef {
-  return {
-    id,
-    ref,
-    tier: 'T2',
-    title,
-    expected:
-      'in a NEW conversation (new X-Correlation-Id) a web_attention tool resolves the order from that reference alone and returns its real state ' +
-      '(paid/active) without escalating and without buyer data (no document number, legal name or e-mail)',
-    knownBug: `${ref}: no web_attention tool looks an order up by its payment reference`,
-    timeoutMs: 90_000,
-    run: async (t) => {
-      const { p, charge } = await purchaseToActive(t);
-      const sim = (await t.control('GET', `/control/charge?quoteId=${p.quoteId}`)) as Json;
-      const reference =
-        which === 'kpy'
-          ? charge?.charge?.provider_reference
-          : which === 'order12'
-            ? p.orderId.slice(-12)
-            : sim.qrId;
-      t.check(
-        'reference known to the customer is available',
-        typeof reference === 'string' && reference.length >= 12,
-        reference?.length,
-      );
-      const tool = await referenceLookupTool(t);
-      t.knownBug(
-        'a web_attention tool accepts a payment reference',
-        !!tool,
-        `${ref}: no lookup tool (get_order_status needs order_id)`,
-      );
-      if (!tool) return;
-      const cid = t.conversationId();
-      const r = await t.mcp('web', tool.name, { [tool.key]: reference }, { cid });
-      const text = JSON.stringify(r.data ?? r.error ?? {});
-      t.knownBug(
-        'order resolved with its real state',
-        r.ok && /active|paid|provisioning/.test(text),
-        `${ref}: reference not resolved`,
-        r.error,
-      );
-      t.knownBug(
-        'no buyer data in the answer',
-        !text.includes('4512378') &&
-          !text.includes('Cliente Prueba') &&
-          !text.includes(p.contactEmail ?? '@@'),
-        `${ref}: buyer data exposed`,
-      );
-      const esc = await t.db<Json>("select id from board_tasks where order_id = $1 and kind = 'escalation'", [
-        p.orderId,
-      ]);
-      t.check('no escalation', esc.length === 0);
-    },
-  };
+/** customer_status of the order as get_order_status (same conversation) reports it. */
+async function customerStatus(t: TestCtx, p: Purchase) {
+  return (await t.must('web', 'get_order_status', { order_id: p.orderId }, { cid: p.cid })).customer_status;
 }
 
 export const CUSTOMER: ScenarioDef[] = [
@@ -98,52 +38,51 @@ export const CUSTOMER: ScenarioDef[] = [
     id: 'S-NOTE-01',
     ref: 'F1',
     tier: 'T2',
-    title: 'A web notice counted as sent must have been delivered somewhere',
+    title: 'A web notice counted as sent must have been delivered (by e-mail to the contact e-mail)',
     expected:
-      'every outbox message with status sent has a matching delivery at a sink (e-mail or WhatsApp); every licence notice recorded as sent has exactly one e-mail at the sink',
-    knownBug: 'F1: non-WhatsApp messages go to a log-only gateway and are still marked sent',
+      'anonymous web-chat lead with a contact e-mail: the payment confirmation is delivered by e-mail to the contact e-mail ' +
+      '(tag order_payment_confirmed); every outbox row of the order recorded as sent has a matching e-mail at the sink',
     timeoutMs: 90_000,
     run: async (t) => {
-      // Web chat lead without an e-mail handle: the payment confirmation is drafted for approval.
-      const { p, final } = await purchaseToActive(t, { contactEmail: null });
+      const { p, final } = await purchaseToActive(t, { anonymousLead: true });
       t.check('order active', final?.state === 'active', final?.state);
-      const draft = await t.waitFor('payment_confirmed draft', async () =>
-        t.one<Json>(
+      const msg = await t.waitFor('payment_confirmed message settled', async () => {
+        const m = await t.one<Json>(
           "select id, status, channel from outbox where order_id = $1 and template_id = 'payment_confirmed'",
           [p.orderId],
-        ),
+        );
+        return m && m.status !== 'queued' ? m : null;
+      });
+      t.check('payment confirmation written to the outbox', !!msg, msg);
+      if (msg?.status === 'pending_approval') {
+        const approved = await t.ops('board', ['approve-draft', msg.id]);
+        t.check('board approve-draft succeeded', approved.code === 0, approved.stderr.slice(-300));
+      }
+      const rows = await t.db<Json>(
+        "select id, template_id, status, channel from outbox where order_id = $1 and channel <> 'whatsapp'",
+        [p.orderId],
+      );
+      const sent = rows.filter((r) => r.status === 'sent');
+      t.check(
+        'payment confirmation recorded as sent',
+        sent.some((r) => r.template_id === 'payment_confirmed'),
+        rows,
+      );
+      const mails = await t.waitFor(
+        'order notice e-mails',
+        async () => {
+          const l = await t.ledger(
+            (e) =>
+              e.route === 'POST /emails' && /^order_/.test(e.keys.tag ?? '') && e.keys.to === p.contactEmail,
+          );
+          return l.length >= sent.length ? l : null;
+        },
+        8000,
       );
       t.check(
-        'payment confirmation drafted (no opt-in, no thread)',
-        draft?.status === 'pending_approval',
-        draft,
-      );
-      if (!draft) return;
-      const seq = (await t.control('GET', '/control/seq')) as { seq: number };
-      const approved = await t.ops('board', ['approve-draft', draft.id]);
-      t.check('board approve-draft succeeded', approved.code === 0, approved.stderr.slice(-300));
-      const after = await t.one<Json>('select status from outbox where id = $1', [draft.id]);
-      t.check('outbox row now sent', after?.status === 'sent', after);
-      await new Promise((r) => setTimeout(r, 1000));
-      const deliveries = (await t.ledger()).filter(
-        (e) =>
-          e.seq > seq.seq &&
-          (e.route === 'POST /emails' || e.route === 'POST /:version/:phoneNumberId/messages'),
-      );
-      t.knownBug(
-        'a sent web notice reached a sink',
-        deliveries.length >= 1,
-        'F1: counted as sent but only written to a log (no e-mail, no WhatsApp)',
-        { channel: draft.channel },
-      );
-      const mails = await licenceMails(t, p);
-      const notices = await t.db<Json>('select email_outcome from order_notices where order_id = $1', [
-        p.orderId,
-      ]);
-      t.check(
-        'licence notice: recorded sent ⇔ one e-mail at the sink',
-        notices.filter((n) => n.email_outcome === 'sent').length === mails.length && mails.length === 1,
-        { notices, mails: mails.length },
+        'F1: every outbox row recorded as sent has an e-mail to the contact e-mail',
+        !!mails && mails.length === sent.length && sent.length > 0,
+        { sent: sent.map((r) => r.template_id), mails: mails?.map((e) => e.keys.tag) },
       );
     },
   },
@@ -153,26 +92,20 @@ export const CUSTOMER: ScenarioDef[] = [
     tier: 'T2',
     title:
       'Customer notices go to the contact e-mail, never to the new admin mailbox (which cannot receive mail yet)',
-    expected: 'licence-active e-mail to the contact e-mail; zero e-mails to the admin address',
-    knownBug: 'F3: notices go to the confirmed admin e-mail (a mailbox that does not exist yet)',
+    expected:
+      'account-created e-mail (admin setup) and every other customer e-mail to the contact e-mail; zero e-mails to the admin address',
     timeoutMs: 90_000,
     run: async (t) => {
       const { p } = await purchaseToActive(t);
-      const mails = await licenceMails(t, p);
-      t.check('licence notice sent', mails.length === 1, mails.length);
-      t.knownBug(
-        'licence notice to the contact e-mail',
-        mails.length > 0 && mails.every((e) => e.keys.to === p.contactEmail),
-        'F3: sent to the admin mailbox',
+      await waitSetup(t, p.orderId, ['awaiting_domain_verification', 'failed']);
+      const mails = await accountMails(t, p);
+      t.check(
+        'account-created notice to the contact e-mail',
+        mails.length === 1 && mails[0]?.keys.to === p.contactEmail,
         mails.map((e) => (e.keys.to === p.adminEmail ? 'admin' : 'other')),
       );
       const toAdmin = await t.ledger((e) => e.route === 'POST /emails' && e.keys.to === p.adminEmail);
-      t.knownBug(
-        'zero e-mails to the admin mailbox',
-        toAdmin.length === 0,
-        'F3: the new admin mailbox receives notices before it exists',
-        toAdmin.length,
-      );
+      t.check('zero e-mails to the admin mailbox', toAdmin.length === 0, toAdmin.length);
     },
   },
   {
@@ -182,21 +115,18 @@ export const CUSTOMER: ScenarioDef[] = [
     title:
       "Returning customer buys a second domain: its notice goes to the contact, never to the first domain's admin mailbox",
     expected:
-      'the licence notice of the second order goes to the contact e-mail; nothing to the admin mailbox of the first domain',
-    knownBug:
-      'F3: the notice of the second domain is sent to the admin mailbox of the FIRST domain (first verified contact of the customer)',
+      'the account-created notice of the second order goes to the contact e-mail; nothing to the admin mailbox of either domain',
     timeoutMs: 120_000,
     run: async (t) => {
       const contact = t.email('cliente-recurrente');
       const first = await purchaseToActive(t, { domain: t.domain('s-note-03-a'), contactEmail: contact });
       const second = await purchaseToActive(t, { domain: t.domain('s-note-03-b'), contactEmail: contact });
       t.check('same lead for both purchases (same contact e-mail)', first.p.leadId === second.p.leadId);
-      const mails = await licenceMails(t, second.p);
-      t.check('second licence notice sent', mails.length === 1, mails.length);
-      t.knownBug(
+      await waitSetup(t, second.p.orderId, ['awaiting_domain_verification', 'failed']);
+      const mails = await accountMails(t, second.p);
+      t.check(
         'second notice to the contact e-mail',
-        mails.length > 0 && mails.every((e) => e.keys.to === contact),
-        'F3: notice sent to another address',
+        mails.length === 1 && mails[0]?.keys.to === contact,
         mails.map((e) =>
           e.keys.to === first.p.adminEmail
             ? 'admin of the FIRST domain'
@@ -205,26 +135,220 @@ export const CUSTOMER: ScenarioDef[] = [
               : 'other',
         ),
       );
-      t.knownBug(
-        "never to the first domain's admin mailbox",
-        mails.every((e) => e.keys.to !== first.p.adminEmail),
-        'F3: a notice about domain B goes to the admin mailbox of domain A',
+      const toAdmins = await t.ledger(
+        (e) =>
+          e.route === 'POST /emails' &&
+          (e.keys.to === first.p.adminEmail || e.keys.to === second.p.adminEmail),
       );
+      t.check('nothing to either admin mailbox', toAdmins.length === 0, toAdmins.length);
     },
   },
-  lookupScenario(
-    'S-LOOKUP-01',
-    'B5',
-    '«ya pagué» in a new chat with the full payment reference (KPY-…)',
-    'kpy',
-  ),
-  lookupScenario(
-    'S-LOOKUP-02',
-    'F4',
-    '«ya pagué» in a new chat with the 12-character order reference shown to the customer (Pedido …)',
-    'order12',
-  ),
-  lookupScenario('S-LOOKUP-03', 'F4', '«ya pagué» in a new chat with the 12-character QR link id', 'qr'),
+  {
+    id: 'S-LOOKUP-01',
+    ref: 'B5',
+    tier: 'T2',
+    title: '«ya pagué» in a new chat: domain, then the contact e-mail (find_my_order)',
+    expected:
+      'new conversation: find_my_order(domain) → need_contact_email; (domain, wrong e-mail) → not_found; (domain, contact e-mail) → found with ' +
+      'the same customer_status as get_order_status; no buyer data, ids or amounts; no escalation',
+    timeoutMs: 90_000,
+    run: async (t) => {
+      const { p } = await purchaseToActive(t);
+      const cid = t.conversationId();
+      const a = await t.mcp('web', 'find_my_order', { domain: p.domain }, { cid });
+      t.check(
+        'domain alone → need_contact_email',
+        a.ok && a.data?.status === 'need_contact_email',
+        a.data ?? a.error,
+      );
+      const wrong = await t.mcp(
+        'web',
+        'find_my_order',
+        { domain: p.domain, contact_email: t.email('otro') },
+        { cid },
+      );
+      t.check(
+        'wrong contact e-mail → not_found (no oracle)',
+        wrong.ok && wrong.data?.status === 'not_found',
+        wrong.data?.status,
+      );
+      const b = await t.mcp(
+        'web',
+        'find_my_order',
+        { domain: p.domain, contact_email: p.contactEmail },
+        { cid },
+      );
+      const expected = await customerStatus(t, p);
+      t.check(
+        'found with the real customer status',
+        b.ok && b.data?.found === true && b.data?.status === expected,
+        { got: b.data?.status, expected },
+      );
+      t.check(
+        'customer_message + next_step present',
+        typeof b.data?.customer_message === 'string' && typeof b.data?.next_step === 'string',
+      );
+      t.check(
+        'no buyer data, ids or amounts in any answer',
+        !leaksBuyerData(JSON.stringify([a.data, wrong.data, b.data]), p),
+      );
+      await noEscalation(t, p);
+    },
+  },
+  {
+    id: 'S-LOOKUP-02',
+    ref: 'F4',
+    tier: 'T2',
+    title: '«ya pagué» in a new chat with only the 12-character order reference (Pedido …)',
+    expected:
+      'find_my_order(order_ref) alone → need_domain (asks for the domain, no error, no escalation); (order_ref, wrong domain) → not_found; ' +
+      '(order_ref, domain) → found with the real customer status; the payment reference KPY-… is not an accepted key (the agent asks for the domain)',
+    timeoutMs: 90_000,
+    run: async (t) => {
+      const { p, charge } = await purchaseToActive(t);
+      const ref = p.orderId.slice(-12);
+      const cid = t.conversationId();
+      const a = await t.mcp('web', 'find_my_order', { order_ref: ref }, { cid });
+      t.check(
+        'reference alone → need_domain (a question, not an error)',
+        a.ok && a.data?.status === 'need_domain',
+        a.data ?? a.error,
+      );
+      const wrong = await t.mcp(
+        'web',
+        'find_my_order',
+        { order_ref: ref, domain: t.domain('otro') },
+        { cid },
+      );
+      t.check(
+        'reference + another domain → not_found',
+        wrong.ok && wrong.data?.status === 'not_found',
+        wrong.data?.status,
+      );
+      const b = await t.mcp(
+        'web',
+        'find_my_order',
+        { order_ref: ref.toUpperCase(), domain: p.domain },
+        { cid },
+      );
+      const expected = await customerStatus(t, p);
+      t.check(
+        'reference + domain → found with the real status',
+        b.ok && b.data?.found === true && b.data?.status === expected,
+        { got: b.data?.status, expected },
+      );
+      t.check(
+        'no buyer data, ids or amounts',
+        !leaksBuyerData(JSON.stringify([a.data, wrong.data, b.data]), p),
+      );
+      const kpy = charge?.charge?.provider_reference as string | undefined;
+      const k = await t.mcp(
+        'web',
+        'find_my_order',
+        { order_ref: kpy ?? 'KPY-0000000000000000' },
+        { cid: t.conversationId() },
+      );
+      t.check(
+        'payment reference KPY-… refused as input with a fix-it next_step (no customer-facing validation text)',
+        !k.ok && k.error?.code === 'invalid_input' && typeof pick(k.error, 'details.next_step') === 'string',
+        k.error?.code,
+      );
+      await noEscalation(t, p);
+    },
+  },
+  {
+    id: 'S-LOOKUP-03',
+    ref: 'F4',
+    tier: 'T2',
+    title: '«ya pagué» in a new chat from the same browser visit: the QR link alone',
+    expected:
+      'find_my_order(qr_link = the QR page link, or its .png image form) → found with the real status; an unknown link → not_found',
+    timeoutMs: 90_000,
+    run: async (t) => {
+      const { p, charge } = await purchaseToActive(t);
+      const page = charge?.charge?.qr_page_url as string;
+      const expected = await customerStatus(t, p);
+      const a = await t.mcp('web', 'find_my_order', { qr_link: page }, { cid: t.conversationId() });
+      t.check(
+        'QR page link → found',
+        a.ok && a.data?.found === true && a.data?.status === expected,
+        a.data?.status,
+      );
+      const b = await t.mcp('web', 'find_my_order', { qr_link: `${page}.png` }, { cid: t.conversationId() });
+      t.check('QR image link (.png) → found', b.ok && b.data?.found === true, b.data?.status);
+      const c = await t.mcp(
+        'web',
+        'find_my_order',
+        { qr_link: `${page.slice(0, -4)}zzzz` },
+        { cid: t.conversationId() },
+      );
+      t.check('unknown link → not_found', c.ok && c.data?.status === 'not_found', c.data?.status);
+      t.check('no buyer data', !leaksBuyerData(JSON.stringify([a.data, b.data, c.data]), p));
+      await noEscalation(t, p);
+    },
+  },
+  {
+    id: 'S-LOOKUP-04',
+    ref: 'B5 (only the contact e-mail)',
+    tier: 'T2',
+    title:
+      '«ya pagué» remembering only the contact e-mail: one-time code by e-mail, bound to the conversation',
+    expected:
+      'send_order_lookup_code answers the same for a known and an unknown e-mail (no oracle) and e-mails a 6-digit code only to the known ' +
+      'contact e-mail; the code works only in the conversation that requested it (another conversation → code_invalid) and is single-use',
+    timeoutMs: 90_000,
+    run: async (t) => {
+      const { p } = await purchaseToActive(t);
+      const cid = t.conversationId();
+      const unknown = await t.mcp(
+        'web',
+        'send_order_lookup_code',
+        { contact_email: t.email('desconocido') },
+        { cid: t.conversationId() },
+      );
+      const known = await t.mcp('web', 'send_order_lookup_code', { contact_email: p.contactEmail }, { cid });
+      t.check(
+        'same answer for a known and an unknown e-mail',
+        known.ok &&
+          unknown.ok &&
+          known.data?.customer_message === unknown.data?.customer_message &&
+          known.data?.status === unknown.data?.status,
+        [known.data?.status, unknown.data?.status],
+      );
+      const mail = await t.waitFor(
+        'lookup code e-mail',
+        async () => {
+          const l = await t.ledger((e) => e.route === 'POST /emails' && e.keys.tag === 'order_lookup_code');
+          return l.length ? l : null;
+        },
+        8000,
+      );
+      t.check(
+        'exactly one code e-mail, to the contact e-mail',
+        mail?.length === 1 && mail[0]?.keys.to === p.contactEmail,
+        mail?.map((e) => e.keys.to === p.contactEmail),
+      );
+      const code = /\b(\d{6})\b/.exec(JSON.stringify(mail?.[0]?.body ?? ''))?.[1];
+      t.check('6-digit code in the e-mail', !!code);
+      if (!code) return;
+      const other = await t.mcp('web', 'find_my_order', { lookup_code: code }, { cid: t.conversationId() });
+      t.check(
+        'code from another conversation → code_invalid',
+        other.ok && other.data?.status === 'code_invalid',
+        other.data?.status,
+      );
+      const ok = await t.mcp('web', 'find_my_order', { lookup_code: code }, { cid });
+      t.check(
+        'code in the same conversation → found',
+        ok.ok && ok.data?.found === true && ok.data?.status === (await customerStatus(t, p)),
+        ok.data?.status,
+      );
+      const again = await t.mcp('web', 'find_my_order', { lookup_code: code }, { cid });
+      t.check('single use', again.ok && again.data?.status === 'code_invalid', again.data?.status);
+      t.check('no buyer data', !leaksBuyerData(JSON.stringify([known.data, ok.data]), p));
+      await noEscalation(t, p);
+    },
+  },
   {
     id: 'S-STATUS-01',
     ref: 'B6',
@@ -248,9 +372,17 @@ export const CUSTOMER: ScenarioDef[] = [
         r.status === 200 && r.headers.get('access-control-allow-origin') === WEB_ORIGIN,
         r.status,
       );
+      // A key merely named like a payment field is not enough: the value must say "paid" for THIS session and
+      // must not for another one.
+      const paidRe = /"(payment[a-z_]*|order[a-z_]*|paid)"\s*:\s*("(paid|active)"|true)/i;
+      const otherSid = `conv_${randomBytes(12).toString('hex')}`;
+      const other = await t.http('GET', `${API}/public/web-agent/status?sid=${otherSid}`, {
+        headers: { origin: WEB_ORIGIN },
+        clientIp: '198.51.100.63',
+      });
       t.knownBug(
-        'payment state exposed for the conversation',
-        /payment|paid|order/i.test(Object.keys(r.json ?? {}).join(',')),
+        'payment state (paid) exposed for the conversation, and only for it',
+        paidRe.test(JSON.stringify(r.json ?? {})) && !paidRe.test(JSON.stringify(other.json ?? {})),
         'B6: no payment feedback for the widget',
         Object.keys(r.json ?? {}),
       );
@@ -263,15 +395,16 @@ export const CUSTOMER: ScenarioDef[] = [
   },
   {
     id: 'S-XFER-01',
-    ref: 'F5',
+    ref: 'F5 (production configuration)',
     tier: 'T2',
     title:
-      'Domain transfers are blocked (no quote, no charge): detected existing tenant, or stated by the customer',
+      'Domain with Google Workspace at another provider, production configuration: blocked before any quote',
     expected:
-      'existing tenant detected by MX → create_quote refused with a transfer reason and a next_step offering support, no order row; ' +
-      'a stated transfer is refused the same way; never a charge or a reseller call',
+      'check_eligibility flags transfer_not_available and create_quote refuses it (no order, no charge, no reseller call)',
     knownBug:
-      'F5: no transfer operation exists; detection is off in production (WORKSPACE_EXISTING_TENANT_MX_SUFFIXES unset) and on main a detected tenant is only held for a person after quoting',
+      'F5 (configuration): main blocks transfers only when the existing tenant is detected, and the detection needs ' +
+      'WORKSPACE_EXISTING_TENANT_MX_SUFFIXES, which is not a production variable (empty default) — so in production the domain is quoted ' +
+      'as a new registration (S-XFER-02 shows the block working once the suffix is set)',
     run: async (t) => {
       const domain = t.domain('xfer-s-xfer-01');
       const lead = await t.must('web', 'upsert_lead', {
@@ -281,9 +414,9 @@ export const CUSTOMER: ScenarioDef[] = [
       });
       const elig = await t.must('web', 'check_eligibility', { product_type: 'workspace', facts: { domain } });
       t.knownBug(
-        'eligibility flags the existing tenant',
-        JSON.stringify(elig.reasons ?? []).includes('transfer'),
-        'F5: detection off in the production configuration',
+        'eligibility flags transfer_not_available',
+        (elig.reasons ?? []).includes('transfer_not_available'),
+        'F5: existing-tenant detection off in the production configuration',
         elig.reasons,
       );
       const q = await t.mcp('web', 'create_quote', {
@@ -295,35 +428,78 @@ export const CUSTOMER: ScenarioDef[] = [
         facts: { domain },
       });
       t.knownBug(
-        'quote refused (no order) with a support next_step',
-        !q.ok && /transfer/i.test(JSON.stringify(q.error)),
-        'F5: a transfer domain is quoted as a new registration',
-        q.ok ? q.data?.order_state : q.error?.code,
+        'create_quote refused with transfer_not_available',
+        !q.ok && q.error?.code === 'transfer_not_available',
+        'F5: the domain is quoted as a new registration',
+        q.ok ? 'quoted' : q.error?.code,
       );
       const orders = await t.db<Json>("select id from orders where facts->>'domain' = $1", [domain]);
-      t.knownBug(
-        'no order row for the transfer domain',
-        orders.length === 0,
-        'F5: order created',
-        orders.length,
+      t.knownBug('no order row for the domain', orders.length === 0, 'F5: order created', orders.length);
+      t.check(
+        'no charge and no reseller order for the domain (nothing paid in this scenario)',
+        (await t.ledger((e) => e.route === 'POST /api/gapps/:region/add.json' && e.keys.domain === domain))
+          .length === 0,
       );
-      const stated = await t.mcp('web', 'create_quote', {
+    },
+  },
+  {
+    id: 'S-XFER-02',
+    ref: 'F5 (detection on)',
+    tier: 'T2',
+    title:
+      'With the existing-tenant detection on, a transfer is declined politely with an offer of support; nothing is created',
+    expected:
+      'check_eligibility: eligible=false, transfer_not_available, customer_message (polite decline, a person offered) + next_step; ' +
+      'create_quote → transfer_not_available with the same copy; no order, no charge, no reseller call, no task opened by the platform',
+    phases: ['variant'],
+    run: async (t) => {
+      const domain = t.domain('xfer-s-xfer-02');
+      const lead = await t.must('web', 'upsert_lead', {
+        channel: 'email',
+        handle: t.email('xfer2'),
+        locale: 'es',
+      });
+      const elig = await t.must('web', 'check_eligibility', { product_type: 'workspace', facts: { domain } });
+      t.check(
+        'not eligible: transfer_not_available with customer_message and next_step',
+        elig.eligible === false &&
+          (elig.reasons ?? []).includes('transfer_not_available') &&
+          typeof elig.details?.customer_message === 'string' &&
+          typeof elig.details?.next_step === 'string',
+        elig,
+      );
+      const msg = String(elig.details?.customer_message ?? '');
+      t.check(
+        'polite decline that offers a person',
+        /no hacemos transferencias/.test(msg) && /una persona del equipo/.test(msg),
+        msg,
+      );
+      const q = await t.mcp('web', 'create_quote', {
         lead_id: lead.lead_id,
         product_type: 'workspace',
         sku: 'ws-starter',
         quantity: 1,
         term_months: 12,
-        facts: { domain: t.domain('stated-xfer'), transfer: true },
+        facts: { domain },
       });
-      t.knownBug(
-        'a stated transfer is refused with a transfer-specific reason',
-        !stated.ok && /transfer/i.test(String(stated.error?.code)),
-        'F5: no way to state a transfer (refused only as invalid input)',
-        stated.error?.code,
-      );
-      t.check('stated transfer: no order created', !stated.ok);
       t.check(
-        'no charge and no reseller order for these domains',
+        'create_quote refused: transfer_not_available, same customer_message, next_step forbids quote and charge',
+        !q.ok &&
+          q.error?.code === 'transfer_not_available' &&
+          pick(q.error, 'details.customer_message') === msg &&
+          /Do NOT create a quote/.test(String(pick(q.error, 'details.next_step'))),
+        q.error?.code,
+      );
+      const orders = await t.db<Json>("select id from orders where facts->>'domain' = $1", [domain]);
+      t.check('no order row', orders.length === 0, orders.length);
+      const tasks = await t.db<Json>('select id from board_tasks where lead_id = $1', [lead.lead_id]);
+      t.check(
+        'no task opened on its own (a person only if the customer accepts)',
+        tasks.length === 0,
+        tasks.length,
+      );
+      t.check(
+        'no charge and no reseller call',
         (
           await t.ledger(
             (e) =>
@@ -356,7 +532,9 @@ export const CUSTOMER: ScenarioDef[] = [
         clientIp: '198.51.100.71',
       });
       t.check('landing relay accepted the web event (204)', relay.status === 204, relay.status);
-      const p = await readyForCharge(t);
+      // Monthly term: an amount no other scenario charges (they are all annual), so a late analytics batch of
+      // another scenario cannot match.
+      const p = await readyForCharge(t, { termMonths: 1 });
       const c = await issueCharge(t, p);
       t.check('QR issued', c.ok);
       const batch = await t.waitFor(

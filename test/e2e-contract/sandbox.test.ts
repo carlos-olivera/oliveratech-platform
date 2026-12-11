@@ -107,6 +107,35 @@ describe('egress guard (layer B)', () => {
     ).toBe(0);
   });
 
+  it('checks every URL of a list-valued variable and refuses non-host authorities outside *_PATTERN variables', () => {
+    expect(
+      run('1', { WEB_ALLOWED_ORIGINS: 'https://www.sandbox.test,https://cuenta.sandbox.test' }).code,
+    ).toBe(0);
+    expect(
+      run('1', { WEB_ALLOWED_ORIGINS: 'https://www.sandbox.test,https://api.pay.kaialatam.com' }).code,
+    ).toBe(70);
+    expect(run('1', { ANALYTICS_RELAY_ORIGINS: 'https://www.sandbox.test;https://posthog.com' }).code).toBe(
+      70,
+    );
+    expect(run('1', { SOME_URL: 'https://[a-z]+.example.com' }).code).toBe(70);
+  });
+
+  it('treats an empty socket path as a TCP connect and checks the peer of a connected UDP socket', () => {
+    const r = run(
+      "import net from 'node:net';" +
+        "const code = await new Promise((res) => { const s = net.connect({ path: '', host: 'api.pay.kaialatam.com', port: 443 }); s.on('error', (e) => res(e.code)); s.on('connect', () => { s.destroy(); res('connected'); }); });" +
+        'console.log(JSON.stringify({ code }));',
+    );
+    expect(JSON.parse(r.out.trim())).toEqual({ code: 'E2E_EGRESS_REFUSED' });
+    const udp = run(
+      "import dgram from 'node:dgram';" +
+        "const s = dgram.createSocket('udp4'); let out; try { s.connect(53, '192.0.2.1'); out = 'connected'; } catch (e) { out = e.code; }" +
+        's.close(); console.log(JSON.stringify({ out }));',
+      { OT_E2E_GUARD_MODE: 'sims' },
+    );
+    expect(JSON.parse(udp.out.trim())).toEqual({ out: 'E2E_EGRESS_REFUSED' });
+  });
+
   it('refuses connections and lookups outside the allow list before any packet or DNS query', () => {
     const r = run(
       "import net from 'node:net'; import dns from 'node:dns/promises';" +

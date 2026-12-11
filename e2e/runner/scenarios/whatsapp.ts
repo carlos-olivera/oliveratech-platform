@@ -4,7 +4,16 @@ import { metaSignature } from '../../lib/signing.js';
 import type { Json, TestCtx } from '../context.js';
 import { API } from '../context.js';
 import type { ScenarioDef } from '../framework.js';
-import { issueCharge, pick, readyForCharge } from '../flows.js';
+import {
+  acceptTerms,
+  confirmAdmin,
+  issueCharge,
+  pick,
+  readyForCharge,
+  setBilling,
+  setContact,
+  startPurchase,
+} from '../flows.js';
 
 const PHONE_NUMBER_ID = '100000000000001';
 const WABA_ID = '100000000000002';
@@ -101,55 +110,82 @@ export const WHATSAPP: ScenarioDef[] = [
     },
   },
   {
-    id: 'S-WA-02',
-    ref: 'D1 (flag OFF = production today)',
+    id: 'S-WA-03',
+    ref: 'D1 (OT_WA_REQUIRE_CONTACT_EMAIL unset = true, production)',
     tier: 'T2',
-    title: 'WhatsApp purchase without a contact e-mail while the flag is off: QR allowed',
+    title: 'WhatsApp: no QR before a contact e-mail is recorded (flag at its production value)',
     expected:
-      'with WHATSAPP_REQUIRE_CONTACT_EMAIL unset, issue_charge (sales role) issues the QR for a WhatsApp lead without e-mail',
+      'number confirmed (use_whatsapp_number) but no e-mail → datos_contacto_faltantes (missing contact_email, approved WhatsApp copy, ' +
+      'next_step), no provider call; after set_contact_details with the e-mail the QR is issued',
     phases: ['default'],
     run: async (t) => {
-      const p = await readyForCharge(t, { role: 'sales', waNumber: waNumber(), contactEmail: null });
+      const p = await startPurchase(t, { role: 'sales', waNumber: waNumber(), contactEmail: null });
+      await acceptTerms(t, p);
+      await confirmAdmin(t, p);
+      await setBilling(t, p);
       const r = await issueCharge(t, p);
-      t.check('QR issued without a contact e-mail (flag off)', r.ok, r.error);
+      t.check(
+        'refused: datos_contacto_faltantes (contact_phone and contact_email missing)',
+        !r.ok &&
+          r.error?.code === 'datos_contacto_faltantes' &&
+          (pick(r.error, 'details.missing') ?? []).includes('contact_email'),
+        r.ok ? 'charge_issued' : r.error,
+      );
+      t.check(
+        'approved WhatsApp copy (e-mail required) + next_step',
+        customerSafe(r) && String(pick(r.error, 'details.customer_message')).includes('pásame tu correo'),
+      );
+      const numberOnly = await t.mcp(
+        'sales',
+        'set_contact_details',
+        { order_id: p.orderId, use_whatsapp_number: true, customer_confirmed: true },
+        { cid: p.cid },
+      );
+      t.check(
+        'the number alone is not accepted (missing:contact_email, customer-safe)',
+        !numberOnly.ok &&
+          JSON.stringify(numberOnly.error?.details ?? {}).includes('missing:contact_email') &&
+          customerSafe(numberOnly),
+        numberOnly.error?.code,
+      );
+      const calls = await t.ledger((e) => e.route === 'POST /v1/charges' && e.keys.quoteId === p.quoteId);
+      t.check('no provider call', calls.length === 0, calls.length);
+      await setContact(t, p, t.email('wa-contacto'));
+      const ok = await issueCharge(t, p);
+      t.check('with the number and the contact e-mail recorded the QR is issued', ok.ok, ok.error);
     },
   },
   {
-    id: 'S-WA-03',
-    ref: 'D1 (flag ON)',
+    id: 'S-WA-02',
+    ref: 'D1 (OT_WA_REQUIRE_CONTACT_EMAIL=false)',
     tier: 'T2',
-    title: 'WhatsApp with the contact-e-mail flag ON: no QR before a contact e-mail is recorded',
+    title:
+      'WhatsApp with the flag off: the number satisfies the contact step; a new Workspace order still needs an e-mail for the admin',
     expected:
-      'with WHATSAPP_REQUIRE_CONTACT_EMAIL=true, issue_charge refuses (definitive, customer-safe, next_step) for a WhatsApp lead without e-mail and makes no provider call; ' +
-      'with the e-mail recorded the QR is issued',
-    knownBug:
-      'D1: the flag does not exist on main (issue_charge never asks for the contact e-mail on WhatsApp)',
-    phases: ['flag-on'],
+      'number confirmed only → no datos_contacto_faltantes; for a NEW Workspace order with the admin setup on, issue_charge refuses with ' +
+      'workspace_admin_data_missing (missing contactEmail: Google sends the password link to an address outside the domain), no provider call; ' +
+      'with the e-mail the QR is issued',
+    phases: ['variant'],
     run: async (t) => {
       const p = await readyForCharge(t, { role: 'sales', waNumber: waNumber(), contactEmail: null });
       const r = await issueCharge(t, p);
-      t.knownBug(
-        'refused without a contact e-mail (customer-safe, next_step)',
-        customerSafe(r),
-        'D1: QR issued without any contact e-mail',
-        r.ok ? 'charge_issued' : r.error?.code,
+      t.check(
+        'contact step satisfied by the number (no datos_contacto_faltantes)',
+        r.error?.code !== 'datos_contacto_faltantes',
+        r.error?.code,
+      );
+      t.check(
+        'admin setup still needs a contact e-mail (workspace_admin_data_missing, missing contactEmail)',
+        !r.ok &&
+          r.error?.code === 'workspace_admin_data_missing' &&
+          JSON.stringify(pick(r.error, 'details.missing')) === '["contactEmail"]',
+        r.ok ? 'charge_issued' : r.error,
       );
       const calls = await t.ledger((e) => e.route === 'POST /v1/charges' && e.keys.quoteId === p.quoteId);
-      t.knownBug('no provider call', calls.length === 0, 'D1: the provider was called', calls.length);
-      const q = await readyForCharge(t, { role: 'sales', waNumber: waNumber(), contactEmail: null });
-      await t.must('sales', 'set_billing_details', {
-        order_id: q.orderId,
-        document_type: 'CI',
-        document_number: '4512378',
-        legal_name: 'Cliente Prueba E2E',
-        invoice_email: t.email('wa-contacto'),
-      });
-      const ok = await issueCharge(t, q);
-      t.check(
-        'with an e-mail recorded (invoice e-mail, the only e-mail field on main) the QR is issued',
-        ok.ok,
-        ok.error,
-      );
+      t.check('no provider call', calls.length === 0, calls.length);
+      await setContact(t, p, t.email('wa-contacto'));
+      const ok = await issueCharge(t, p);
+      t.check('with the contact e-mail recorded the QR is issued', ok.ok, ok.error);
     },
   },
 ];

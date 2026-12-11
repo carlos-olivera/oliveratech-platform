@@ -51,6 +51,8 @@ leaf llm-gateway "DNS:llm-gateway.sandbox.test"
 
 rm -f ca.key ca.srl ca.cnf
 cp ca.crt ca-bundle.crt
-# Leaf keys are read by the simulator containers (uid 1000); the directory itself stays private.
-chmod 0644 ./*.crt
-chmod 0640 ./*.key
+# The containers that read the leaf keys run as uid 1000, which need not be the host user (CI runners are
+# uid 1001): the files are world-readable, and the directory is private (0700) so no other host user can reach
+# them. Docker bind-mounts each file by itself, so the containers do not need to traverse the directory.
+chmod 0644 ./*.crt ./*.key
+chmod 0700 .

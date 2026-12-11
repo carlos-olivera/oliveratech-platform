@@ -147,14 +147,24 @@ export class ElevenLabsSandbox {
     return r.agent_id as string;
   }
 
-  async deleteAgent(agentId: string, name: string) {
-    assertSandboxName('agent', name);
+  async listSandboxMcpServers(): Promise<Array<{ id: string; name: string }>> {
+    const r = await this.call('GET', '/v1/convai/mcp-servers');
+    return ((r?.mcp_servers ?? []) as Array<{ id: string; config?: { name?: string } }>)
+      .map((m) => ({ id: m.id, name: m.config?.name ?? '' }))
+      .filter((m) => m.name.startsWith(SANDBOX_PREFIX));
+  }
+
+  /** Deletes only after reading the REMOTE name back (a caller-supplied name is never trusted). */
+  async deleteAgent(agentId: string) {
     if (agentId === this.liveAgentId) throw new SandboxNameError('refusing to delete the live agent');
+    const remote = await this.call('GET', `/v1/convai/agents/${encodeURIComponent(agentId)}`);
+    assertSandboxName('agent', remote?.name);
     await this.call('DELETE', `/v1/convai/agents/${encodeURIComponent(agentId)}`);
   }
 
-  async deleteMcpServer(id: string, name: string) {
-    assertSandboxName('mcp server', name);
+  async deleteMcpServer(id: string) {
+    const remote = await this.call('GET', `/v1/convai/mcp-servers/${encodeURIComponent(id)}`);
+    assertSandboxName('mcp server', remote?.config?.name ?? remote?.name);
     await this.call('DELETE', `/v1/convai/mcp-servers/${encodeURIComponent(id)}`);
   }
 

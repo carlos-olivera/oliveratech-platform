@@ -1,9 +1,9 @@
 import { z } from 'zod';
 
 /**
- * Reseller provider HTTP API contract (simulator + T1). Balance and add-order are what the platform calls on
- * main; admin-add and order details are derived from the provider's public HTTP API documentation and are
- * PROVISIONAL until a platform adapter exists (owner decision D2).
+ * Reseller provider HTTP API contract (simulator + T1), derived from the platform adapter
+ * (src/adapters/reseller-provider/http-client.ts: balance, add order, admin add, order details) and the
+ * provider's public HTTP API documentation. T1 drives the real adapter against these shapes.
  */
 const digits = z.string().regex(/^\d{1,20}$/);
 
@@ -41,7 +41,7 @@ export const addOrderResponse = z
   .strict();
 export const rcErrorResponse = z.strictObject({ status: z.literal('ERROR'), message: z.string() });
 
-/** PROVISIONAL (D2): form of POST /api/gapps/{region}/admin/add.json. */
+/** Form of POST /api/gapps/{region}/admin/add.json (HttpResellerProviderClient.addWorkspaceAdmin). */
 export const adminAddForm = z.strictObject({
   'auth-userid': digits,
   'api-key': z.string().min(16),
@@ -51,12 +51,12 @@ export const adminAddForm = z.strictObject({
   'last-name': z.string().min(1),
   'alternate-email-address': z.string().email(),
   name: z.string().min(1),
-  company: z.string().min(1),
-  zip: z.string().min(1),
+  company: z.string().min(1).max(255),
+  zip: z.string().regex(/^[A-Za-z0-9 -]{1,10}$/),
 });
 export const adminAddResponse = z.union([z.strictObject({ status: z.literal('success') }), rcErrorResponse]);
 
-/** PROVISIONAL (D2): GET /api/gapps/{region}/details.json?order-id=… */
+/** GET /api/gapps/{region}/details.json?order-id=… (HttpResellerProviderClient.getWorkspaceOrderDetails). */
 export const detailsQuery = z.strictObject({
   'auth-userid': digits,
   'api-key': z.string().min(16),
@@ -93,4 +93,14 @@ export const FIXTURE_DETAILS_WAITING = {
   orderstatus: ['WAITING_FOR_ADMIN_DETAILS'],
   noofaccounts: 1,
   autorenew: false,
+} as const;
+export const FIXTURE_DETAILS_ACTIVE = {
+  ...FIXTURE_DETAILS_WAITING,
+  currentstatus: 'Active',
+  orderstatus: [],
+} as const;
+export const FIXTURE_ADMIN_REJECTED = { status: 'ERROR', message: 'Admin details rejected' } as const;
+export const FIXTURE_ADMIN_TEMPORARY = {
+  status: 'ERROR',
+  message: 'Temporarily unable to process, try again later',
 } as const;
