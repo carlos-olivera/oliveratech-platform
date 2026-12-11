@@ -494,6 +494,50 @@ describe('money path: web_attention', () => {
     expect((await h.repos.orders.get(q.data.order_id))?.state).toBe('active');
   });
 
+  it('confirm_provisioning_data: both keys together; an admin e-mail outside the domain is refused with the real reason', async () => {
+    const h = await createHarness();
+    const lead = await h.call('web_attention', 'upsert_lead', { channel: 'web_chat' });
+    const q = await h.call('web_attention', 'create_quote', {
+      lead_id: lead.data.lead_id,
+      product_type: 'workspace',
+      sku: 'ws-starter',
+      quantity: 1,
+      term_months: 12,
+      facts,
+    });
+    expect(q.ok).toBe(true);
+    const order_id = q.data.order_id;
+    const domain = 'example-customer.test';
+    const call = (values: Record<string, string>, read_back_values: Record<string, string> = values) =>
+      h.call('web_attention', 'confirm_provisioning_data', { order_id, values, read_back_values });
+
+    // Only the e-mail: the domain is a required field too.
+    const onlyEmail = await call({ adminEmail: `admin@${domain}` });
+    expect(onlyEmail.error.code).toBe('confirmation_mismatch');
+    expect(onlyEmail.error.details.problems).toContain('missing:domain');
+
+    // A consumer mailbox is refused with the plain reason (the agent explains it to the customer).
+    const gmail = await call({ domain, adminEmail: 'kaos.tech@gmail.com' });
+    expect(gmail.error.code).toBe('confirmation_mismatch');
+    expect(gmail.error.details.problems).toEqual(['admin_email_must_belong_to_domain']);
+
+    // A look-alike domain is refused too.
+    const lookalike = await call({ domain, adminEmail: `admin@evil-${domain}` });
+    expect(lookalike.error.details.problems).toEqual(['admin_email_must_belong_to_domain']);
+
+    // The two typed copies must match.
+    const mismatch = await call(
+      { domain, adminEmail: `admin@${domain}` },
+      { domain, adminEmail: `other@${domain}` },
+    );
+    expect(mismatch.error.details.problems).toEqual(['readback_mismatch:adminEmail']);
+
+    // The customer's own wording (case, spaces) is normalised; accepted before the terms and before any QR.
+    const ok = await call({ domain: ` ${domain.toUpperCase()} `, adminEmail: ` Admin@${domain} ` });
+    expect(ok.ok).toBe(true);
+    expect(ok.data.confirmedFields.sort()).toEqual(['adminEmail', 'domain']);
+  });
+
   it('WhatsApp attention still cannot quote or issue a QR', async () => {
     const h = await createHarness();
     const lead = await h.call('attention', 'upsert_lead', { channel: 'whatsapp' });
