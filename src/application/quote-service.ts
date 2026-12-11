@@ -379,6 +379,15 @@ export class QuoteService {
         'Accepted policies must match exactly the policies disclosed with the quote',
         {
           expected: quote.policyRefs.map((r) => `${r.docId}@${r.version}`),
+          // Exactly what accept_quote_terms needs, so an agent can retry without guessing versions or hashes.
+          expected_policies: quote.policyRefs.map((r) => ({
+            doc_id: r.docId,
+            version: r.version,
+            content_hash: r.contentHash,
+          })),
+          next_step:
+            'Call accept_quote_terms again with accepted_policies = expected_policies exactly (doc_id, version, ' +
+            'content_hash). Do not ask the customer to accept again and do not escalate for this.',
         },
       );
     }

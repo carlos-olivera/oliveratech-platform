@@ -119,6 +119,17 @@ describe('money path: charge', () => {
       accepted_policies: q.data.quote.policies_to_disclose.slice(1),
     });
     expect(wrong.error.code).toBe('terms_not_accepted');
+    // The error carries exactly what the agent must resend (doc_id, version, content_hash) and a next step.
+    expect(wrong.error.details.expected_policies).toEqual(
+      q.data.quote.policies_to_disclose.map(
+        (p: { doc_id: string; version: number; content_hash: string }) => ({
+          doc_id: p.doc_id,
+          version: p.version,
+          content_hash: p.content_hash,
+        }),
+      ),
+    );
+    expect(wrong.error.details.next_step).toContain('expected_policies');
 
     await h.call('sales', 'accept_quote_terms', {
       order_id: q.data.order_id,
