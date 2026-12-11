@@ -402,6 +402,7 @@ export async function createHarness(
             client: rcPort,
             productType: 'workspace',
             accountCurrency: 'BOB',
+            reportedCurrencyLabel: 'BOB',
             costTable: TEST_RC_COSTS,
             marginPct: 10,
             // USD 15 / USD 25 → Bs 150 / Bs 250 at the stored TEST_FX 10.00 (small fixtures, same rules).

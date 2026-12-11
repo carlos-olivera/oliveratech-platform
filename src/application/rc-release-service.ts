@@ -79,7 +79,7 @@ export class RcReleaseService {
         const now = this.ctx.clock.now();
         await tx.rc.lockState();
         await this.rc.sweepIn(tx, now);
-        const reserved = await tx.rc.sumActiveReservations(now);
+        const reserved = await tx.rc.sumActiveReservations(now, currency);
         const day = boliviaDayRange(boliviaDay(now));
         let budget =
           caps.maxDayMinor - (await tx.rc.sumLedgerBetween('rc_debit', day.from, day.to, currency));
@@ -266,8 +266,8 @@ export class RcReleaseService {
     const limits = await this.rc.limits.effective();
     const snap = await this.rc.snapshot();
     const available = availableOf(snap);
-    const awaiting = await this.ctx.repos.rc.awaitingBalanceTotals();
-    const reservations = await this.ctx.repos.rc.reservationTotals();
+    const awaiting = await this.ctx.repos.rc.awaitingBalanceTotals(this.rc.currency);
+    const reservations = await this.ctx.repos.rc.reservationTotals(this.rc.currency);
     const ledger = await this.ctx.repos.rc.ledgerTotals();
     return {
       currency: this.rc.currency,

@@ -428,7 +428,20 @@ describe('Reseller provider configuration', () => {
     // The FX fallback is needed only when the account currency is not USD.
     const usd: Record<string, string> = { ...creds, ...TEST_RC_POLICY_ENV, OT_RC_ACCOUNT_CURRENCY: 'USD' };
     delete usd.OT_RC_FX_USD_BOB_FALLBACK;
-    expect(loadConfig(usd).OT_RC_ACCOUNT_CURRENCY).toBe('USD');
+    const usdConfig = loadConfig(usd);
+    expect(usdConfig.OT_RC_ACCOUNT_CURRENCY).toBe('USD');
+    // ...and then stays unset (never the fictitious development figure): no rate to convert BOB quotes.
+    expect(usdConfig.OT_RC_FX_USD_BOB_FALLBACK).toBeUndefined();
+    expect(
+      buildRcSettings(usdConfig, recordingLogger().logger, () => new Date()).fx.fallbackRateMicros,
+    ).toBeNull();
+    expect(
+      buildRcSettings(
+        loadConfig({ ...usd, OT_RC_FX_USD_BOB_FALLBACK: '10.00' }),
+        recordingLogger().logger,
+        () => new Date(),
+      ).fx.fallbackRateMicros,
+    ).toBe(10_000_000n);
     // Feature off: nothing of it is required, even in production.
     expect(loadConfig(prod).OT_RC_ENABLED).toBe(false);
   });
@@ -473,7 +486,7 @@ describe('Reseller provider configuration', () => {
     expect(def.accountCurrency).toBe('BOB');
     expect(def.maxOrderUsdMinor).toBe(10_000);
     expect(def.maxDayUsdMinor).toBe(40_000);
-    expect(convertCaps(def, def.fx.fallbackRateMicros)).toEqual({
+    expect(convertCaps(def, def.fx.fallbackRateMicros ?? 0n)).toEqual({
       maxOrderMinor: 100_000,
       maxDayMinor: 400_000,
     });
@@ -511,6 +524,40 @@ describe('Reseller provider configuration', () => {
       'ws-standard': { new: 2000, renewal: 1900 },
       'ws-plus': 3000,
     });
+  });
+
+  it('reported currency label: defaults to the account currency; a different label is logged once at boot (no figures)', () => {
+    const base = { OT_RC_ENABLED: 'true' };
+    expect(loadConfig(base).OT_RC_REPORTED_CURRENCY_LABEL).toBeUndefined();
+    const quiet = recordingLogger();
+    const def = buildRcSettings(loadConfig(base), quiet.logger, () => new Date());
+    expect(def.reportedCurrencyLabel).toBe('BOB');
+    const usd = buildRcSettings(
+      loadConfig({ ...base, OT_RC_ACCOUNT_CURRENCY: 'USD', OT_RC_REPORTED_CURRENCY_LABEL: '' }),
+      quiet.logger,
+      () => new Date(),
+    );
+    expect(usd.reportedCurrencyLabel).toBe('USD');
+    expect(quiet.lines.some((l) => l.includes('currency label'))).toBe(false);
+
+    const rec = recordingLogger();
+    const s = buildRcSettings(
+      loadConfig({ ...base, OT_RC_ACCOUNT_CURRENCY: 'USD', OT_RC_REPORTED_CURRENCY_LABEL: 'BOB' }),
+      rec.logger,
+      () => new Date(),
+    );
+    expect(s).toMatchObject({ accountCurrency: 'USD', reportedCurrencyLabel: 'BOB' });
+    const logged = rec.lines.filter((l) => l.includes('currency label'));
+    expect(logged).toHaveLength(1);
+    expect(JSON.parse(logged[0] as string)).toMatchObject({
+      level: 'info',
+      reportedCurrencyLabel: 'BOB',
+      accountCurrency: 'USD',
+    });
+    for (const bad of ['bob', 'BO', 'BOBS', 'B0B'])
+      expect(() => loadConfig({ ...base, OT_RC_REPORTED_CURRENCY_LABEL: bad })).toThrow(
+        /OT_RC_REPORTED_CURRENCY_LABEL/,
+      );
   });
 
   it('config validation: caps vs ceilings, FX bounds, decimals, cost entries, separate admin token', () => {

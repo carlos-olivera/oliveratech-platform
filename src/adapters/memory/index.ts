@@ -1562,6 +1562,11 @@ function createMemoryRcRepo(getOrder: (id: string) => Order | null): RcBalanceRe
   const t = (d: Date | null) => d?.getTime() ?? Number.POSITIVE_INFINITY;
   const isLive = (r: RcReservation, at: Date) =>
     r.status === 'active' && (r.expiresAt === null || r.expiresAt.getTime() > at.getTime());
+  // A reservation has its gate's currency; one whose gate is missing still counts (conservative).
+  const inCurrency = (r: RcReservation, currency: string) => {
+    const g = gates.get(r.orderId);
+    return !g || g.currency === currency;
+  };
   const awaiting = () => gates.all().filter((g) => getOrder(g.orderId)?.state === 'awaiting_balance');
   const sumOf = (kind: RcLedgerKind, pred: (e: RcLedgerEntry) => boolean) =>
     entries.filter((e) => e.kind === kind && pred(e)).reduce((n, e) => n + e.amountMinor, 0);
@@ -1631,10 +1636,10 @@ function createMemoryRcRepo(getOrder: (id: string) => Order | null): RcBalanceRe
       reservations.patch(id, patch);
       return true;
     },
-    sumActiveReservations: async (at, exclude = null) =>
+    sumActiveReservations: async (at, currency, exclude = null) =>
       reservations
         .all()
-        .filter((r) => isLive(r, at) && r.orderId !== exclude)
+        .filter((r) => isLive(r, at) && r.orderId !== exclude && inCurrency(r, currency))
         .reduce((n, r) => n + r.amountMinor, 0),
     expireDue: async (at) => {
       const due = reservations
@@ -1645,9 +1650,9 @@ function createMemoryRcRepo(getOrder: (id: string) => Order | null): RcBalanceRe
       for (const r of due) reservations.patch(r.orderId, { status: 'expired', updatedAt: at });
       return due.map((r) => ({ ...r, status: 'expired' as const, updatedAt: at }));
     },
-    reservationTotals: async () => {
+    reservationTotals: async (currency) => {
       const by = new Map<ReservationStatus, { count: number; sumMinor: number }>();
-      for (const r of reservations.all()) {
+      for (const r of reservations.all().filter((x) => inCurrency(x, currency))) {
         const v = by.get(r.status) ?? { count: 0, sumMinor: 0 };
         by.set(r.status, { count: v.count + 1, sumMinor: v.sumMinor + r.amountMinor });
       }
@@ -1655,8 +1660,8 @@ function createMemoryRcRepo(getOrder: (id: string) => Order | null): RcBalanceRe
         .map(([status, v]) => ({ status, ...v }))
         .sort((a, b) => a.status.localeCompare(b.status));
     },
-    awaitingBalanceTotals: async () => {
-      const a = awaiting();
+    awaitingBalanceTotals: async (currency) => {
+      const a = awaiting().filter((g) => g.currency === currency);
       return { count: a.length, sumRequiredMinor: a.reduce((n, g) => n + g.requiredMinor, 0) };
     },
     claimAlert: async (kind, at, minIntervalMs) => {

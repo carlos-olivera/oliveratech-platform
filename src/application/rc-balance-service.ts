@@ -110,16 +110,17 @@ export class RcBalanceService {
 
   /**
    * Live reseller provider balance in account-currency minor units, or null when unreadable (logged as
-   * rc_balance_unavailable). A balance in another currency than OT_RC_ACCOUNT_CURRENCY is never compared:
-   * it fails closed as unavailable (`rc_currency_mismatch`).
+   * rc_balance_unavailable). The provider's currency code must equal OT_RC_REPORTED_CURRENCY_LABEL (default
+   * OT_RC_ACCOUNT_CURRENCY); the amount is then read as the account currency. Any other code is never
+   * compared: it fails closed as unavailable (`rc_currency_mismatch`).
    */
   async readBalance(): Promise<number | null> {
     try {
       const b = await this.settings.client.getBalance();
       if (!Number.isSafeInteger(b.availableMinor)) throw new RcUnavailableError('balance_not_integer');
-      if (b.currency !== this.settings.accountCurrency) {
+      if (b.currency !== this.settings.reportedCurrencyLabel) {
         this.ctx.logger.error(
-          'rc balance currency differs from OT_RC_ACCOUNT_CURRENCY; treated as unavailable',
+          'rc balance currency differs from OT_RC_REPORTED_CURRENCY_LABEL; treated as unavailable',
           {
             errorCode: 'rc_currency_mismatch',
           },
@@ -187,7 +188,7 @@ export class RcBalanceService {
     const b = balance === undefined ? await this.readBalance() : balance;
     return {
       balanceMinor: b,
-      reservedMinor: await this.ctx.repos.rc.sumActiveReservations(this.ctx.clock.now()),
+      reservedMinor: await this.ctx.repos.rc.sumActiveReservations(this.ctx.clock.now(), this.currency),
     };
   }
 
@@ -212,7 +213,7 @@ export class RcBalanceService {
       });
       await this.alerts.proxyMissing({
         balanceMinor: null,
-        reservedMinor: await this.ctx.repos.rc.sumActiveReservations(now),
+        reservedMinor: await this.ctx.repos.rc.sumActiveReservations(now, this.currency),
       });
     });
   }
@@ -266,7 +267,12 @@ export class RcBalanceService {
   }): Promise<RcQuotePrep> {
     // Caps/FX are read here, outside the quote transaction (their read may revert an expired raise).
     const limits = await this.limits.effective();
-    const fallback = quoteAccountEquivalentMinor(o.quote, this.currency, limits.fx.rateMicros);
+    const fallback = quoteAccountEquivalentMinor(
+      o.quote,
+      this.currency,
+      limits.fx.rateMicros,
+      await this.limits.quoteRateMicros(o.quote.currency),
+    );
     const cost = wholesaleCost(this.settings.costTable, o, fallback);
     if (!cost) return { kind: 'cost_unknown' };
     return {
@@ -293,7 +299,7 @@ export class RcBalanceService {
     const usedToday = await tx.rc.sumRequiredCreatedBetween(day.from, day.to, this.currency);
     const cap = checkCaps(prep.requiredMinor, usedToday, prep.caps);
     if (!cap.ok) return { kind: 'cap', reason: cap.reason };
-    const reserved = await tx.rc.sumActiveReservations(now);
+    const reserved = await tx.rc.sumActiveReservations(now, this.currency);
     const fits = prep.balanceMinor !== null && prep.requiredMinor <= prep.balanceMinor - reserved;
     if (prep.balanceMinor === null)
       this.ctx.logger.warn('rc balance unreadable at quote; pending_balance', {
@@ -466,7 +472,12 @@ export class RcBalanceService {
     const cost = wholesaleCost(
       this.settings.costTable,
       order,
-      quoteAccountEquivalentMinor(quote, this.currency, rate),
+      quoteAccountEquivalentMinor(
+        quote,
+        this.currency,
+        rate,
+        await this.limits.quoteRateMicros(quote.currency),
+      ),
     );
     if (!cost) return null;
     const now = this.ctx.clock.now();
@@ -597,7 +608,7 @@ export class RcBalanceService {
             kind: 'not_claimed',
             order: await this.holdIn(tx, o, 'rc_order_already_attempted', 'provisioning_failure'),
           };
-        const others = await tx.rc.sumActiveReservations(now, o.id);
+        const others = await tx.rc.sumActiveReservations(now, this.currency, o.id);
         if (balance === null || gate.requiredMinor > balance - others) {
           entered = await this.enterAwaitingIn(
             tx,

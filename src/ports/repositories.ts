@@ -733,12 +733,20 @@ export interface RcBalanceRepo {
     patch: Partial<Pick<RcReservation, 'status' | 'expiresAt' | 'amountMinor' | 'updatedAt'>>,
     onlyIf?: readonly ReservationStatus[],
   ): Promise<boolean>;
-  /** Sum of active reservations not expired at `at` (pinned ones included), optionally excluding one order. */
-  sumActiveReservations(at: Date, excludeOrderId?: string | null): Promise<number>;
+  /**
+   * Sum of active reservations not expired at `at` (pinned ones included), optionally excluding one order.
+   * A reservation has its gate's currency: reservations of gates in another currency than `currency` are
+   * left out (amounts of different currencies are never added).
+   */
+  sumActiveReservations(at: Date, currency: string, excludeOrderId?: string | null): Promise<number>;
   /** Active reservations with expires_at <= at become `expired`; returns them. */
   expireDue(at: Date): Promise<RcReservation[]>;
-  reservationTotals(): Promise<Array<{ status: ReservationStatus; count: number; sumMinor: number }>>;
-  awaitingBalanceTotals(): Promise<{ count: number; sumRequiredMinor: number }>;
+  /** By status, leaving out reservations of gates in another currency (see sumActiveReservations). */
+  reservationTotals(
+    currency: string,
+  ): Promise<Array<{ status: ReservationStatus; count: number; sumMinor: number }>>;
+  /** awaiting_balance gates in `currency` only. */
+  awaitingBalanceTotals(currency: string): Promise<{ count: number; sumRequiredMinor: number }>;
 
   /** True (and records `at`) when the alert was never sent or last sent at or before `at − minIntervalMs`. */
   claimAlert(kind: RcAlertKind, at: Date, minIntervalMs: number): Promise<boolean>;

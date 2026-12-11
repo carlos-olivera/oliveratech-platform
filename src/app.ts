@@ -115,10 +115,17 @@ export function buildRcSettings(config: Config, logger: Logger, now: () => Date)
     if (micros === null) throw new RangeError('invalid FX rate in configuration');
     return micros;
   };
+  const reportedCurrencyLabel = config.OT_RC_REPORTED_CURRENCY_LABEL ?? config.OT_RC_ACCOUNT_CURRENCY;
+  if (reportedCurrencyLabel !== config.OT_RC_ACCOUNT_CURRENCY)
+    logger.info('rc balance currency label differs from the account currency; read as the account currency', {
+      reportedCurrencyLabel,
+      accountCurrency: config.OT_RC_ACCOUNT_CURRENCY,
+    });
   return {
     client,
     productType: 'workspace',
     accountCurrency: config.OT_RC_ACCOUNT_CURRENCY,
+    reportedCurrencyLabel,
     costTable,
     marginPct: config.OT_RC_BALANCE_MARGIN_PCT,
     maxOrderUsdMinor: amountToMinor(config.OT_RC_MAX_ORDER_USD),
@@ -128,7 +135,8 @@ export function buildRcSettings(config: Config, logger: Logger, now: () => Date)
     lowBalanceMinor: amountToMinor(Number(config.OT_RC_LOW_BALANCE)),
     lowBalanceAlertIntervalMs: 12 * 3_600_000,
     fx: {
-      fallbackRateMicros: rate(config.OT_RC_FX_USD_BOB_FALLBACK),
+      fallbackRateMicros:
+        config.OT_RC_FX_USD_BOB_FALLBACK === undefined ? null : rate(config.OT_RC_FX_USD_BOB_FALLBACK),
       minRateMicros: rate(config.OT_RC_FX_MIN),
       maxRateMicros: rate(config.OT_RC_FX_MAX),
       staleAfterMs: 72 * 3_600_000,

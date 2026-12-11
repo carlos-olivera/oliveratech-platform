@@ -137,6 +137,11 @@ export interface RcSettings {
    * (balance, reservations, ledger, cost, required, converted caps, thresholds) is in its minor units.
    */
   accountCurrency: string;
+  /**
+   * Currency code the reseller provider reports with the balance that is accepted as `accountCurrency`
+   * (OT_RC_REPORTED_CURRENCY_LABEL, default = accountCurrency). Any other code fails closed.
+   */
+  reportedCurrencyLabel: string;
   /** SKU → account-currency minor per seat per month, one number or `{ new, renewal }` (OT_RC_COST_TABLE_JSON). */
   costTable: RcCostTable;
   marginPct: number;
@@ -152,8 +157,11 @@ export interface RcSettings {
   lowBalanceAlertIntervalMs: number;
   /** USD → account-currency FX rate (micros). Ignored when the account currency is USD (rate 1). */
   fx: {
-    /** OT_RC_FX_USD_BOB_FALLBACK: used until a stored rate exists, and as the first ±10 % reference. */
-    fallbackRateMicros: bigint;
+    /**
+     * OT_RC_FX_USD_BOB_FALLBACK: used until a stored rate exists, and as the first ±10 % reference. Always set
+     * when the account currency is not USD; null only with a USD account in production when not configured.
+     */
+    fallbackRateMicros: bigint | null;
     /** OT_RC_FX_MIN / OT_RC_FX_MAX: absolute bounds, applied even with `force`. */
     minRateMicros: bigint;
     maxRateMicros: bigint;

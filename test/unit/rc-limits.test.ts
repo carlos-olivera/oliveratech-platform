@@ -18,6 +18,7 @@ import {
   RC_RELEASE_ROUTE,
   type HttpOptions,
 } from '../../src/http/server.js';
+import { StaticPriceTable } from '../../src/domain/pricing/price-table.js';
 import { AgentTokenAuthenticator } from '../../src/mcp/auth.js';
 import { createHarness, type Harness, payQuote, TEST_FINANCE_EMAIL, TEST_FX } from '../helpers/harness.js';
 
@@ -525,6 +526,46 @@ describe('RcLimitsService: FX rate (USD/BOB)', () => {
   });
 });
 
+/** Fictitious BOB-only price table (no FX in the quote): ws-starter Bs 10.01 per seat-month. */
+const BOB_ONLY_PRICES = new StaticPriceTable({
+  version: 'test-bob-only-1',
+  chargeCurrency: 'BOB',
+  fx: [],
+  prices: [{ productType: 'workspace', sku: 'ws-starter', currency: 'BOB', unitPriceMinor: 1001 }],
+});
+
+/**
+ * USD wallet whose balance API labels it BOB: account USD, label BOB, caps USD 100 / 400 (identity rate),
+ * fictitious cost table in USD cents (empty = every SKU on the fallback cost).
+ */
+const usdWallet = (
+  o: { label?: string; costTable?: Record<string, number>; seedFx?: boolean; fallback?: bigint | null } = {},
+) =>
+  createHarness({
+    prices: BOB_ONLY_PRICES,
+    rc: {
+      balanceMinor: 100_00,
+      accountCurrency: 'USD',
+      reportedCurrencyLabel: o.label ?? 'BOB',
+      costTable: o.costTable ?? {},
+      maxOrderUsdMinor: 100_00,
+      maxDayUsdMinor: 400_00,
+      lowBalanceMinor: 50_00,
+      ...(o.seedFx === false ? { seedFx: false } : {}),
+      ...(o.fallback !== undefined
+        ? {
+            fx: {
+              fallbackRateMicros: o.fallback,
+              minRateMicros: 3_000_000n,
+              maxRateMicros: 20_000_000n,
+              staleAfterMs: 72 * 3_600_000,
+              maxChangePct: 10,
+            },
+          }
+        : {}),
+    },
+  });
+
 describe('Reseller provider balance currency and auto-renew safety', () => {
   it('a balance in another currency than the account currency fails closed (rc_currency_mismatch)', async () => {
     const h = await createHarness({ rc: { balanceMinor: 1_000_00 } });
@@ -532,6 +573,86 @@ describe('Reseller provider balance currency and auto-renew safety', () => {
     const q = await quote(h);
     expect(q.data.fulfillment_mode).toBe('pending_balance');
     expect(h.logLines.some((l) => l.includes('rc_currency_mismatch'))).toBe(true);
+  });
+
+  it('default (no label configured): the label must equal the account currency, as before', async () => {
+    const h = await createHarness({ rc: { balanceMinor: 1_000_00 } });
+    expect(rcOf(h).settings.reportedCurrencyLabel).toBe('BOB');
+    expect(await rcOf(h).readBalance()).toBe(1_000_00);
+    // A USD account without a label rejects the BOB-labelled balance (the original failure mode).
+    const usd = await usdWallet({ label: 'USD', costTable: { 'ws-starter': 100 } });
+    expect(await rcOf(usd).readBalance()).toBeNull();
+    expect(usd.logLines.some((l) => l.includes('rc_currency_mismatch'))).toBe(true);
+  });
+
+  it('USD account + provider label BOB + OT_RC_REPORTED_CURRENCY_LABEL=BOB: the balance is read as USD', async () => {
+    const h = await usdWallet({ costTable: { 'ws-starter': 100 } });
+    expect(h.rcClient?.currency).toBe('BOB');
+    expect(await rcOf(h).readBalance()).toBe(100_00);
+    // ws-starter × 2 × 12 at USD 1.00 = USD 24.00, required USD 26.40 ≤ USD 100: reserved, in USD.
+    const q = await quote(h);
+    expect(q.data.fulfillment_mode).toBe('reserved');
+    const gate = await h.repos.rc.getGate(q.data.order_id);
+    expect(gate).toMatchObject({
+      currency: 'USD',
+      costMinor: 24_00,
+      requiredMinor: 26_40,
+      costSource: 'cost_table',
+    });
+    const snap = await rcOf(h).snapshot();
+    expect(snap).toMatchObject({ balanceMinor: 100_00, reservedMinor: 26_40 });
+    expect(h.logLines.some((l) => l.includes('rc_currency_mismatch'))).toBe(false);
+  });
+
+  it('a label other than the configured one still fails closed (rc_currency_mismatch)', async () => {
+    const h = await usdWallet({ costTable: { 'ws-starter': 100 } });
+    for (const other of ['USD', 'EUR']) {
+      if (h.rcClient) h.rcClient.currency = other;
+      expect(await rcOf(h).readBalance()).toBeNull();
+    }
+    expect((await quote(h)).data.fulfillment_mode).toBe('pending_balance');
+    expect(h.logLines.filter((l) => l.includes('rc_currency_mismatch')).length).toBeGreaterThanOrEqual(3);
+  });
+
+  it('USD account, BOB quote without FX, SKU not in the cost table: fallback at the stored USD/BOB rate, rounded up', async () => {
+    const h = await usdWallet();
+    // Bs 10.01 × 2 × 12 = Bs 240.24 → / 10.00 (stored TEST_FX) = USD 24.024 → 2403 cents; +10 % → 2644.
+    const q = await quote(h);
+    expect(q.data.fulfillment_mode).toBe('reserved');
+    expect(await h.repos.rc.getGate(q.data.order_id)).toMatchObject({
+      currency: 'USD',
+      costMinor: 24_03,
+      requiredMinor: 26_44,
+      costSource: 'fallback_quote',
+    });
+  });
+
+  it('fallback rate: env OT_RC_FX_USD_BOB_FALLBACK when no USD/BOB rate is stored; neither → cost unknown (cap_review)', async () => {
+    const env = await usdWallet({ seedFx: false, fallback: 12_000_000n });
+    expect(await rcOf(env).limits.quoteRateMicros('BOB')).toBe(12_000_000n);
+    const q = await quote(env);
+    // Bs 240.24 / 12.00 = USD 20.02 exactly.
+    expect(await env.repos.rc.getGate(q.data.order_id)).toMatchObject({
+      costMinor: 20_02,
+      costSource: 'fallback_quote',
+    });
+
+    const none = await usdWallet({ seedFx: false, fallback: null });
+    expect(await rcOf(none).limits.quoteRateMicros('BOB')).toBeNull();
+    const held = await quote(none);
+    expect(held.data.order_state).toBe('awaiting_human');
+    expect(held.data.hold_reason).toBe('rc_cost_unknown');
+
+    // Never used for a BOB account (the caps rate already converts) nor for other currencies.
+    const bob = await createHarness({ rc: { balanceMinor: 0 } });
+    expect(await rcOf(bob).limits.quoteRateMicros('BOB')).toBeNull();
+    expect(await rcOf(env).limits.quoteRateMicros('EUR')).toBeNull();
+  });
+
+  it('USD account: low-balance threshold and alerts in USD (no BOB equivalent)', async () => {
+    const h = await usdWallet({ costTable: { 'ws-starter': 100 } });
+    expect(rcOf(h).lowThresholdMinor()).toBe(50_00);
+    expect(rcOf(h).alerts.money(12_34)).toBe('USD 12.34');
   });
 
   it('the reseller provider reporting auto-renew ON: board task per order, finance alert ≤ 1 per 12 h; the order stays active', async () => {
