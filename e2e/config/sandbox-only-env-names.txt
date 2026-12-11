@@ -5,9 +5,7 @@ OT_RC_API_BASE_URL | production uses the code default (the real reseller provide
 WHATSAPP_GRAPH_BASE_URL | P1: production uses the code default (the real Graph host)
 RESEND_API_BASE_URL | P2: production uses the code default (the real Resend host)
 RESEND_DOWNLOAD_HOST_SUFFIXES | inbound attachments are downloaded from the simulator instead of the Resend download hosts
-OT_RC_ADMIN_SETUP_ENABLED | owner decision D2 (automatic reseller admin setup, main 13f5f05); code default false, not yet a production variable; EXPECTED PRODUCTION SETTING: true
 OT_WA_REQUIRE_CONTACT_EMAIL | owner decision D1 (main 430d9ed); production leaves it unset (code default true = e-mail required); set to false only in the variant phase
-WORKSPACE_EXISTING_TENANT_MX_SUFFIXES | variant phase only: turns the existing-tenant (transfer) detection on; unset in production (finding F5)
 NODE_OPTIONS | loads the in-process egress guard
 NODE_EXTRA_CA_CERTS | trusts the per-run sandbox CA
 OT_E2E_SANDBOX | guard: must be 1 or the guard exits

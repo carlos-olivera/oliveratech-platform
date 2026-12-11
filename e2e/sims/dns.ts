@@ -5,7 +5,8 @@ import { createSocket } from 'node:dgram';
  * bind-mounted in every container), so it also observes every name the platform tries to resolve.
  *  - sandbox service names → fixed IPs of the internal network;
  *  - customer domains `<label>.ejemplo-e2e.test` → NS/MX/TXT records by label convention
- *    (`nodns-…` NXDOMAIN, `xfer-…` MX of an existing tenant, anything else a normal new domain);
+ *    (`nodns-…` NXDOMAIN, `xfer-…` MX of an existing tenant, anything else a normal new domain; a domain the
+ *    runner marked with `suiteMxDomains` answers the suite MX too: a customer of ours whose DNS steps are done);
  *  - everything else → REFUSED, logged as an unknown-name query (canary).
  */
 /**
@@ -30,6 +31,8 @@ const TYPE_NAME: Record<number, string> = Object.fromEntries(Object.entries(TYPE
 export const CUSTOMER_ZONE = 'ejemplo-e2e.test';
 /** MX host of an "existing tenant" (DNS data only: nothing ever connects to it). */
 export const EXISTING_TENANT_MX = 'aspmx.l.google.com';
+/** Domains sold by the platform whose MX now points to the suite (POST /control/dns/suite-mx). */
+export const suiteMxDomains = new Set<string>();
 
 export interface DnsLogEntry {
   ts: string;
@@ -95,7 +98,7 @@ export function recordsFor(name: string): Rr[] | null | undefined {
     if (labels.length !== 1) return null;
     const label = labels[0] as string;
     if (label.startsWith('nodns-')) return null;
-    if (label.startsWith('xfer-'))
+    if (label.startsWith('xfer-') || suiteMxDomains.has(n))
       return [
         ns(`ns1.${CUSTOMER_ZONE}`),
         mx(1, EXISTING_TENANT_MX),

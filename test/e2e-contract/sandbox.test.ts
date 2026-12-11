@@ -3,8 +3,9 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { namesFile, parseEnvFile, PLATFORM_SECRET_NAMES } from '../../e2e/scripts/preflight.js';
-import { recordsFor } from '../../e2e/sims/dns.js';
+import { EXISTING_TENANT_MX, recordsFor, suiteMxDomains } from '../../e2e/sims/dns.js';
 import { loadConfig } from '../../src/config/env.js';
+import { createWorkspacePlugin } from '../../src/products/workspace/index.js';
 
 const E2E = fileURLToPath(new URL('../../e2e/', import.meta.url));
 const GUARD = `${E2E}guard/egress-guard.mjs`;
@@ -33,8 +34,8 @@ const DUMMIES: Record<string, string> = {
 };
 
 describe('sandbox environment (same checks as the run preflight, fast)', () => {
-  it('lists the 84 production variable names once, sorted', () => {
-    expect(prodNames).toHaveLength(84);
+  it('lists the 86 production variable names once, sorted', () => {
+    expect(prodNames).toHaveLength(86);
     expect([...prodNames].sort()).toEqual(prodNames);
   });
 
@@ -73,6 +74,45 @@ describe('DNS simulator conventions', () => {
     expect(recordsFor('nodns-a.ejemplo-e2e.test')).toBeNull();
     expect(recordsFor('a.ejemplo-e2e.test')?.length).toBe(3);
     expect(recordsFor('example.com')).toBeUndefined();
+  });
+
+  it('the production MX suffixes detect the simulator suite MX (xfer- or marked domains) and nothing else', async () => {
+    // MX rdata: 2-byte preference + uncompressed name.
+    const mxOf = (name: string) =>
+      (recordsFor(name) ?? [])
+        .filter((r) => r.type === 15)
+        .map((r) => {
+          const labels: string[] = [];
+          for (let o = 2; r.data[o]; o += 1 + (r.data[o] as number))
+            labels.push(r.data.subarray(o + 1, o + 1 + (r.data[o] as number)).toString('ascii'));
+          return labels.join('.');
+        });
+    const suffixes = String(env('platform.sandbox.env').get('WORKSPACE_EXISTING_TENANT_MX_SUFFIXES')).split(
+      ',',
+    );
+    expect(suffixes).toEqual(['google.com', 'googlemail.com']);
+    const plugin = createWorkspacePlugin({
+      dns: {
+        resolveMx: async (d) => mxOf(d),
+        resolveTxt: async () => ['v=spf1'],
+        resolveNs: async () => ['ns1'],
+      },
+      wholesaler: {} as never,
+      existingTenantMxSuffixes: suffixes,
+    });
+    expect(mxOf('xfer-a.ejemplo-e2e.test')).toEqual([EXISTING_TENANT_MX]);
+    const xfer = await plugin.checkEligibility({ domain: 'xfer-a.ejemplo-e2e.test' } as never);
+    expect(xfer.eligible).toBe(false);
+    expect(xfer.reasons).toContain('transfer_not_available');
+    expect((await plugin.checkEligibility({ domain: 'own-a.ejemplo-e2e.test' } as never)).eligible).toBe(
+      true,
+    );
+    suiteMxDomains.add('own-a.ejemplo-e2e.test');
+    try {
+      expect(mxOf('own-a.ejemplo-e2e.test')).toEqual([EXISTING_TENANT_MX]);
+    } finally {
+      suiteMxDomains.delete('own-a.ejemplo-e2e.test');
+    }
   });
 });
 

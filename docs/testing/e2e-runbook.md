@@ -22,12 +22,12 @@ ElevenLabs or hosting-platform key): unset it, or start the run with `env -i PAT
 T3 refuses `RAILWAY_TOKEN` / `RAILWAY_API_TOKEN` in the shell. A non-default Docker endpoint (`DOCKER_HOST`,
 `DOCKER_CONFIG`) is passed through to compose.
 
-Two runner phases, the platform restarted in between: `default` (production values, plus
-`OT_RC_ADMIN_SETUP_ENABLED=true`, the owner-decided expected production setting) and `variant`
-(`OT_WA_REQUIRE_CONTACT_EMAIL=false` and the existing-tenant detection on, so the transfer block is exercised).
+Two runner phases, the platform restarted in between: `default` (production values, including
+`OT_RC_ADMIN_SETUP_ENABLED=true` and `WORKSPACE_EXISTING_TENANT_MX_SUFFIXES=google.com,googlemail.com`, both
+production variables since 11 Dec 2026) and `variant` (`OT_WA_REQUIRE_CONTACT_EMAIL=false`).
 Admin-setup retries are made due by a recorded DB mutation and then the real `rc-workspace-setup` CLI runs in
-the platform image (listed under `mutations` in `report.json`). Expected on `21f8df0`: 63 pass (S-SEED-01 is new), 5 expected-fail
-(B6, F5 configuration, F6 residual, F7, R5).
+the platform image (listed under `mutations` in `report.json`). Expected on `886a648` with the production variables of 11 Dec 2026: 64 pass, 4 expected-fail
+(S-WH-06B F6 residual, S-STATUS-01 B6, S-UTM-01 F7, S-PAY-04B R5); S-XFER-01 (F5) passes.
 
 Output: `e2e/out/<run-id>/report.md` and `report.json` (gitignored; also `e2e/out/latest/`). Exit code
 non-zero on any `fail`, a missing phase, or (with `E2E_STRICT=1`) an `xpass`.
@@ -61,7 +61,7 @@ drives text-only conversations (scripted turns, then an LLM persona through the 
 invariants on the tool ledger, and deletes the copies (also on Ctrl-C; orphans of earlier runs are pruned).
 The «ya pagué» personas first create a paid order over MCP inside the sandbox
 (`e2e/runner/precondition.ts`). After `E2E_KEEP=1 pnpm e2e` the sandbox runs with the `variant` values
-(WhatsApp contact e-mail optional, transfer detection on). Check the ElevenLabs endpoint paths against the current API reference before the first real run.
+(WhatsApp contact e-mail optional; transfer detection is on in both phases, as in production). Check the ElevenLabs endpoint paths against the current API reference before the first real run.
 Caps: llm-gateway USD cap (`E2E_LLM_USD_CAP`, default 2), orchestrator budgets, ElevenLabs credit floor
 (`E2E_EL_MIN_CREDITS`). Tracing is off in the worker. The text driver does not exercise voice recognition.
 The web persona's LLM calls go from the host through the llm-gateway's unix socket in the run directory

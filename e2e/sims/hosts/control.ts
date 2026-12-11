@@ -1,3 +1,4 @@
+import { suiteMxDomains } from '../dns.js';
 import { bearerOf, parseJson, sendJson } from '../http.js';
 import type { RequestCtx, World } from '../world.js';
 import { deliverPayEvent, findCharge, type PayEventOptions } from './pay.js';
@@ -73,6 +74,11 @@ export async function handleControl(ctx: RequestCtx, world: World): Promise<void
   if (method === 'POST' && p === '/control/resend/inbound') {
     const id = registerInbound(body as Parameters<typeof registerInbound>[0]);
     return sendJson(res, 200, { id });
+  }
+  if (method === 'POST' && p === '/control/dns/suite-mx') {
+    if (typeof body.domain !== 'string') return sendJson(res, 400, { error: 'domain required' });
+    suiteMxDomains.add(body.domain.toLowerCase().replace(/\.$/, ''));
+    return sendJson(res, 200, { ok: true });
   }
   if (method === 'GET' && p === '/control/dns-log') return sendJson(res, 200, { entries: world.dnsLog });
   return sendJson(res, 404, { error: 'unknown control route' });
