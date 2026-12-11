@@ -13,25 +13,55 @@ configured `WorkspaceWholesaler` as before.
 
 ## 0. Currency model (read first)
 
-- **The reseller provider account currency is BOB.** A live read-only balance call (through the proxy) answers with
-  `sellingcurrencysymbol` = `"BOB"` plus the `sellingcurrencybalance` and `sellingcurrencylockedbalance` fields: the provider
-  keeps our wallet (accounting and selling currency) in bolivianos. Every provider-side amount — balance,
-  reservations, ledger, cost, `required`, the converted caps, the low-balance threshold, webhook/e-mail amounts,
-  release and reconciliation responses — is an integer number of minor units (centavos) of
-  `OT_RC_ACCOUNT_CURRENCY` (default `BOB`). `rc_order_gates` and `rc_ledger` record the currency per row, as it
-  was at the time (never restated).
-- **The provider's internal rate.** The provider bills the BOB wallet at its own USD→BOB rate, which differs from the official
-  BCB rate (and from any fixed historical rate). So the cost table is taken directly in BOB centavos from the provider's `reseller-price.json` (account-currency price), never
-  converted from USD by us.
-- **Caps are business policy in USD** (`OT_RC_MAX_ORDER_USD` / `_DAY_USD`, or the DB row of §13) and are
-  converted to the account currency at each check with the **stored USD/BOB FX rate** (BCB official rate,
-  updated daily by the CEO agent, §13): `cap_minor = floor(cap_usd_minor × rate_micros / 10^6)`, exact integer
-  math (rate as a 6-decimal fixed-point integer). Example: `<order-cap-usd>` × `<rate>` → `<order-cap-bob>`
-  per order, `<day-cap-usd>` × `<rate>` → `<day-cap-bob>` per day.
-- **Fail closed:** a balance reported in another currency than `OT_RC_ACCOUNT_CURRENCY` is never compared — it
+- **Account currency = the currency the wallet is actually held in** (`OT_RC_ACCOUNT_CURRENCY`, default `BOB`;
+  check the provider's operator panel). Every provider-side amount — balance, reservations, ledger, cost,
+  `required`, the converted caps, the low-balance threshold, webhook/e-mail amounts, release and reconciliation
+  responses — is an integer number of minor units (cents/centavos) of it. `rc_order_gates` and `rc_ledger` record
+  the currency per row, as it was at the time (never restated); a reservation has its gate's currency.
+- **The balance label may be wrong.** The read-only balance call answers `sellingcurrencysymbol` plus
+  `sellingcurrencybalance` / `sellingcurrencylockedbalance`. The symbol is a label, not necessarily the wallet's
+  real currency: a wallet held in USD (as the operator panel shows) can be labelled `"BOB"`. The label is
+  accepted when it equals `OT_RC_REPORTED_CURRENCY_LABEL` (default: `OT_RC_ACCOUNT_CURRENCY`); the amounts are
+  then read **as the account currency**, never converted. When the two differ, one `info` line is logged at boot
+  (both codes, no figures). The add-order answer carries no currency: its `sellingamount` is read in the account
+  currency.
+- **The provider's internal rate.** The provider prices the wallet at its own rates, which differ from the
+  official BCB rate. So the cost table is taken directly from the provider's `reseller-price.json` in the account
+  currency (minor units per seat-month), never converted by us.
+- **Caps are business policy in USD** (`OT_RC_MAX_ORDER_USD` / `_DAY_USD`, or the DB row of §13). With a non-USD
+  account they are converted at each check with the **stored USD/<account> FX rate** (BCB official rate, §13):
+  `cap_minor = floor(cap_usd_minor × rate_micros / 10^6)`, exact integer math (rate as a 6-decimal fixed-point
+  integer). Example: `<order-cap-usd>` × `<rate>` → `<order-cap-bob>` per order. With a USD account the rate is 1
+  and the FX endpoints answer 404.
+- **Fail closed:** a balance labelled anything other than `OT_RC_REPORTED_CURRENCY_LABEL` is never compared — it
   is treated as unreadable (`rc_currency_mismatch`, logged) → pending_balance / awaiting_balance. A gate created
-  in another currency is held for humans (`rc_currency_mismatch`). With `OT_RC_ACCOUNT_CURRENCY=USD` the rate is
-  1 and the FX endpoints answer 404.
+  in another currency is held for humans (`rc_currency_mismatch`). Sums (reservations, the day cap, awaiting
+  totals, debits) only add rows of the current account currency.
+- **Fallback cost with a USD account.** For a SKU missing from the cost table the cost is the quote amount in
+  USD: the USD list total, else the BOB charged amount converted back at the quote's own FX, else — a BOB quote
+  without FX — at the stored `USD/BOB` rate (the §13 row kept from when the account currency was BOB), else
+  `OT_RC_FX_USD_BOB_FALLBACK` if set: `ceil(bob_minor × 10^6 / rate_micros)`, rounded UP (never understated).
+  With no rate the quote is held (`rc_cost_unknown`). While the account is USD the §13 FX endpoints answer 404,
+  so that stored row no longer changes: keep every SKU you sell in the cost table and the fallback stays unused.
+
+### Recommended settings for a wallet held in USD but labelled BOB
+
+Fictitious example figures only (set the real ones in the deployment configuration):
+
+```dotenv
+OT_RC_ACCOUNT_CURRENCY=USD              # what the operator panel shows
+OT_RC_REPORTED_CURRENCY_LABEL=BOB       # what the balance API writes in sellingcurrencysymbol
+# USD cents per seat-month; a number, or {"new":n,"renewal":n} (no per-term keys exist)
+OT_RC_COST_TABLE_JSON={"ws-starter":100,"ws-standard":{"new":200,"renewal":190}}
+OT_RC_LOW_BALANCE=48.00                 # USD (here 2 × 12 months of one ws-standard seat)
+OT_RC_MAX_ORDER_USD=100                 # caps stay in USD; rate 1
+OT_RC_MAX_DAY_USD=400
+OT_RC_FX_USD_BOB_FALLBACK=10.00         # optional: only converts BOB quotes for SKUs missing from the cost table
+```
+
+Switch while nothing is in flight: `pnpm rc:reconcile` shows no active reservations and no `awaiting_balance`
+orders. Rows created in BOB stay BOB: they are left out of the USD sums, and a BOB gate that reaches activation
+is held for humans (`rc_currency_mismatch`).
 
 ## 1. Flow
 
@@ -69,14 +99,15 @@ activación". Provisioning data can still be confirmed while waiting.
 
 ## 2. Decisions taken where the brief left a choice
 
-- **Cost table unit**: `OT_RC_COST_TABLE_JSON` is SKU → account-currency (BOB) minor units **per seat per
+- **Cost table unit**: `OT_RC_COST_TABLE_JSON` is SKU → account-currency minor units (BOB centavos or USD cents) **per seat per
   month**, either one number (both operations) or `{ "new": n, "renewal": n }` (the order's `operation` picks
   one); cost = entry × seats × months. The object form may add `"monthly": n` — the cost per seat of a
   **1-month tenure** (monthly workspace plan): a 1-month order costs `monthly × seats`; without `monthly` it
   falls back to the quote amount (`fallback_quote`, conservative) — never the annual per-month figure, which
   understates a 1-month tenure. Keys may include SKUs the plugin does not sell yet (`ws-plus`,
   `ws-enterprise`): harmless. A SKU without an entry falls back to the quote amount in the account currency
-  (the charged amount when charged in BOB; a USD amount × the stored rate, rounded up), recorded as
+  (the charged amount when charged in it; a USD amount × the stored rate, rounded up; with a USD account a BOB
+  amount ÷ the stored USD/BOB rate, rounded up — §0), recorded as
   `cost_source=fallback_quote`. If neither exists the quote is held (`rc_cost_unknown`). Real costs live only in
   the deployment configuration (owner's file), never in the repository.
 - **Margin**: `required = ceil(cost × (1 + OT_RC_BALANCE_MARGIN_PCT/100))` to the centavo. Caps compare
@@ -348,14 +379,15 @@ and increase. 008 does not depend on 007. `009_rc_limits.sql` (caps, FX, audit �
 | `OT_RC_AUTH_USERID`, `OT_RC_API_KEY`                      | —                            | secrets manager; required in production when enabled                                                                                              |
 | `OT_RC_RESELLER_ID`                                       | `OT_RC_AUTH_USERID`          | `reseller-id` of the balance read (required by the provider)                                                                                      |
 | `OT_RC_ACCOUNT_CURRENCY`                                  | `BOB`                        | Reseller provider wallet currency; every provider amount uses it (§0)                                                                             |
+| `OT_RC_REPORTED_CURRENCY_LABEL`                           | `OT_RC_ACCOUNT_CURRENCY`     | 3 letters; balance label read as the account currency; any other label fails closed (§0)                                                          |
 | `OT_RC_REGION`                                            | `gbl`                        | path segment of `/api/gapps/{region}/add.json`                                                                                                    |
 | `OT_RC_CUSTOMER_ID`                                       | —                            | Reseller provider customer the orders are placed under; required in production                                                                    |
 | `OT_RC_PLAN_MAP_JSON`                                     | —                            | SKU → reseller provider plan id, e.g. `{"ws-starter":"<rc-plan-id>"}` (ids from the provider's catalogue for your region); required in production |
-| `OT_RC_COST_TABLE_JSON`                                   | `{}`                         | BOB centavos per seat-month, `n` or `{new,renewal[,monthly]}`; never committed                                                                    |
+| `OT_RC_COST_TABLE_JSON`                                   | `{}`                         | account-currency minor units per seat-month, `n` or `{new,renewal[,monthly]}`; never committed                                                    |
 | `OT_RC_BALANCE_MARGIN_PCT`                                | required in prod (below)     | safety margin over the cost (§2)                                                                                                                  |
 | `OT_RC_MAX_ORDER_USD`, `OT_RC_MAX_DAY_USD`                | required in prod (below)     | USD; defaults while no DB row (§13); order ≤ day ≤ ceilings; set per deployment                                                                   |
 | `OT_RC_LIMITS_CEILING_ORDER_USD`, `…_DAY_USD`             | required in prod (below)     | USD hard ceilings of runtime changes; set per deployment                                                                                          |
-| `OT_RC_FX_USD_BOB_FALLBACK`                               | required in prod (below)     | USD→account rate until a stored rate exists                                                                                                       |
+| `OT_RC_FX_USD_BOB_FALLBACK`                               | required in prod (below)     | USD→account rate until a stored rate exists; USD account: optional, BOB fallback cost only (§0)                                                   |
 | `OT_RC_FX_MIN`, `OT_RC_FX_MAX`                            | in code                      | absolute bounds (also with `force`)                                                                                                               |
 | `OT_RC_LIMITS_ADMIN_TOKEN`                                | —                            | ≥ 32 chars, ≠ release token; unset → §13 endpoints 404                                                                                            |
 | `OT_RC_LIMITS_RATE_PER_MINUTE`                            | `10`                         | per client IP, before auth                                                                                                                        |
@@ -372,7 +404,8 @@ used with a warning, so every order is pending_balance and nothing is bought.
 **Business-policy figures have no production default.** With `NODE_ENV=production` and `OT_RC_ENABLED=true`,
 boot fails naming each unset variable: `OT_RC_BALANCE_MARGIN_PCT`, `OT_RC_MAX_ORDER_USD`, `OT_RC_MAX_DAY_USD`,
 `OT_RC_LIMITS_CEILING_ORDER_USD`, `OT_RC_LIMITS_CEILING_DAY_USD`, `OT_RC_LOW_BALANCE`, and
-`OT_RC_FX_USD_BOB_FALLBACK` unless the account currency is USD. Outside production they default to the
+`OT_RC_FX_USD_BOB_FALLBACK` unless the account currency is USD (then it stays unset unless configured — never
+the example figure). Outside production they default to the
 fictitious values of `.env.example` (`NON_PRODUCTION_DEFAULTS` in `src/config/env.ts`); the real figures live
 only in the deployment configuration.
 
@@ -408,7 +441,8 @@ fixed IP: `OT_RC_PROXY_URL=http://user:pass@host:3128` (secret).
   `reseller-id` is required, same value as `auth-userid`) → `{"sellingcurrencysymbol":"<currency>",
 "sellingcurrencybalance":<number>,"sellingcurrencylockedbalance":<number>}`. Available = balance − locked, clamped at
   0, computed in exact 1e-6 units and rounded DOWN to the centavo; all three fields are required (anything else
-  fails closed). The currency is compared with `OT_RC_ACCOUNT_CURRENCY` (`rc_currency_mismatch`). The
+  fails closed). The currency is compared with `OT_RC_REPORTED_CURRENCY_LABEL` (default `OT_RC_ACCOUNT_CURRENCY`;
+  `rc_currency_mismatch`) and the amounts are read in the account currency (§0). The
   credentials travel in the query string (as documented by the provider): URLs and query strings are never logged (logs
   carry `op`, HTTP status and a reason code only — tested on the success, HTTP-error, timeout and parse-failure
   paths), and the forward proxy (§9a) only sees the CONNECT target.
@@ -438,7 +472,7 @@ fixed IP: `OT_RC_PROXY_URL=http://user:pass@host:3128` (secret).
 | Alert storms                                           | low balance ≤ 1 per 12 h; SLA once per order; awaiting alert once per entry                |
 | Proxy unset in production                              | no direct call; `rc_proxy_not_configured`; pending/awaiting; alert ≤ 1 per 12 h            |
 | Proxy down / wrong credentials                         | `rc_unavailable` (network): same fail-closed paths; nothing about the proxy is logged      |
-| Balance in another currency                            | `rc_currency_mismatch`: treated as unreadable (pending/awaiting), logged                   |
+| Balance with an unexpected currency label              | `rc_currency_mismatch`: treated as unreadable (pending/awaiting), logged                   |
 | Stored FX rate older than 72 h                         | still applied (sales continue); `rc.fx_rate.stale` e-mail + webhook ≤ 1 per 12 h           |
 | The reseller provider reports auto-renew ON            | order stays active; `escalation` task per order; alert ≤ 1 per 12 h; humans turn it off    |
 | Caps change notification fails                         | logged; the change stays committed (notifications are detached)                            |

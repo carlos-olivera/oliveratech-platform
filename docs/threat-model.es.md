@@ -419,7 +419,7 @@ Solo con `OT_RC_ENABLED=true` (detalles: [reseller-provider-balance.es.md](resel
 - **Dinero movido por agentes**: imposible por construcción. Ninguna herramienta recibe montos ni saldos; el costo
   del proveedor reseller proviene de la configuración del despliegue (`OT_RC_COST_TABLE_JSON`) o de la cotización; la compra ocurre
   solo en el código después de un pago verificado, dentro de los topes por pedido/día (política en USD convertida a
-  la moneda de la billetera en BOB con el tipo de cambio guardado); no existe ninguna ruta de código de recarga ni
+  la moneda de la cuenta de la billetera con el tipo de cambio guardado); no existe ninguna ruta de código de recarga ni
   de reembolso. Las nuevas herramientas MCP son `accept_activation_notice` (registra una aceptación del cliente,
   sales/web_attention) y la de solo lectura `get_wholesaler_reconciliation` (finance_supervisor/ceo); la lista de
   nombres prohibidos sigue vigente.
@@ -467,10 +467,13 @@ Solo con `OT_RC_ENABLED=true` (detalles: [reseller-provider-balance.es.md](resel
   activa y de demora en la activación al cliente también son textos fijos generados por el código, disparados solo
   por el código (activación, incumplimiento del SLA) y enviados directamente al correo del cliente registrado, sin
   aprobación del directorio.
-- **Confusión de monedas** (T): la billetera del proveedor reseller está en BOB. Cada monto del proveedor lleva o implica la moneda de la
-  cuenta; un saldo informado en otra moneda nunca se compara (falla cerrado como ilegible, `rc_currency_mismatch`);
-  los controles y las filas del libro mayor guardan su moneda; los topes (USD) se convierten con aritmética entera
-  exacta. Los costos reales del proveedor reseller se quedan en la configuración del despliegue, nunca en el repositorio.
+- **Confusión de monedas** (T): cada monto del proveedor lleva o implica la moneda de la cuenta
+  (`OT_RC_ACCOUNT_CURRENCY`, la moneda en la que realmente está la billetera). La etiqueta de moneda de la API de
+  saldo puede diferir de ella; solo se acepta la etiqueta configurada (`OT_RC_REPORTED_CURRENCY_LABEL`) y se lee
+  en la moneda de la cuenta, sin convertir — cualquier otra etiqueta nunca se compara (falla cerrado como ilegible,
+  `rc_currency_mismatch`); los controles y las filas del libro mayor guardan su moneda y las sumas nunca mezclan
+  monedas; los topes (USD) se convierten con aritmética entera exacta; un costo de respaldo convertido se redondea
+  hacia arriba. Los costos reales del proveedor reseller se quedan en la configuración del despliegue, nunca en el repositorio.
 - **Superficie de administración de topes / tipo de cambio** (S, T, E, R, D): `GET/POST /admin/rc/limits` y
   `/admin/rc/fx-rate` existen solo con el control encendido y `OT_RC_LIMITS_ADMIN_TOKEN` (≥ 32 caracteres) definido,
   un token **separado**: el token de liberación se rechaza ahí y este token lo rechaza el endpoint de liberación (la
