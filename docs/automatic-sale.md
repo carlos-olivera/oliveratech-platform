@@ -54,6 +54,28 @@ repeat: transitions are compare-and-set, the gate re-reads the live balance unde
 `rc_order_attempt` row is unique per order. Orders in `provisioning` (a reseller provider call may have happened) and held
 orders are never touched.
 
+### Renewals are always completed by a person
+
+A paid workspace **renewal** (annual or monthly, generic `create_quote` or "Mi cuenta") never reaches the balance
+claim nor the reseller provider: the provider's add-order call must never be used to renew and no renew call is
+integrated yet. The guard is in the application layer (`FulfillmentService.requiresManualRenewal`, from the
+plugin's `lifecycle.manualRenewal`):
+
+- **In the payment transaction** the order goes `paid → awaiting_human` (`renewal_requires_manual`) with ONE
+  `account_review` task (reason `renewal_requires_manual`, refs order/lead/quote). Any reservation of the order
+  is released (ledger `reservation_release`, detail `held:renewal_requires_manual`) instead of pinned, and its
+  gate stops counting toward the daily cap. The invoice job written in the same transaction stands; the
+  customer still gets `payment_confirmed`; the account step records `held_for_review` (subscription untouched).
+- **`advance`** (data confirmation, the stalled sweep) and the **finance release run** (`awaiting_balance`) apply
+  the same hold to renewals paid before this guard existed (`held: renewal_requires_manual` in the run result;
+  pinned reservations released). Defence in depth: the reseller provider adapter refuses `operation=renewal`
+  (`renewal_requires_manual`) and a missing term (`rc_term_missing`) without any provider call.
+
+Manual completion: renew the subscription at the reseller provider panel for the order's term and seats, then
+`pnpm board subscription-apply-order <orderId>`, which extends the subscription by the order's term (from the
+current expiry, or from the payment if already expired) and records the order as its last renewal; tell the
+customer and resolve the task. The order itself stays `awaiting_human` as the record of the manual step.
+
 ## 2. WhatsApp `service_activated`
 
 See [whatsapp.md §4](whatsapp.md). `LICENSE_ACTIVE_WA_TEMPLATE` (empty = off) names a UTILITY template, language
@@ -80,7 +102,7 @@ Production configuration assumed for "automatic": `PAYMENT_PROVIDER=kaia-pay` wi
 | 3   | Invoice enqueued in the same transaction (or nothing for "sin factura")                         | `enqueueInvoiceInTx`                                                                        | Yes (`invoice_jobs` row)                                                                                                                                        | `INVOICING_ENABLED=false` → `invoice_due` task (manual invoice, `pnpm board record-invoice`)                                                      |
 | 4   | Customer + subscription (pending) from the paid order                                           | `AccountService.applyPaidOrder` post-commit + 5-min `accounts.sync`                         | Yes                                                                                                                                                             | First purchase of a customer always opens an `account_review` task `customer_billing_data_missing` (non-blocking; see §4 C)                       |
 | 5   | `payment_confirmed` message                                                                     | `PaymentEventService.afterPaid` → `MessagingService.send`                                   | WhatsApp leads with a customer-initiated thread (or transactional opt-in): yes, utility template                                                                | No thread/opt-in → board draft; e-mail/web leads have no outbound adapter (nothing delivered, see §4 A)                                           |
-| 6   | Data confirmation precondition (domain + admin e-mail, read back)                               | `confirm_provisioning_data` (sales / web agent over MCP)                                    | Yes — done by the agent before or after payment, no human                                                                                                       | "Mi cuenta" renewals have no confirmation step (see §4 B)                                                                                         |
+| 6   | Data confirmation precondition (domain + admin e-mail, read back)                               | `confirm_provisioning_data` (sales / web agent over MCP)                                    | Yes — done by the agent before or after payment, no human                                                                                                       | Renewals are held for a person at payment (see §1, §4 B)                                                                                          |
 | 7   | Balance gate: live balance − other reservations, USD caps × FX, double-buy guard row            | `RcBalanceService.claimActivation`                                                          | Yes                                                                                                                                                             | Not covered / unreadable → `awaiting_balance` (finance release); over caps / attempt exists → `awaiting_human`                                    |
 | 8   | Reseller provider order (`add`, `auto-renew=false`), ledger, reservation consumed               | workspace provisioner → `HttpResellerProviderClient`, `onProvisionedIn`                     | Yes                                                                                                                                                             | Provider refuses / times out → `failed` + `provisioning_failure` task; auto-renew ON → `escalation` task                                          |
 | 9   | Order `active` + `order_notices` row (same transaction)                                         | `FulfillmentService.provisionClaimed`                                                       | Yes (**new**)                                                                                                                                                   | —                                                                                                                                                 |
@@ -102,10 +124,9 @@ and `pnpm board approve-draft` (only drafts) are for the other cases.
   web leads have no outbound message adapter (the recording gateway logs the id and delivers nothing), and a lead
   without a customer-initiated thread or transactional opt-in gets a board draft. They do receive the
   licence-active and invoice e-mails. Decide whether to add an e-mail rendering of `payment_confirmed`.
-- **B. "Mi cuenta" renewals are not automatic.** The portal renewal order has no provisioning-data confirmation
-  step, so it stops at `paid` (or `awaiting_balance`), and the reseller provider adapter only places **new** orders (`add.json`) —
-  a renewal must use the provider's renew call, not verified yet. Until both are decided and verified, renewals need a
-  person (and must not be confirmed into an `add`).
+- **B. Renewals are not automatic.** Enforced in code (§1 "Renewals are always completed by a person"): every
+  paid renewal is held for a person and never reaches the add-order call. Automating renewals needs the provider's
+  renew call (not verified yet) — deferred to stage 2 of the monthly plan ([products.md](products.md)).
 - **C. `account_review: customer_billing_data_missing`** is opened for every new customer although the order's
   billing identity usually carries NIT and razón social. It does not block the sale; prefilling the customer
   record from the billing identity (and dropping the task when complete) is an owner call (invoice identity vs

@@ -667,6 +667,31 @@ export class RcBalanceService {
     return next;
   }
 
+  /**
+   * Inside a transaction: the order will not be activated by code (e.g. a renewal held for a person) — its
+   * reservation (pinned at payment or not) is released with a ledger row, and its gate stops counting toward
+   * the daily cap. Idempotent.
+   */
+  async releaseForHoldIn(tx: Repos, orderId: string, reason: string, now: Date): Promise<void> {
+    const gate = await tx.rc.getGate(orderId);
+    if (!gate) return;
+    const reservation = await tx.rc.getReservation(orderId);
+    if (await tx.rc.updateReservation(orderId, { status: 'released', expiresAt: null, updatedAt: now }))
+      await tx.rc.appendLedger(
+        this.newLedger({
+          orderId,
+          kind: 'reservation_release',
+          amountMinor: reservation?.amountMinor ?? gate.requiredMinor,
+          rcOrderId: null,
+          balanceBeforeMinor: null,
+          balanceAfterMinor: null,
+          detail: `held:${reason}`.slice(0, 120),
+        }),
+        now,
+      );
+    if (gate.releasedAt === null) await tx.rc.updateGate(orderId, { releasedAt: now, updatedAt: now });
+  }
+
   /** Inside a transaction: → awaiting_human with a board task (never buys). */
   async holdIn(
     tx: Repos,

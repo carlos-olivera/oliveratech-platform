@@ -194,6 +194,15 @@ describe('renewals through the existing quote path', () => {
     expect(q.order.operation).toBe('renewal');
     expect(q.quote.quantity).toBe(5);
     await payQuote(h, q.quote.id);
+    // Renewals are completed by a person: held at payment, the subscription is untouched until the board
+    // applies the order after renewing at the wholesaler (`pnpm board subscription-apply-order`).
+    expect(await h.repos.orders.get(q.order.id)).toMatchObject({
+      state: 'awaiting_human',
+      holdReason: 'renewal_requires_manual',
+    });
+    expect((await h.repos.orderLinks.get(q.order.id))?.effect).toBe('held_for_review');
+    expect(await h.repos.subscriptions.get(sub.id)).toMatchObject({ seats: 2, expiresAt: sub.expiresAt });
+    await h.services.accounts.applyPaidOrder(q.order.id, { force: true });
     const after = await h.repos.subscriptions.get(sub.id);
     expect(after).toMatchObject({ seats: 5, lastRenewalOrderId: q.order.id });
     expect(after!.expiresAt.toISOString()).toBe(addMonthsLaPaz(sub.expiresAt, 12).toISOString());
@@ -565,9 +574,10 @@ describe('security review regressions', () => {
       seats: 3,
       productSku: 'ws-starter',
     });
-    expect(
-      (await h.repos.boardTasks.listOpen()).some((t) => t.reason === 'renewal_changes_plan_or_reduces_seats'),
-    ).toBe(true);
+    // Every paid renewal is held for a person (who renews at the wholesaler and decides what to apply).
+    expect((await h.repos.boardTasks.listOpen()).some((t) => t.reason === 'renewal_requires_manual')).toBe(
+      true,
+    );
   });
 
   it('M5: internal notes and post-call summaries are never shown to the customer', async () => {

@@ -2,7 +2,9 @@ import { activationDelayEmailEs } from '../domain/customer-copy.js';
 import type { Order } from '../domain/model.js';
 import { dec } from '../domain/rc-balance.js';
 import { rateToString } from '../domain/rc-limits.js';
+import { RENEWAL_REQUIRES_MANUAL } from '../domain/products/plugin.js';
 import { boliviaDay, boliviaDayRange } from '../domain/time.js';
+
 import { accountsOf, type AppContext, createBoardTask } from './context.js';
 import type { FulfillmentService } from './fulfillment-service.js';
 import { loadOrder } from './orders.js';
@@ -94,6 +96,12 @@ export class RcReleaseService {
           if (stopped || claimed.length >= maxOrders) {
             remaining.push(item);
             waitingMinor += g.requiredMinor;
+            continue;
+          }
+          // A renewal is never activated by code: held for a person, reservation/gate released.
+          if (this.fulfillment.requiresManualRenewal(order)) {
+            if (!dryRun) await this.fulfillment.holdManualRenewalIn(tx, order, now);
+            held.push({ ref: order.id, reason: RENEWAL_REQUIRES_MANUAL });
             continue;
           }
           if (!order.confirmation) {
