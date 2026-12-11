@@ -75,6 +75,9 @@ services:
       - config/agents.sandbox.env
       - ${E2E_RUN_DIR}/secrets/agents.secrets.env
     environment:
+      # Health endpoint port. The namespace is shared: platform 8080, ops 8090 (production: the hosting
+      # platform injects PORT per service). Checked against the platform's PORT by the dry run.
+      PORT: '8091'
       OPENAI_BASE_URL: https://llm-gateway.sandbox.test/v1
       OT_TRACING_ENABLED: 'false'
       OPENAI_AGENTS_DISABLE_TRACING: '1'
