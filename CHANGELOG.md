@@ -7,6 +7,15 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+### Changed (agent prompts and order status for restarted purchases)
+
+- **Agent templates**: the administrator e-mail (must end in `@<domain>`) is confirmed with `confirm_provisioning_data`
+  **before** the QR in every template, with the plain-words explanation of each rejection reason; a `provider_error` on
+  `issue_charge` with no charge is retried once on the same quote and only becomes a case if the customer chooses it;
+  a restarted purchase of the same lead is resumed instead of re-quoted.
+- **`get_order_status`** also returns the order `domain` and the quote `term_months` (read-only, same lead only by prompt
+  rule), so an agent can describe the open quote when a chat restarts.
+
 ### Fixed (reseller provider: wallet held in USD but labelled BOB by the balance API)
 
 - **New `OT_RC_REPORTED_CURRENCY_LABEL`** (optional, 3 letters; default `OT_RC_ACCOUNT_CURRENCY`). The balance API

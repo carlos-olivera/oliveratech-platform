@@ -475,6 +475,11 @@ describe('money path: web_attention', () => {
     expect(status.ok).toBe(true);
     expect(status.data.state).toBe('charge_issued');
     expect(status.data.state).not.toBe('paid');
+    // A restarted chat of the same lead can describe the open purchase (domain, plan, term, amount, validity).
+    expect(status.data.domain).toBe('example-customer.test');
+    expect(status.data.quote.term_months).toBe(12);
+    expect(status.data.quote.expired).toBe(false);
+    expect(typeof status.data.quote.valid_until).toBe('string');
 
     // Payment is still only confirmed by the signed provider webhook, not by the agent.
     await h.services.paymentEvents.ingest(
