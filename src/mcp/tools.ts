@@ -363,7 +363,10 @@ export const TOOLS: readonly ToolDefinition[] = [
     name: 'create_quote',
     description:
       'Create a quote. Code checks eligibility, computes the amount from the price table, applies caps and attaches the ' +
-      'policies that must be disclosed. Inputs never include amounts.',
+      'policies that must be disclosed. Inputs never include amounts. term_months defaults to the SKU default term (12 ' +
+      'for workspace); term_months=1 is the monthly plan, only when get_prices lists it (paid in advance each month by ' +
+      'QR, no automatic debit, not refundable). operation=renewal: after payment a person completes the renewal (it is ' +
+      'never activated automatically).',
     capabilities: ['quote:create'],
     readOnly: false,
     input: z.strictObject({
@@ -858,9 +861,10 @@ export const TOOLS: readonly ToolDefinition[] = [
     name: 'request_renewal_quote',
     description:
       "Quote the renewal of one of the bound customer's subscriptions (same plan; optionally more seats or another " +
-      'allowed term) through the normal quote path: amount from the price table, policies to disclose, caps. Then ' +
-      'continue as with any quote (accept_quote_terms → issue_charge). Fewer seats or changes before expiry: ' +
-      'request_account_change.',
+      'allowed term) through the normal quote path: amount from the price table, policies to disclose, caps. The term ' +
+      "defaults to the subscription's own (1 month for a monthly subscription). Then continue as with any quote " +
+      '(accept_quote_terms → issue_charge); after payment a person completes the renewal (never automatic). Fewer ' +
+      'seats or changes before expiry: request_account_change.',
     capabilities: ['quote:create'],
     readOnly: false,
     input: z.strictObject({
