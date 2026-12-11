@@ -10,6 +10,7 @@
   "008_rc_balance.sql": "947758d05ca3b5bf144e6dd38cf186519eb71745c619f7c50c232a65c4bd15f4",
   "009_rc_limits.sql": "a41043bce7f5a44d7dcbe80f9b3a2ea05e552ff944afef698d4d19299db6fba4",
   "010_order_notices.sql": "f98a400198d5c75c4ca9ada119e7cb332107aaa399661afff44834bc6603eb0e",
+  "011_workspace_setups.sql": "77837da8785936d09e0ad5c1c9dbf931452725027b75a0e29727972eba91b35d",
   "_superseded": {
     "008_rc_balance.sql": ["ad52e43c4eb021e9829b95aacc3012d1103cd0f7d8e0abcf2b18160a910342ff"],
     "009_rc_limits.sql": ["9d2effc1543be3508f469570c18a365acae74dc63611a2da6a8f7f19a041200b"]

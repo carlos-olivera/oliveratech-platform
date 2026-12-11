@@ -54,6 +54,7 @@ import type {
   WhatsAppUsageMonth,
 } from '../../domain/model.js';
 import type { OrderState } from '../../domain/order/state-machine.js';
+import type { WorkspaceSetup } from '../../domain/workspace-setup.js';
 import type {
   RcLedgerEntry,
   RcLedgerKind,
@@ -336,6 +337,7 @@ export function createMemoryRepos(): MemoryRepos {
   const smokeJobs = new Table<InvoiceSmokeJob>();
   const inbound = new Table<InboundEmail>();
   const notices = new Table<OrderNotice>();
+  const setups = new Table<WorkspaceSetup>();
   const webhookDeliveries = new Map<string, Date>();
   const conflict = (what: string) => new DomainError('conflict', `Duplicate record (${what})`);
   /** Same as the Postgres CHECK: a reply matches a real job or a smoke job, never both. */
@@ -428,6 +430,7 @@ export function createMemoryRepos(): MemoryRepos {
       invoiceSmokeJobs: smokeJobs.all(),
       inboundEmails: inbound.all(),
       orderNotices: notices.all(),
+      workspaceSetups: setups.all(),
     }),
     leads: {
       insert: async (l) => leads.put(l.id, l),
@@ -1549,8 +1552,80 @@ export function createMemoryRepos(): MemoryRepos {
         return true;
       },
     },
+    workspaceSetups: {
+      insertIfNew: async (x) => {
+        if (setups.rows.has(x.orderId)) return false;
+        setups.put(x.orderId, x);
+        return true;
+      },
+      get: async (orderId) => setups.get(orderId),
+      listForOrders: async (ids) => setups.all().filter((x) => ids.includes(x.orderId)),
+      listDue: async (now, limit) =>
+        setups
+          .all()
+          .filter((x) => memorySetupClaimable(x, now))
+          .sort(
+            (a, b) =>
+              (a.nextAttemptAt?.getTime() ?? 0) - (b.nextAttemptAt?.getTime() ?? 0) ||
+              a.orderId.localeCompare(b.orderId),
+          )
+          .slice(0, limit)
+          .map((x) => x.orderId),
+      // Synchronous check-and-set (no await in between): the in-process equivalent of SKIP LOCKED.
+      claim: async (orderId, now, leaseUntil, token) => {
+        const x = setups.rows.get(orderId);
+        if (!x || !memorySetupClaimable(x, now)) return null;
+        setups.patch(orderId, {
+          attempts: x.attempts + (x.status === 'admin_pending' ? 1 : 0),
+          noticeAttempts: x.noticeAttempts + (x.status === 'admin_created' ? 1 : 0),
+          lockedUntil: leaseUntil,
+          lockToken: token,
+          updatedAt: now,
+        });
+        return setups.get(orderId);
+      },
+      patchLeased: async (orderId, token, p) => {
+        const x = setups.rows.get(orderId);
+        if (!x || x.lockToken !== token) return false;
+        setups.patch(orderId, p);
+        return true;
+      },
+      listAwaitingDomain: async (limit) =>
+        setups
+          .all()
+          .filter((x) => x.status === 'awaiting_domain_verification')
+          .sort(
+            (a, b) =>
+              (a.noticeSentAt ?? a.createdAt).getTime() - (b.noticeSentAt ?? b.createdAt).getTime() ||
+              a.orderId.localeCompare(b.orderId),
+          )
+          .slice(0, limit),
+      markOnce: async (orderId, field, at) => {
+        const x = setups.rows.get(orderId);
+        if (!x || x[field] !== null) return false;
+        setups.patch(orderId, { [field]: at, updatedAt: at });
+        return true;
+      },
+      transition: async (orderId, from, to, at, lastErrorCode) => {
+        const x = setups.rows.get(orderId);
+        if (!x || x.status !== from) return false;
+        setups.patch(orderId, {
+          status: to,
+          updatedAt: at,
+          ...(lastErrorCode !== undefined ? { lastErrorCode } : {}),
+        });
+        return true;
+      },
+    },
     rc: createMemoryRcRepo((id) => orders.get(id)),
   };
+}
+
+/** Same predicate as the Postgres workspace-setup claim query. */
+function memorySetupClaimable(x: WorkspaceSetup, now: Date): boolean {
+  if (x.status !== 'admin_pending' && x.status !== 'admin_created') return false;
+  if (x.nextAttemptAt !== null && x.nextAttemptAt.getTime() > now.getTime()) return false;
+  return x.lockedUntil === null || x.lockedUntil.getTime() < now.getTime();
 }
 
 /**

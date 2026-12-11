@@ -43,6 +43,7 @@ import {
 } from '../../domain/rc-limits.js';
 import type { BillingIdentity, InvoiceJob, InvoiceSmokeJob } from '../../domain/invoicing.js';
 import { normalizeMessageId, type InboundEmail } from '../../domain/inbound-email.js';
+import type { WorkspaceSetup } from '../../domain/workspace-setup.js';
 import type { InvoiceJobPatch, Repos, TransactionRunner } from '../../ports/repositories.js';
 import type { Queryable } from './db.js';
 
@@ -458,6 +459,55 @@ const NOTICE_COLUMNS: Record<string, string> = {
 /** Same predicate as the memory adapter: pending and due, or processing with an expired lease. */
 const NOTICE_CLAIMABLE_SQL = `((status = 'pending' AND next_attempt_at <= $2)
   OR (status = 'processing' AND (locked_until IS NULL OR locked_until < $2)))`;
+
+const toWorkspaceSetup = (r: Row): WorkspaceSetup => ({
+  orderId: r.order_id,
+  rcOrderId: r.rc_order_id,
+  status: r.status,
+  attempts: num(r.attempts),
+  noticeAttempts: num(r.notice_attempts),
+  nextAttemptAt: dn(r.next_attempt_at),
+  lockedUntil: dn(r.locked_until),
+  lockToken: r.lock_token,
+  lastErrorCode: r.last_error_code,
+  providerCurrentStatus: r.provider_currentstatus,
+  providerOrderStatus: r.provider_orderstatus,
+  adminCreatedAt: dn(r.admin_created_at),
+  noticeSentAt: dn(r.notice_sent_at),
+  reminder24hSentAt: dn(r.reminder_24h_sent_at),
+  reminder72hSentAt: dn(r.reminder_72h_sent_at),
+  escalatedAt: dn(r.escalated_at),
+  dnsTxtFoundAt: dn(r.dns_txt_found_at),
+  dnsMxFoundAt: dn(r.dns_mx_found_at),
+  createdAt: d(r.created_at),
+  updatedAt: d(r.updated_at),
+});
+
+/** Every writable column of `workspace_setups` (camelCase field → column). */
+const SETUP_COLUMNS: Record<string, string> = {
+  status: 'status',
+  attempts: 'attempts',
+  noticeAttempts: 'notice_attempts',
+  nextAttemptAt: 'next_attempt_at',
+  lockedUntil: 'locked_until',
+  lockToken: 'lock_token',
+  lastErrorCode: 'last_error_code',
+  providerCurrentStatus: 'provider_currentstatus',
+  providerOrderStatus: 'provider_orderstatus',
+  adminCreatedAt: 'admin_created_at',
+  noticeSentAt: 'notice_sent_at',
+  reminder24hSentAt: 'reminder_24h_sent_at',
+  reminder72hSentAt: 'reminder_72h_sent_at',
+  escalatedAt: 'escalated_at',
+  dnsTxtFoundAt: 'dns_txt_found_at',
+  dnsMxFoundAt: 'dns_mx_found_at',
+  updatedAt: 'updated_at',
+};
+
+/** Same predicate as the memory adapter: admin call or notice to do, due, no live lease. */
+const SETUP_CLAIMABLE_SQL = `(status IN ('admin_pending','admin_created')
+  AND (next_attempt_at IS NULL OR next_attempt_at <= $2)
+  AND (locked_until IS NULL OR locked_until < $2))`;
 
 const toReminder = (r: Row): RenewalReminder => ({
   id: r.id,
@@ -3075,6 +3125,83 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
           token,
           ...values,
         ]);
+        return r.rowCount === 1;
+      },
+    },
+    workspaceSetups: {
+      async insertIfNew(x) {
+        const cols = ['order_id', 'rc_order_id', 'created_at', ...Object.values(SETUP_COLUMNS)];
+        const vals: unknown[] = [
+          x.orderId,
+          x.rcOrderId,
+          x.createdAt,
+          ...Object.keys(SETUP_COLUMNS).map((k) => x[k as keyof WorkspaceSetup]),
+        ];
+        const r = await q(
+          `INSERT INTO workspace_setups (${cols.join(', ')}) VALUES (${cols.map((_, i) => `$${i + 1}`).join(',')})
+           ON CONFLICT (order_id) DO NOTHING`,
+          vals,
+        );
+        return r.rowCount === 1;
+      },
+      get: (orderId) =>
+        one('SELECT * FROM workspace_setups WHERE order_id = $1', [orderId], toWorkspaceSetup),
+      listForOrders: (ids) =>
+        ids.length === 0
+          ? Promise.resolve([])
+          : many('SELECT * FROM workspace_setups WHERE order_id = ANY($1)', [ids], toWorkspaceSetup),
+      async listDue(now, limit) {
+        const r = await q(
+          `SELECT order_id FROM workspace_setups WHERE ${SETUP_CLAIMABLE_SQL.replaceAll('$2', '$1')}
+           ORDER BY next_attempt_at NULLS FIRST, order_id LIMIT $2`,
+          [now, limit],
+        );
+        return r.rows.map((x) => String(x.order_id));
+      },
+      // One statement: the row is locked with SKIP LOCKED (a concurrent worker gets nothing) and leased.
+      claim: (orderId, now, leaseUntil, token) =>
+        one(
+          `UPDATE workspace_setups SET
+             attempts = attempts + CASE WHEN status = 'admin_pending' THEN 1 ELSE 0 END,
+             notice_attempts = notice_attempts + CASE WHEN status = 'admin_created' THEN 1 ELSE 0 END,
+             locked_until = $3, lock_token = $4, updated_at = $2
+           WHERE order_id = (SELECT order_id FROM workspace_setups WHERE order_id = $1 AND ${SETUP_CLAIMABLE_SQL}
+             FOR UPDATE SKIP LOCKED)
+           RETURNING *`,
+          [orderId, now, leaseUntil, token],
+          toWorkspaceSetup,
+        ),
+      async patchLeased(orderId, token, patch) {
+        const { sets, values } = setClause(patch, SETUP_COLUMNS, 2);
+        if (sets.length === 0) return true;
+        const r = await q(
+          `UPDATE workspace_setups SET ${sets.join(', ')} WHERE order_id = $1 AND lock_token = $2`,
+          [orderId, token, ...values],
+        );
+        return r.rowCount === 1;
+      },
+      listAwaitingDomain: (limit) =>
+        many(
+          `SELECT * FROM workspace_setups WHERE status = 'awaiting_domain_verification'
+           ORDER BY COALESCE(notice_sent_at, created_at), order_id LIMIT $1`,
+          [limit],
+          toWorkspaceSetup,
+        ),
+      async markOnce(orderId, field, at) {
+        const col = SETUP_COLUMNS[field];
+        if (!col) throw new Error(`unknown field ${field}`);
+        const r = await q(
+          `UPDATE workspace_setups SET ${col} = $2, updated_at = $2 WHERE order_id = $1 AND ${col} IS NULL`,
+          [orderId, at],
+        );
+        return r.rowCount === 1;
+      },
+      async transition(orderId, from, to, at, lastErrorCode) {
+        const r = await q(
+          `UPDATE workspace_setups SET status = $3, updated_at = $4${lastErrorCode !== undefined ? ', last_error_code = $5' : ''}
+           WHERE order_id = $1 AND status = $2`,
+          lastErrorCode !== undefined ? [orderId, from, to, at, lastErrorCode] : [orderId, from, to, at],
+        );
         return r.rowCount === 1;
       },
     },

@@ -93,6 +93,7 @@ describe.skipIf(!DATABASE_URL)('SIAT invoicing on Postgres (integration)', () =>
       '008_rc_balance.sql',
       '009_rc_limits.sql',
       '010_order_notices.sql',
+      '011_workspace_setups.sql',
     ]);
     expect(await migrate(pool)).toEqual([]);
     await pool.query(await readFile(join(MIGRATIONS_DIR, '007_siat_invoicing.sql'), 'utf8'));
