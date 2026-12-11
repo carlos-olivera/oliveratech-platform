@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { FilePriceTable } from '../../src/adapters/file-price-table.js';
+import { HttpResellerProviderClient } from '../../src/adapters/reseller-provider/http-client.js';
+import { ResellerProviderWorkspaceWholesaler } from '../../src/adapters/reseller-provider/workspace-wholesaler.js';
+import { createLogger } from '../../src/observability/logger.js';
 import { EXAMPLE_PRICE_TABLE } from '../../src/app.js';
 import { loadConfig } from '../../src/config/env.js';
 import {
@@ -12,6 +15,7 @@ import {
   createWorkspacePlugin,
   StaticDnsResolver,
   FakeWholesaler,
+  type WorkspaceSubscriptionRequest,
 } from '../../src/products/workspace/index.js';
 import { createHarness } from '../helpers/harness.js';
 
@@ -274,5 +278,74 @@ describe('wholesale cost of a 1-month order (balance gate)', () => {
       '{"ws-starter":{"new":100,"renewal":90,"yearly":1}}',
     ])
       expect(() => loadConfig({ OT_RC_COST_TABLE_JSON: bad })).toThrow();
+  });
+});
+
+describe('reseller provider wholesaler adapter: term and renewal guards (fake fetch)', () => {
+  /** Fixture credentials — not real secrets of any system. */
+  const fetchCalls: Array<{ url: string; body: string }> = [];
+  const fetchImpl = (async (url: string | URL, init?: RequestInit) => {
+    fetchCalls.push({ url: String(url), body: String(init?.body ?? '') });
+    return new Response(JSON.stringify({ entityid: '4242', actionstatus: 'Success' }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  }) as typeof fetch;
+  const adapter = () =>
+    new ResellerProviderWorkspaceWholesaler({
+      client: new HttpResellerProviderClient({
+        baseUrl: 'https://rc-proxy.example.bo/',
+        authUserId: '123456',
+        apiKey: 'rc-api-key-fixture-not-real-000',
+        region: 'gbl',
+        logger: createLogger({ level: 'error', sink: () => undefined }),
+        fetchImpl,
+      }),
+      customerId: '1000001',
+      planMap: { 'ws-starter': 'plan-fx-1' },
+    });
+  const req = (o: Partial<WorkspaceSubscriptionRequest> = {}): WorkspaceSubscriptionRequest => ({
+    domain: 'example-customer.test',
+    adminEmail: 'admin@example-customer.test',
+    sku: 'ws-starter',
+    seats: 2,
+    termMonths: 1,
+    operation: 'new',
+    idempotencyKey: 'prov-ord_fixture_1',
+    orderId: 'ord_fixture_1',
+    ...o,
+  });
+
+  it('a missing or invalid term fails closed (rc_term_missing) with no provider call', async () => {
+    fetchCalls.length = 0;
+    for (const termMonths of [null, 0, -1, 1.5, 13, Number.NaN]) {
+      expect(await adapter().createSubscription(req({ termMonths }))).toEqual({
+        ok: false,
+        reason: 'rc_term_missing',
+      });
+    }
+    expect(fetchCalls).toEqual([]);
+  });
+
+  it('a renewal is refused (renewal_requires_manual) with no provider call, whatever the term', async () => {
+    fetchCalls.length = 0;
+    for (const termMonths of [1, 12, null])
+      expect(await adapter().createSubscription(req({ operation: 'renewal', termMonths }))).toEqual({
+        ok: false,
+        reason: 'renewal_requires_manual',
+      });
+    expect(fetchCalls).toEqual([]);
+  });
+
+  it('a first month is a normal new order: months=1, auto-renew=false, NoInvoice', async () => {
+    fetchCalls.length = 0;
+    expect(await adapter().createSubscription(req())).toEqual({ ok: true, subscriptionRef: '4242' });
+    expect(fetchCalls).toHaveLength(1);
+    const form = new URLSearchParams(fetchCalls[0]!.body);
+    expect(fetchCalls[0]!.url).toBe('https://rc-proxy.example.bo/api/gapps/gbl/add.json');
+    expect(form.get('months')).toBe('1');
+    expect(form.get('auto-renew')).toBe('false');
+    expect(form.get('invoice-option')).toBe('NoInvoice');
+    expect(form.get('no-of-accounts')).toBe('2');
   });
 });

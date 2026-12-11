@@ -24,12 +24,23 @@ export const workspaceFactsSchema = z
   .strict();
 export type WorkspaceFacts = z.infer<typeof workspaceFactsSchema>;
 
+/**
+ * Hold / refusal reason of a workspace renewal: renewals are never provisioned automatically (stage 1 of
+ * the monthly plan; annual renewals too) — a person renews at the reseller provider panel.
+ */
+export const RENEWAL_REQUIRES_MANUAL = 'renewal_requires_manual';
+
 export interface WorkspaceSubscriptionRequest {
   domain: string;
   adminEmail: string;
   sku: string;
   seats: number;
   termMonths: number | null;
+  /**
+   * The order's operation. Only `new` may reach a wholesaler's create call: a renewal is refused by the
+   * adapter (`renewal_requires_manual`, no provider call) — defence in depth behind the application guard.
+   */
+  operation: 'new' | 'renewal';
   idempotencyKey: string;
   /** Our order id (wholesalers without idempotency keys are guarded by the order, see the reseller provider). */
   orderId?: string;
@@ -82,6 +93,7 @@ class WorkspaceProvisioner implements Provisioner {
       sku: order.sku,
       seats: order.quantity,
       termMonths: order.termMonths,
+      operation: order.operation,
       idempotencyKey,
       orderId: order.id,
     });
