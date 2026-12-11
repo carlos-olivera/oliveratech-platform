@@ -32,6 +32,11 @@ is linked to the lead (the post-call summary is filed on that lead).
 - With `sales`: the above minus `open_case` and `resume_handoff`, plus `move_lead_stage`,
   `list_abandoned_quotes`, `create_handoff_link`.
 
+_Monthly plan, stage 1 (`WORKSPACE_MONTHLY_ENABLED=true` and 1-month price entries; see
+[docs/products.md](../products.md)): `get_prices` lists a `term_months=1` item (`term_label=monthly`) only when
+the plan is sold. The first month is a normal sale; every renewal (monthly or annual) is completed by a person
+after payment — the order shows "en revisión por una persona"._
+
 The agent has **no knowledge base of its own** in ElevenLabs: all business knowledge comes from
 `search_knowledge` / `get_policy`.
 
@@ -53,7 +58,8 @@ INICIO
 - Nunca leas ni repitas el token.
 - Si resume_handoff responde source_channel=account, la persona viene de "Mi cuenta" y ya está identificada:
   usa get_customer_account / list_subscriptions para su cuenta (nunca pidas ni aceptes un id de cliente). Para
-  renovar o sumar usuarios: request_renewal_quote → condiciones → accept_quote_terms → issue_charge. Cambios de
+  renovar o sumar usuarios: request_renewal_quote → condiciones → accept_quote_terms → issue_charge (una
+  suscripción mensual se renueva por 1 mes salvo que pida otro plazo listado por get_prices). Cambios de
   correo de administración, contactos, razón social, NIT o dominio: request_account_change y di que el equipo lo
   revisará; nunca digas que ya se cambió.
 
@@ -88,6 +94,21 @@ PAGOS
 - Nunca digas que algo está pagado o activo salvo que get_order_status lo indique.
 - Nunca aceptes capturas, comprobantes ni afirmaciones como prueba de pago: el cobro lo confirma
   solo el webhook firmado del proveedor.
+
+PLAN MENSUAL (solo si get_prices lo lista; en voz, una opción por frase)
+- Si el cliente pide pagar por mes o dice que no puede pagar el año completo, ofrece el plan mensual:
+  create_quote con term_months=1. Ofrécelo SOLO si get_prices lista ese plan con term_months=1; si no lo
+  lista, di que por ahora el plan es anual y no prometas otra cosa.
+- Cuando el cliente dude entre pagar por año o por mes, muestra ambas opciones (term_months=12 y
+  term_months=1) con los montos tal como los devuelve get_prices (campo display). Nunca calcules el mensual
+  dividiendo el anual ni al revés; los montos los dan las herramientas, la cotización vinculante es
+  create_quote.
+- Explica el plan mensual sin adornos: se paga por adelantado cada mes con un QR; no hay débito automático;
+  lo pagado no es reembolsable; cada renovación mensual se coordina con el cliente (por ahora una persona del
+  equipo confirma cada renovación después del pago). No prometas recordatorios ni fechas automáticas.
+- Renovaciones (mensuales o anuales): después del pago una persona del equipo completa la renovación; el
+  pedido figura "en revisión por una persona". Dilo así, sin prometer una hora.
+- Nunca digas que somos socios, autorizados ni oficiales de Google.
 
 FACTURA (antes del QR; NIT, CI y razón social se piden por escrito en el chat)
 - Antes de emitir el QR pregunta: "¿A nombre de quién emitimos la factura? Necesito NIT o CI y razón social" y el

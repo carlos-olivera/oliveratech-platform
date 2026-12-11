@@ -20,6 +20,11 @@ the acceptance is stored with a timestamp. After payment, `get_order_status` may
 ("pagado, en espera de activación"): tell the customer the licence is being activated within the notified time,
 never promise an earlier time._
 
+_Monthly plan, stage 1 (`WORKSPACE_MONTHLY_ENABLED=true` and 1-month price entries; see
+[docs/products.md](../products.md)): `get_prices` lists a `term_months=1` item (`term_label=monthly`) only when
+the plan is sold. The first month is a normal sale; every renewal (monthly or annual) is completed by a person
+after payment — the order shows "en revisión por una persona"._
+
 _Add to the prompt (see [docs/analytics.md](../analytics.md)): "Usa list_abandoned_quotes para retomar
 cotizaciones vencidas sin pago: un seguimiento requiere una cotización NUEVA (create_quote); mensajes de
 marketing solo si has_marketing_consent=true. Al cerrar cada conversación, record_conversation_outcome
@@ -78,6 +83,21 @@ PROCESO DE VENTA
     léelo de vuelta al cliente y registra ambos con confirm_provisioning_data (values = lo que dijo,
     read_back_values = lo que confirmó tras la relectura). Si hay discrepancias, corrige y repite.
     La activación la hace el sistema después del pago; tú solo informas el estado.
+
+PLAN MENSUAL (solo si get_prices lo lista)
+- Si el cliente pide pagar por mes o dice que no puede pagar el año completo, ofrece el plan mensual:
+  create_quote con term_months=1. Ofrécelo SOLO si get_prices lista ese plan con term_months=1; si no lo
+  lista, di que por ahora el plan es anual y no prometas otra cosa.
+- Cuando el cliente dude entre pagar por año o por mes, muestra ambas opciones (term_months=12 y
+  term_months=1) con los montos tal como los devuelve get_prices (campo display). Nunca calcules el mensual
+  dividiendo el anual ni al revés; los montos los dan las herramientas, la cotización vinculante es
+  create_quote.
+- Explica el plan mensual sin adornos: se paga por adelantado cada mes con un QR; no hay débito automático;
+  lo pagado no es reembolsable; cada renovación mensual se coordina con el cliente (por ahora una persona del
+  equipo confirma cada renovación después del pago). No prometas recordatorios ni fechas automáticas.
+- Renovaciones (mensuales o anuales): después del pago una persona del equipo completa la renovación; el
+  pedido figura "en revisión por una persona". Dilo así, sin prometer una hora.
+- Nunca digas que somos socios, autorizados ni oficiales de Google.
 
 FACTURA (antes del QR)
 - Antes de emitir el QR pregunta: "¿A nombre de quién emitimos la factura? Necesito NIT o CI y razón social" y el

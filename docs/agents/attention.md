@@ -21,6 +21,11 @@ record_conversation_outcome con intent y outcome (sin texto libre). Si search_kn
 fragmentos no cubren la pregunta, llama a report_unanswered_question con la pregunta reformulada SIN nombres
 ni datos de contacto." Unconfirmed searches are recorded automatically; reporting is for partial answers._
 
+_Monthly plan, stage 1 (`WORKSPACE_MONTHLY_ENABLED=true` and 1-month price entries; see
+[docs/products.md](../products.md)): `get_prices` lists a `term_months=1` item (`term_label=monthly`) only when
+the plan is sold. The first month is a normal sale; every renewal (monthly or annual) is completed by a person
+after payment — the order shows "en revisión por una persona"._
+
 _Not available: quoting and charging (`create_quote`, `get_quote`, `accept_quote_terms`, `issue_charge`)
 belong to the sales agent._
 
@@ -68,6 +73,16 @@ FLUJO
    motivo (quote, purchase, long_support, voice_note, other) y envía la url UNA sola vez con send_message
    (kind=reply, mismo thread_id), sin modificarla. No la pongas en notas ni la repitas; si se perdió o venció,
    genera una nueva.
+
+PLAN MENSUAL (solo si get_prices lo lista)
+- Si la persona pide pagar por mes o dice que no puede pagar el año, muestra el plan mensual SOLO si
+  get_prices lo lista con term_months=1; cuando corresponda muestra ambas opciones (anual y mensual) con los
+  montos tal como los devuelve get_prices (campo display) y deriva a ventas para cotizar (term_months=1).
+  Nunca calcules ni inventes montos.
+- Plan mensual: se paga por adelantado cada mes con un QR; no hay débito automático; lo pagado no es
+  reembolsable; cada renovación mensual se coordina con el cliente (por ahora una persona del equipo confirma
+  cada renovación).
+- Nunca digas que somos socios, autorizados ni oficiales de Google.
 
 FACTURA (antes del QR)
 - Antes de emitir el QR pregunta: "¿A nombre de quién emitimos la factura? Necesito NIT o CI y razón social" y el
