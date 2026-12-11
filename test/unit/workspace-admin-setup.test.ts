@@ -8,8 +8,14 @@ import {
 import { customerOrderStateLabelEs } from '../../src/application/workspace-setup-views.js';
 import {
   workspaceAccountCreatedEmailEs,
+  workspaceAdminDataRequestEs,
   workspaceDnsReminderEmailEs,
 } from '../../src/domain/customer-copy.js';
+import {
+  customerOrderStatus,
+  customerStatusMessage,
+  customerStatusNextStep,
+} from '../../src/domain/order/customer-status.js';
 import { buildWorkspaceAdminData, isGoogleMx } from '../../src/domain/workspace-setup.js';
 import { dashboardPage } from '../../src/http/portal-views.js';
 import { StaticDnsResolver } from '../../src/products/workspace/index.js';
@@ -133,6 +139,19 @@ const tasks = async (h: Harness, reason: string) =>
   (await h.repos.boardTasks.listOpen()).filter((t) => t.reason === reason);
 const status = async (h: Harness, orderId: string) =>
   (await h.call('sales', 'get_order_status', { order_id: orderId })).data;
+
+/** find_my_order's view of the order (new chat: no personal data, so no admin address). */
+const lookupView = async (h: Harness, orderId: string) =>
+  h.services.orderLookup.customerView((await h.repos.orders.get(orderId))!, {
+    recheckTool: 'find_my_order',
+    withQrExpiry: false,
+  });
+
+const DNS_PENDING_MESSAGE =
+  `Recibimos tu pago y ya creamos tu cuenta de Google Workspace para ${DOMAIN}. Para empezar a usarla faltan ` +
+  `estos pasos de DNS: 1) entra a admin.google.com con ${ADMIN_EMAIL} y crea tu contraseña con el enlace que te ` +
+  'llegó a tu correo de contacto; 2) agrega el registro TXT de verificación que te muestra la consola; 3) agrega ' +
+  'el registro MX (smtp.google.com, prioridad 1) para recibir correo. Si quieres, te ayudamos con estos pasos.';
 
 describe('customer copy (exact approved text)', () => {
   it('account-created notice', () => {
@@ -290,6 +309,11 @@ describe('pre-charge validation (issue_charge, admin setup on)', () => {
       charged: false,
     });
     expect(r.charge.error.details.next_step).toContain('¿Cuál es el nombre y apellido del administrador?');
+    expect(r.charge.error.details.next_step).toContain('Say customer_message word for word');
+    expect(r.charge.error.details.customer_message).toBe(
+      'Para crear tu cuenta de administrador necesito tu nombre y apellido y el correo que quieres usar como ' +
+        `administrador (termina en @${DOMAIN}). Con eso genero tu QR.`,
+    );
     expect(await h.repos.charges.getByQuote(r.quoteId)).toBeNull();
 
     // The confirmation itself now requires the names (double confirmation with read-back).
@@ -328,6 +352,11 @@ describe('pre-charge validation (issue_charge, admin setup on)', () => {
     });
     expect(r.charge.error.code).toBe('workspace_admin_data_missing');
     expect(r.charge.error.details).toMatchObject({ missing: ['contactEmail'], invalid: [] });
+    expect(r.charge.error.details.customer_message).toBe(
+      `Para crear tu cuenta de administrador necesito un correo de contacto que ya uses hoy y que no termine en @${DOMAIN}. ` +
+        `Ahí te llega el enlace para crear tu contraseña, porque los correos @${DOMAIN} todavía no reciben mensajes. ` +
+        'Con eso genero tu QR.',
+    );
     expect(r.charge.error.details.next_step).toContain(`@${DOMAIN}`);
     expect(r.charge.error.details.next_step).toContain('set_contact_details');
     expect(await h.repos.charges.getByQuote(r.quoteId)).toBeNull();
@@ -362,6 +391,11 @@ describe('pre-charge validation (issue_charge, admin setup on)', () => {
     const c = await h.call('sales', 'issue_charge', { quote_id: r.quoteId });
     expect(c.error.code).toBe('workspace_admin_data_missing');
     expect(c.error.details).toMatchObject({ missing: [], invalid: ['contactEmail'] });
+    expect(c.error.details.customer_message).toBe(
+      `Para crear tu cuenta de administrador necesito otro correo de contacto que no termine en @${DOMAIN}. ` +
+        `Ahí te llega el enlace para crear tu contraseña, porque los correos @${DOMAIN} todavía no reciben mensajes. ` +
+        'Con eso genero tu QR.',
+    );
   });
 
   it('the stored order contact e-mail is preferred over the account, lead and invoice e-mails', async () => {
@@ -468,8 +502,10 @@ describe('admin setup after the reseller provider order', () => {
     expect(await h.repos.orderNotices.get(r.orderId, 'license_active')).toBeNull();
     expect(h.waHook?.orderIds).toEqual([]);
     const st = await status(h, r.orderId);
-    expect(st.active).toBe(true);
-    expect(st.customer_status).toBe('active');
+    // Account created, DNS steps pending: never «ya está activo».
+    expect(st.active).toBe(false);
+    expect(st.customer_status).toBe('dns_pending');
+    expect(st.customer_message).toBe(DNS_PENDING_MESSAGE);
     expect(st.workspace_setup).toMatchObject({
       status: 'awaiting_domain_verification',
       customer_status_es: 'cuenta creada; falta verificar el dominio y activar el correo',
@@ -744,6 +780,113 @@ describe('flag off: previous behaviour', () => {
   });
 });
 
+describe('customer status while the DNS steps are pending', () => {
+  it('get_order_status names the admin; find_my_order (new chat) does not; the licence-active template is refused', async () => {
+    const { h } = await setupHarness();
+    const r = await buyAndPay(h);
+    expect((await setupRow(h, r.orderId))?.status).toBe('awaiting_domain_verification');
+    const st = await status(h, r.orderId);
+    expect(st.customer_message).toBe(DNS_PENDING_MESSAGE);
+    expect(st.next_step).toContain('Never say the account or licence is active yet');
+    expect(st.workspace_setup.note).toContain('never say it is active');
+    const found = await lookupView(h, r.orderId);
+    expect(found.status).toBe('dns_pending');
+    expect(found.customer_message).toBe(DNS_PENDING_MESSAGE.replace(ADMIN_EMAIL, 'tu usuario administrador'));
+    expect(found.customer_message).not.toContain(ADMIN_EMAIL);
+    for (const m of [st.customer_message, found.customer_message]) expect(m).not.toMatch(/ya está activ/);
+    // The account was just created but the notice e-mail is not out yet: same message (admin_created).
+    await h.repos.workspaceSetups.transition(
+      r.orderId,
+      'awaiting_domain_verification',
+      'admin_created',
+      h.clock.now(),
+    );
+    expect((await status(h, r.orderId)).customer_status).toBe('dns_pending');
+    const send = await h.services.messaging
+      .send({
+        leadId: r.leadId,
+        threadId: null,
+        orderId: r.orderId,
+        kind: 'transactional',
+        templateId: 'license_active',
+        body: null,
+        agentId: 'system:order-notices',
+        declaresNewCondition: false,
+      })
+      .catch((e: unknown) => e);
+    expect(String((send as Error).message ?? '')).toMatch(/DNS steps are pending/);
+  });
+
+  it('status mapping: one customer status per setup status of an active order', () => {
+    const of = (workspaceSetup: Parameters<typeof customerOrderStatus>[0]['workspaceSetup']) =>
+      customerOrderStatus({ state: 'active', paid: true, paymentWindowClosed: false, workspaceSetup });
+    expect(of('admin_pending')).toBe('activating');
+    expect(of('failed')).toBe('in_review');
+    expect(of('admin_created')).toBe('dns_pending');
+    expect(of('awaiting_domain_verification')).toBe('dns_pending');
+    expect(of('active')).toBe('active');
+    expect(of(null)).toBe('active');
+    expect(of(undefined)).toBe('active');
+  });
+
+  it('copy per status: dns_pending lists only what the code has not seen; active never before', () => {
+    const msg = (dnsPending: Parameters<typeof customerStatusMessage>[1]['dnsPending']) =>
+      customerStatusMessage('dns_pending', { domain: DOMAIN, confirmationEmailed: true, dnsPending });
+    expect(msg({ adminEmail: ADMIN_EMAIL, txtFound: false, mxFound: false })).toBe(DNS_PENDING_MESSAGE);
+    expect(msg(null)).toBe(DNS_PENDING_MESSAGE.replace(ADMIN_EMAIL, 'tu usuario administrador'));
+    expect(msg({ adminEmail: null, txtFound: false, mxFound: true })).toBe(
+      `Recibimos tu pago y ya creamos tu cuenta de Google Workspace para ${DOMAIN}. Para empezar a usarla faltan ` +
+        'estos pasos de DNS: 1) entra a admin.google.com con tu usuario administrador y crea tu contraseña con el ' +
+        'enlace que te llegó a tu correo de contacto; 2) agrega el registro TXT de verificación que te muestra la ' +
+        'consola. Si quieres, te ayudamos con estos pasos.',
+    );
+    expect(msg({ adminEmail: ADMIN_EMAIL, txtFound: true, mxFound: true })).toBe(
+      `Recibimos tu pago y ya creamos tu cuenta de Google Workspace para ${DOMAIN}. Para empezar a usarla falta ` +
+        `este paso: 1) entra a admin.google.com con ${ADMIN_EMAIL} y crea tu contraseña con el enlace que te llegó ` +
+        'a tu correo de contacto. Si quieres, te ayudamos con este paso.',
+    );
+    for (const s of ['paid', 'activating', 'in_review', 'pending_payment', 'expired', 'dns_pending'] as const)
+      expect(customerStatusMessage(s, { domain: DOMAIN, confirmationEmailed: true })).not.toMatch(
+        /ya está activ/,
+      );
+    expect(customerStatusMessage('active', { domain: DOMAIN, confirmationEmailed: true })).toBe(
+      `¡Listo! Recibimos tu pago y tu Google Workspace para ${DOMAIN} ya está activo. Te enviamos la ` +
+        'confirmación a tu correo de contacto.',
+    );
+    expect(customerStatusNextStep('dns_pending', 'find_my_order')).toMatch(
+      /^Say customer_message to the customer word for word\. Never say the account or licence is active yet/,
+    );
+  });
+
+  it('admin-data refusal message per missing/invalid field (neutral Spanish, tú)', () => {
+    const m = (missing: string[], invalid: string[] = [], domain: string | null = DOMAIN) =>
+      workspaceAdminDataRequestEs({ domain, missing, invalid });
+    expect(m(['adminFirstName'])).toBe(
+      'Para crear tu cuenta de administrador necesito tu nombre. Con eso genero tu QR.',
+    );
+    expect(m(['adminLastName'])).toBe(
+      'Para crear tu cuenta de administrador necesito tu apellido. Con eso genero tu QR.',
+    );
+    expect(m(['adminEmail', 'adminFirstName', 'adminLastName', 'contactEmail'])).toBe(
+      'Para crear tu cuenta de administrador necesito tu nombre y apellido, el correo que quieres usar como ' +
+        `administrador (termina en @${DOMAIN}) y un correo de contacto que ya uses hoy y que no termine en @${DOMAIN}. ` +
+        `Ahí te llega el enlace para crear tu contraseña, porque los correos @${DOMAIN} todavía no reciben mensajes. ` +
+        'Con eso genero tu QR.',
+    );
+    expect(m(['adminLastName'], ['contactEmail'])).toBe(
+      `Para crear tu cuenta de administrador necesito tu apellido y otro correo de contacto que no termine en @${DOMAIN}. ` +
+        `Ahí te llega el enlace para crear tu contraseña, porque los correos @${DOMAIN} todavía no reciben mensajes. ` +
+        'Con eso genero tu QR.',
+    );
+    expect(m(['adminEmail'], [], null)).toBe(
+      'Para crear tu cuenta de administrador necesito el correo que quieres usar como administrador (termina en tu ' +
+        'dominio). Con eso genero tu QR.',
+    );
+    for (const x of [m(['adminFirstName']), m([], ['contactEmail'])])
+      expect(x).not.toMatch(/usted|formato|identificador|contraseña es/i);
+  });
+});
+
 describe('DNS watch (pnpm rc:workspace-setup)', () => {
   it('reminders after 24 h and 72 h (once each, only missing records), escalation once at 7 days, then active', async () => {
     const { h, zones } = await setupHarness();
@@ -774,6 +917,15 @@ describe('DNS watch (pnpm rc:workspace-setup)', () => {
       workspaceDnsReminderEmailEs({ firstName: 'Ana', domain: DOMAIN, missingTxt: false, missingMx: true }),
     );
     expect((await setupRow(h, r.orderId))?.dnsTxtFoundAt).toBeInstanceOf(Date);
+    // TXT seen: the customer message lists only what is still missing (password step and MX).
+    const partial = await status(h, r.orderId);
+    expect(partial).toMatchObject({ active: false, customer_status: 'dns_pending' });
+    expect(partial.customer_message).toBe(
+      `Recibimos tu pago y ya creamos tu cuenta de Google Workspace para ${DOMAIN}. Para empezar a usarla faltan ` +
+        `estos pasos de DNS: 1) entra a admin.google.com con ${ADMIN_EMAIL} y crea tu contraseña con el enlace que ` +
+        'te llegó a tu correo de contacto; 2) agrega el registro MX (smtp.google.com, prioridad 1) para recibir ' +
+        'correo. Si quieres, te ayudamos con estos pasos.',
+    );
 
     at(DNS_ESCALATION_MS);
     expect((await setup.checkDomains()).escalated).toEqual([r.orderId]);
@@ -792,7 +944,14 @@ describe('DNS watch (pnpm rc:workspace-setup)', () => {
     const row = await setupRow(h, r.orderId);
     expect(row?.status).toBe('active');
     expect(row?.dnsMxFoundAt).toBeInstanceOf(Date);
-    expect((await status(h, r.orderId)).workspace_setup.status).toBe('active');
+    const done = await status(h, r.orderId);
+    expect(done.workspace_setup.status).toBe('active');
+    // Only now «ya está activo» (no confirmation e-mail claim: the setup sends no licence-active e-mail).
+    expect(done).toMatchObject({ active: true, customer_status: 'active' });
+    expect(done.customer_message).toBe(
+      `¡Listo! Recibimos tu pago y tu Google Workspace para ${DOMAIN} ya está activo.`,
+    );
+    expect((await lookupView(h, r.orderId)).status).toBe('active');
     expect(await setup.checkDomains()).toMatchObject({ checked: 0 });
   });
 

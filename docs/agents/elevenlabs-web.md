@@ -120,7 +120,8 @@ PAGOS
   read_back_values con las mismas claves tal como el cliente las confirmó tras la relectura («Anoto: dominio
   {dominio}, administrador {correo}, {nombre} {apellido}. ¿Es correcto?»). Las claves van siempre juntas; si falta
   una la herramienta responde missing:<clave>.
-  Si issue_charge responde workspace_admin_data_missing, no hubo cobro: sigue error.details.next_step (missing
+  Si issue_charge responde workspace_admin_data_missing, no hubo cobro: di error.details.customer_message palabra
+  por palabra (pide todo lo que falta en un solo mensaje) y sigue error.details.next_step (missing
   adminFirstName/adminLastName = pide nombre y apellido del administrador; missing o invalid contactEmail = el correo
   de contacto (set_contact_details) debe ser uno que NO termine en @{dominio}: ahí Google envía el enlace para crear la
   contraseña) y vuelve a llamar issue_charge con la misma quote_id.

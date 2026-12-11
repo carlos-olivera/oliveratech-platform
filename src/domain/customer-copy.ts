@@ -283,6 +283,42 @@ export function workspaceDnsReminderEmailEs(r: {
   };
 }
 
+/** `a`, `a y b`, `a, b y c`. */
+const listEs = (xs: readonly string[]): string =>
+  xs.length <= 1 ? (xs[0] ?? '') : `${xs.slice(0, -1).join(', ')} y ${xs[xs.length - 1]}`;
+
+/**
+ * customer_message of the `workspace_admin_data_missing` refusal (before the QR, nothing charged), built from
+ * its `missing` (adminFirstName, adminLastName, adminEmail, contactEmail) and `invalid` (contactEmail) fields.
+ */
+export function workspaceAdminDataRequestEs(r: {
+  domain: string | null;
+  missing: readonly string[];
+  invalid: readonly string[];
+}): string {
+  const at = r.domain ? `@${r.domain}` : 'tu dominio';
+  const first = r.missing.includes('adminFirstName');
+  const last = r.missing.includes('adminLastName');
+  const contactMissing = r.missing.includes('contactEmail');
+  const contactInvalid = !contactMissing && r.invalid.includes('contactEmail');
+  const needs = [
+    ...(first && last ? ['tu nombre y apellido'] : first ? ['tu nombre'] : last ? ['tu apellido'] : []),
+    ...(r.missing.includes('adminEmail')
+      ? [`el correo que quieres usar como administrador (termina en ${at})`]
+      : []),
+    ...(contactMissing ? [`un correo de contacto que ya uses hoy y que no termine en ${at}`] : []),
+    ...(contactInvalid ? [`otro correo de contacto que no termine en ${at}`] : []),
+  ];
+  if (needs.length === 0) needs.push('confirmar tus datos de administrador');
+  return (
+    `Para crear tu cuenta de administrador necesito ${listEs(needs)}.` +
+    (contactMissing || contactInvalid
+      ? ` Ahí te llega el enlace para crear tu contraseña, porque los correos ${at} todavía no reciben mensajes.`
+      : '') +
+    ' Con eso genero tu QR.'
+  );
+}
+
 /** Customer-facing label of an active Workspace order while its setup is not finished. */
 export const WORKSPACE_SETUP_LABELS_ES = {
   in_setup: 'en configuración',

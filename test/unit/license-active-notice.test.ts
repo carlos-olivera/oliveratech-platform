@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { GraphWhatsAppTemplateStatusReader } from '../../src/adapters/whatsapp/template-status.js';
 import { LICENSE_NOTICE_MAX_ATTEMPTS } from '../../src/application/license-active-notifier.js';
 import { licenseActiveWhatsAppCopy } from '../../src/domain/customer-copy.js';
+import type { LicenseActiveWhatsAppHook } from '../../src/ports/reseller-provider.js';
 import { decideSend, SYSTEM_TEMPLATES } from '../../src/domain/send-policy.js';
 import { createLogger } from '../../src/observability/logger.js';
 import {
@@ -295,6 +296,62 @@ describe('WhatsApp licence-active template (LICENSE_ACTIVE_WA_TEMPLATE)', () => 
     expect(waTemplates(h)).toHaveLength(0);
     expect(notices(h)).toHaveLength(1);
     expect((await notice(h, r.orderId))?.whatsappOutcome).toBe('skipped:template_not_configured');
+  });
+
+  it('Workspace setup on the order with its DNS steps pending: no «ya está activo» by e-mail or WhatsApp', async () => {
+    const h = await harness();
+    h.waTemplates?.set(TEMPLATE, 'APPROVED');
+    const r = await paidWorkspaceOrder(h, { pay: false });
+    // Defensive: the notice and the admin setup are never enqueued together (services.ts); a setup row whose
+    // account exists but whose DNS records are not published still blocks the licence-active copy.
+    const now = h.clock.now();
+    await h.repos.workspaceSetups.insertIfNew({
+      orderId: r.orderId,
+      rcOrderId: 'rc-fixture-1',
+      status: 'awaiting_domain_verification',
+      attempts: 1,
+      noticeAttempts: 1,
+      nextAttemptAt: null,
+      lockedUntil: null,
+      lockToken: null,
+      lastErrorCode: null,
+      providerCurrentStatus: 'Active',
+      providerOrderStatus: null,
+      adminCreatedAt: now,
+      noticeSentAt: now,
+      reminder24hSentAt: null,
+      reminder72hSentAt: null,
+      escalatedAt: null,
+      dnsTxtFoundAt: null,
+      dnsMxFoundAt: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await payQuote(h, r.quoteId);
+    await h.services.rc?.flush();
+    expect(await state(h, r.orderId)).toBe('active');
+    expect(notices(h)).toHaveLength(0);
+    expect(waTemplates(h)).toHaveLength(0);
+    expect(await notice(h, r.orderId)).toMatchObject({
+      status: 'done',
+      emailOutcome: 'skipped:workspace_setup',
+      whatsappOutcome: 'skipped:workspace_setup',
+    });
+    const hook = (h.services.licenseNotices as unknown as { whatsapp: LicenseActiveWhatsAppHook }).whatsapp;
+    expect(await hook.notifyLicenseActive(r.orderId)).toEqual({
+      status: 'skipped',
+      reason: 'workspace_setup_pending',
+    });
+    expect(waTemplates(h)).toHaveLength(0);
+    // Domain records published (setup active): the licence-active template may go.
+    await h.repos.workspaceSetups.transition(
+      r.orderId,
+      'awaiting_domain_verification',
+      'active',
+      h.clock.now(),
+    );
+    expect((await hook.notifyLicenseActive(r.orderId)).status).toBe('sent');
+    expect(waTemplates(h)).toHaveLength(1);
   });
 
   it('template not approved, unreadable status, unknown or MARKETING → not sent (fail closed)', async () => {

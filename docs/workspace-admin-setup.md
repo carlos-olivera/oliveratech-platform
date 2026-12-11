@@ -22,7 +22,9 @@ handles, generates, stores, logs or sends a Google password (the call has no pas
 2. **`issue_charge` refuses** a NEW Workspace order (no payment gateway call, nothing charged) — right after the
    contact check (`datos_contacto_faltantes`, set_contact_details), so the questions keep the approved order
    (admin e-mail and names → invoice → contact → QR) — with
-   `workspace_admin_data_missing` and `details = { missing: [...], invalid: [...], problems, next_step }` when the
+   `workspace_admin_data_missing` and `details = { missing: [...], invalid: [...], problems, customer_message,
+next_step }` (`customer_message`: neutral Spanish, tú, built from the missing/invalid fields, e.g. «Para crear tu
+   cuenta de administrador necesito tu nombre y apellido … Con eso genero tu QR.») when the
    admin e-mail / first name / last name are not confirmed, or when there is no contact e-mail OUTSIDE the
    customer's domain (`missing: ["contactEmail"]`, or `invalid: ["contactEmail"]` when the only one is on the domain
    or a subdomain).
@@ -55,14 +57,27 @@ admin_pending ──admin add ok / details show the admin exists──▶ admin_
       └──permanent error / retries exhausted / data missing──▶ failed (board task)
 ```
 
-The order state is unchanged (`active` = paid and placed at the reseller provider). Customer-facing output never
-says «activa» while the setup is `admin_pending` or `failed`:
+The order state is unchanged (`active` = paid and placed at the reseller provider). Customer-facing output says
+«activa / ya está activo» ONLY once the setup is `active` — the only completion signal the code has is the DNS
+watch above (verification TXT and Google MX published); there is no other check, so until then the account is
+"created, DNS pending" (`workspaceSetupDone` in `src/domain/workspace-setup.ts`):
 
-| Setup status                                    | `get_order_status`                                                       | Mi cuenta / templates                                           |
-| ----------------------------------------------- | ------------------------------------------------------------------------ | --------------------------------------------------------------- |
-| `admin_pending`, `failed`                       | `active: false`, `workspace_setup.customer_status_es` «en configuración» | «en configuración»; `license_active` template refused           |
-| `admin_created`, `awaiting_domain_verification` | `workspace_setup` with `next_steps_es` (password link, TXT, MX)          | «cuenta creada; falta verificar el dominio y activar el correo» |
-| `active`                                        | unchanged                                                                | unchanged                                                       |
+| Setup status                                    | `get_order_status` / `find_my_order`                                                                                                                                      | Mi cuenta / templates                                                                              |
+| ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| `admin_pending`, `failed`                       | `active: false`; `customer_status` `activating` / `in_review`; `workspace_setup.customer_status_es` «en configuración»                                                    | «en configuración»; `license_active` template refused                                              |
+| `admin_created`, `awaiting_domain_verification` | `active: false`; `customer_status` `dns_pending`; `customer_message` «ya creamos tu cuenta … faltan estos pasos de DNS» (below); `next_steps_es` (password link, TXT, MX) | «cuenta creada; falta verificar el dominio y activar el correo»; `license_active` template refused |
+| `active`                                        | `customer_status` `active`, «¡Listo! … ya está activo.» (no confirmation-e-mail sentence: the setup sends no licence-active e-mail)                                       | unchanged                                                                                          |
+
+`dns_pending` customer message (`customerStatusMessage` in `src/domain/order/customer-status.ts`): «Recibimos tu
+pago y ya creamos tu cuenta de Google Workspace para {dominio}. Para empezar a usarla faltan estos pasos de DNS:
+
+1. entra a admin.google.com con {admin} y crea tu contraseña con el enlace que te llegó a tu correo de contacto;
+2. agrega el registro TXT de verificación que te muestra la consola; 3) agrega el registro MX (smtp.google.com,
+   prioridad 1) para recibir correo. Si quieres, te ayudamos con estos pasos.» A record already seen by the DNS watch
+   (`dns_txt_found_at` / `dns_mx_found_at`) is left out. `{admin}` is the admin address in `get_order_status` (same
+   conversation, where the customer gave it) and «tu usuario administrador» in `find_my_order` (a new chat never gets
+   personal data). The licence-active e-mail and WhatsApp notice are skipped (`skipped:workspace_setup` /
+   `workspace_setup_pending`) for an order whose setup is not finished.
 
 ## Failure handling
 

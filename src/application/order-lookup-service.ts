@@ -197,10 +197,17 @@ export class OrderLookupService {
     };
   }
 
-  /** Customer status of an order (same mapping and texts for both tools). */
+  /**
+   * Customer status of an order (same mapping and texts for both tools). `withAdminEmail`: the dns_pending
+   * message names the admin address (same conversation only, where the customer gave it).
+   */
   async customerView(
     order: Order,
-    opts: { recheckTool: 'find_my_order' | 'get_order_status'; withQrExpiry: boolean },
+    opts: {
+      recheckTool: 'find_my_order' | 'get_order_status';
+      withQrExpiry: boolean;
+      withAdminEmail?: boolean;
+    },
   ) {
     const { repos, clock } = this.ctx;
     const now = clock.now();
@@ -209,12 +216,12 @@ export class OrderLookupService {
     const qrExpiresAt = charge?.status === 'qr_issued' ? charge.expiresAt : null;
     const paymentWindowClosed =
       (quote !== null && now >= quote.validUntil) || (qrExpiresAt !== null && now >= qrExpiresAt);
+    const setup = order.state === 'active' ? await repos.workspaceSetups.get(order.id) : null;
     const status = customerOrderStatus({
       state: order.state,
       paid: await isOrderPaid(repos, order),
       paymentWindowClosed,
-      workspaceSetup:
-        order.state === 'active' ? ((await repos.workspaceSetups.get(order.id))?.status ?? null) : null,
+      workspaceSetup: setup?.status ?? null,
     });
     const domain = typeof order.facts.domain === 'string' ? order.facts.domain : null;
     const contact = await repos.orderContacts.get(order.id);
@@ -223,10 +230,19 @@ export class OrderLookupService {
       domain,
       customer_message: customerStatusMessage(status, {
         domain,
-        hasContactEmail: !!contact?.email,
+        // With the admin setup the licence-active e-mail is replaced by the account-created e-mail.
+        confirmationEmailed: !!contact?.email && !setup,
         qrValidUntilBo:
           opts.withQrExpiry && status === 'pending_payment' && qrExpiresAt
             ? formatBoliviaNumericDateTime(qrExpiresAt)
+            : null,
+        dnsPending:
+          status === 'dns_pending' && setup
+            ? {
+                adminEmail: (opts.withAdminEmail && order.confirmation?.values.adminEmail) || null,
+                txtFound: setup.dnsTxtFoundAt !== null,
+                mxFound: setup.dnsMxFoundAt !== null,
+              }
             : null,
       }),
       next_step: customerStatusNextStep(status, opts.recheckTool),

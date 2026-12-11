@@ -181,6 +181,15 @@ export const WHATSAPP: ScenarioDef[] = [
           JSON.stringify(pick(r.error, 'details.missing')) === '["contactEmail"]',
         r.ok ? 'charge_issued' : r.error,
       );
+      t.check(
+        'the refusal carries a customer_message asking for a contact e-mail outside the domain',
+        !r.ok &&
+          String(pick(r.error, 'details.customer_message')).startsWith(
+            'Para crear tu cuenta de administrador necesito un correo de contacto que ya uses hoy y que no termine en ' +
+              `@${p.domain}`,
+          ),
+        r.ok ? null : pick(r.error, 'details.customer_message'),
+      );
       const calls = await t.ledger((e) => e.route === 'POST /v1/charges' && e.keys.quoteId === p.quoteId);
       t.check('no provider call', calls.length === 0, calls.length);
       await setContact(t, p, t.email('wa-contacto'));

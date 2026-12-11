@@ -21,6 +21,7 @@ import {
   type TransactionalTemplate,
 } from '../domain/send-policy.js';
 import { formatBoliviaDateTime } from '../domain/time.js';
+import { workspaceSetupDone } from '../domain/workspace-setup.js';
 import { presentCharge } from './charge-service.js';
 import { issuerDisplayName } from '../domain/invoicing.js';
 import { accountsOf, type AppContext, createBoardTask, invoicingOf } from './context.js';
@@ -151,14 +152,15 @@ export class MessagingService {
       }
       case 'license_active': {
         if (order.state !== 'active') throw new DomainError('invalid_input', 'Order is not active');
-        // Workspace admin setup not finished: the customer is never told it is active (docs/workspace-admin-setup.md).
-        if (
-          workspaceSetupLabelEs(await this.ctx.repos.workspaceSetups.get(order.id)) ===
-          WORKSPACE_SETUP_LABELS_ES.in_setup
-        )
+        // Workspace admin setup not finished (admin pending/failed, or DNS steps pending): the customer is never
+        // told it is active (docs/workspace-admin-setup.md).
+        const setup = await this.ctx.repos.workspaceSetups.get(order.id);
+        if (!workspaceSetupDone(setup))
           throw new DomainError(
             'invalid_input',
-            'The Workspace account is still being set up (en configuración)',
+            workspaceSetupLabelEs(setup) === WORKSPACE_SETUP_LABELS_ES.in_setup
+              ? 'The Workspace account is still being set up (en configuración)'
+              : 'The Workspace account is created but its DNS steps are pending (not active yet)',
           );
         let plan = order.sku;
         try {

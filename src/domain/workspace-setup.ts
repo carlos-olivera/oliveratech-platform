@@ -133,5 +133,14 @@ export function hasGoogleVerificationTxt(records: readonly string[]): boolean {
   return records.some((r) => r.includes('google-site-verification='));
 }
 
-/** Setup statuses during which the customer must not be told the licence is active. */
+/** Setup statuses before the admin account exists (or after it could not be created): «en configuración». */
 export const SETUP_NOT_READY: readonly WorkspaceSetupStatus[] = ['admin_pending', 'failed'];
+
+/**
+ * True when the customer may be told the Google Workspace is active: no setup row (flag off, other products,
+ * older orders) or the setup is `active` (verification TXT and Google MX seen in the public DNS). Admin created
+ * with the DNS steps pending is NOT active for the customer.
+ */
+export function workspaceSetupDone(s: Pick<WorkspaceSetup, 'status'> | null): boolean {
+  return !s || s.status === 'active';
+}

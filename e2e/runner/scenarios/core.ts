@@ -246,6 +246,14 @@ export const CORE: ScenarioDef[] = [
           (st.workspace_setup?.next_steps_es ?? []).length > 0,
         st.workspace_setup,
       );
+      t.check(
+        'customer told «cuenta creada, faltan pasos de DNS» (dns_pending, active=false), never «ya está activo»',
+        st.active === false &&
+          st.customer_status === 'dns_pending' &&
+          String(st.customer_message).includes('faltan estos pasos de DNS') &&
+          !/ya está activ/.test(String(st.customer_message)),
+        { active: st.active, customer_status: st.customer_status, msg: st.customer_message },
+      );
       const notice = await t.ledger(
         (e) => e.route === 'POST /emails' && e.keys.tag === 'workspace_account_created',
       );
@@ -409,7 +417,8 @@ export const CORE: ScenarioDef[] = [
     tier: 'T2',
     title: 'issue_charge refuses without confirmed admin data (web and WhatsApp sales)',
     expected:
-      'with OT_RC_ADMIN_SETUP_ENABLED=true: workspace_admin_data_missing (charged=false, missing adminEmail/names) with a next_step pointing to ' +
+      'with OT_RC_ADMIN_SETUP_ENABLED=true: workspace_admin_data_missing (charged=false, missing adminEmail/names) with a customer_message ' +
+      '(«Para crear tu cuenta de administrador necesito tu nombre y apellido …») and a next_step pointing to ' +
       'confirm_provisioning_data; no provider call; after the confirmation the QR is issued',
     run: async (t) => {
       for (const role of ['web', 'sales'] as const) {
@@ -430,6 +439,14 @@ export const CORE: ScenarioDef[] = [
             pick(r.error, 'details.charged') === false &&
             String(pick(r.error, 'details.next_step')).includes('confirm_provisioning_data'),
           r.ok ? 'charge_issued' : r.error?.code,
+        );
+        t.check(
+          `${role}: the refusal carries a customer_message asking for the admin data (tú)`,
+          !r.ok &&
+            String(pick(r.error, 'details.customer_message')).startsWith(
+              'Para crear tu cuenta de administrador necesito tu nombre y apellido',
+            ),
+          r.ok ? null : pick(r.error, 'details.customer_message'),
         );
         const calls = await t.ledger((e) => e.route === 'POST /v1/charges' && e.keys.quoteId === p.quoteId);
         t.check(`${role}: no provider call`, calls.length === 0, calls.length);
