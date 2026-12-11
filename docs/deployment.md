@@ -229,6 +229,9 @@ The purge also applies `RETENTION_DAYS` to `conversation_insights` and `unanswer
 - `pnpm rc:sla-check` (`node dist/cli/rc-sla-check.js`): optional external trigger of the reseller provider sweep and
   SLA check; the server already runs it every 5 minutes while the gate is on. It needs Postgres,
   `OT_RC_ENABLED=true` and the full deployment environment (it sends finance alerts and customer notices).
+- `pnpm rc:workspace-setup` (`node dist/cli/rc-workspace-setup.js`) every 15 minutes (`*/15 * * * *`) when
+  `OT_RC_ADMIN_SETUP_ENABLED=true`: Google Workspace admin-setup retries, account-created notices and the DNS watch
+  (reminders, 7-day escalation). Same environment as `rc:sla-check` ([workspace-admin-setup.md](workspace-admin-setup.md)).
 - `pnpm board renewal-reminders` daily, if renewal reminders are used ([customer-accounts.md](customer-accounts.md)).
 - The invoicing worker runs in-process (`INVOICE_WORKER_INTERVAL_SECONDS`); `pnpm board invoice-run` forces one
   pass ([siat-invoicing.md](siat-invoicing.md)).

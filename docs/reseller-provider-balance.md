@@ -65,6 +65,9 @@ is held for humans (`rc_currency_mismatch`).
 
 ## 1. Flow
 
+After a new Workspace order is placed, the admin account is created at the reseller provider by code when
+`OT_RC_ADMIN_SETUP_ENABLED=true`: see [workspace-admin-setup.md](workspace-admin-setup.md).
+
 ```text
 create_quote (workspace)
   │ cost = cost table (BOB) or the quote amount in BOB → required = cost × (1 + margin)

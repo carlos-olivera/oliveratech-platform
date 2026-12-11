@@ -235,6 +235,10 @@ stateDiagram-v2
   `active`, `failed`, `awaiting_balance` (failed y awaiting_balance solo son alcanzables después de un pago
   verificado). Si un pedido está pagado lo calcula `isOrderPaid` (estado pagado o posterior, o su cobro marcado
   como pagado por un webhook verificado — cubre pedidos retenidos en `awaiting_human` después del pago).
+- Los pedidos de Google Workspace (con `OT_RC_ADMIN_SETUP_ENABLED`) tienen además un estado de configuración
+  propio (`workspace_setups`): `admin_pending → admin_created → awaiting_domain_verification → active`, y
+  `failed`. El pedido sigue `active`; lo que ve el cliente dice «en configuración» hasta que existe la cuenta de
+  administrador ([docs/workspace-admin-setup.es.md](docs/workspace-admin-setup.es.md)).
 - `charge.paid` se acepta solo con `status` = `paid` | `paid_late`. CUALQUIER pago verificado recibido en o
   después del `validUntil` de la cotización (con o sin indicador de tardío, con el pedido `expired` o todavía en
   `charge_issued`) se registra y se retiene de inmediato (`paid → awaiting_human`, motivo

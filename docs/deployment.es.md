@@ -236,6 +236,9 @@ La purga también aplica `RETENTION_DAYS` a `conversation_insights` y `unanswere
   de SLA del proveedor reseller; el servidor ya lo ejecuta cada 5 minutos mientras el control está activo. Necesita
   Postgres, `OT_RC_ENABLED=true` y el entorno completo del despliegue (envía alertas de finanzas y avisos a
   clientes).
+- `pnpm rc:workspace-setup` (`node dist/cli/rc-workspace-setup.js`) cada 15 minutos (`*/15 * * * *`) con
+  `OT_RC_ADMIN_SETUP_ENABLED=true`: reintentos de la cuenta de administrador de Google Workspace, avisos de cuenta
+  creada y revisión de DNS ([workspace-admin-setup.es.md](workspace-admin-setup.es.md)).
 - `pnpm board renewal-reminders` a diario, si se usan los recordatorios de renovación
   ([customer-accounts.es.md](customer-accounts.es.md)).
 - El worker de facturación se ejecuta en el mismo proceso (`INVOICE_WORKER_INTERVAL_SECONDS`);

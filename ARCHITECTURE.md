@@ -227,6 +227,10 @@ stateDiagram-v2
   `failed`, `awaiting_balance` (failed and awaiting_balance are only reachable after a verified payment). Whether an order is paid is computed by
   `isOrderPaid` (paid-or-later state, or its charge marked paid by a verified webhook — covers orders
   held in `awaiting_human` after payment).
+- Google Workspace orders (with `OT_RC_ADMIN_SETUP_ENABLED`) also carry a separate setup status
+  (`workspace_setups`): `admin_pending → admin_created → awaiting_domain_verification → active`, plus `failed`.
+  The order stays `active`; customer-facing output says «en configuración» until the admin account exists
+  ([docs/workspace-admin-setup.md](docs/workspace-admin-setup.md)).
 - `charge.paid` is accepted only with `status` = `paid` | `paid_late`. ANY verified payment received at or
   after the quote's `validUntil` (late flag or not, order `expired` or still `charge_issued`) is recorded
   and immediately held (`paid → awaiting_human`, reason `late_payment_on_expired_quote` or
