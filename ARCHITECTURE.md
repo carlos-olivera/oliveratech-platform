@@ -58,7 +58,7 @@ src/
                    order_notices outbox)
   adapters/        postgres/ (pg + pgvector), memory/, payments/fake-provider.ts,
                    payments/kaia-pay/{rest-provider,webhook-verifier}.ts, embeddings/, file price table,
-                   recording channel gateway, whatsapp/{graph-client,webhook,fake-client}.ts,
+                   whatsapp/{graph-client,webhook,fake-client}.ts,
                    analytics/ (no-op and PostHog sinks), elevenlabs/{webhook,account}.ts,
                    email/ (Resend sender, Resend Inbound client, Svix webhook verifier, fakes), storage/
                    (not configured + memory), postgres/fiscal-documents.ts, invoicing/ (not-configured, e-mail
@@ -84,8 +84,9 @@ src/
   observability/   JSON logger with mandatory redaction
   app.ts           composition root (wires adapters to ports from config)
   main.ts          HTTP entry point
-migrations/        append-only SQL, 001_init … 009_rc_limits (WhatsApp, analytics, handoff/voice, customer
-                   accounts, billing identity, SIAT invoicing, reseller provider balance gate, reseller provider caps/FX), checksums.json
+migrations/        append-only SQL, 001_init … 011_order_contacts (WhatsApp, analytics, handoff/voice, customer
+                   accounts, billing identity, SIAT invoicing, reseller provider balance gate, reseller provider caps/FX,
+                   order notices, purchase contacts), checksums.json
 ```
 
 Dependencies point inwards: `domain` imports nothing outside itself; `application` depends on `domain`
@@ -141,6 +142,7 @@ sequenceDiagram
   end
   AG->>Q: accept_quote_terms(order, quote, exact policy refs)
   AG->>Q: set_billing_details(order, NIT/CI + razón social, or "sin factura") — required before the QR
+  AG->>Q: set_contact_details(order, contact e-mail / mobile, read back) — required before the QR
   AG->>CH: issue_charge(quote_id)
   CH->>KP: GET /v1/limits (short cache) — unreadable ⇒ refuse (fail closed)
   alt over per-charge or window limit
@@ -165,21 +167,24 @@ sequenceDiagram
 
 Key properties, all enforced in code:
 
-| Step            | Rule                                                                                                                                | Where                                              |
-| --------------- | ----------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------- |
-| Eligibility     | Checked by code before any quote exists; plugin facts schema is strict                                                              | `QuoteService.createQuote`, plugins                |
-| Price           | Only from the active price table; FX is fixed-point (micros), buffer in basis points, rounding up                                   | `domain/pricing/price-table.ts`, `domain/money.ts` |
-| Caps            | `CAP_MAX_QUANTITY` / `CAP_MAX_AMOUNT_MINOR` ⇒ `awaiting_human` + `cap_review` task                                                  | `QuoteService`                                     |
-| Disclosure      | Required policies (`KB_REQUIRED_POLICY_KEYS` + plugin `requiredPolicyKeys`) attached to the quote; missing ⇒ `policy_not_available` | `KbService.requiredPolicyRefs`                     |
-| Acceptance      | Agent must echo exactly the quote's `policies_to_disclose` (doc id, version, content hash)                                          | `QuoteService.acceptTerms`                         |
-| Limits          | Provider limits read before each charge (cache `PROVIDER_LIMITS_CACHE_SECONDS`); unreadable ⇒ no charge                             | `ChargeService.issueCharge`                        |
-| Idempotency     | `Idempotency-Key = "oat-q-" + sha256("charge:" + quoteId)[0..40]`; one charge per quote (DB unique)                                 | `chargeIdempotencyKey`                             |
-| Provider answer | `amount`, `amountCents` and `currency` must equal the quote; otherwise `rejected_mismatch` + escalation                             | `ChargeService.createAtProvider`                   |
-| Paid            | Only `PaymentEventService` (verified `charge.paid`) can transition to `paid`                                                        | `payment-event-service.ts`                         |
-| Ledger          | `payment_received` with the GROSS amount only; commission/net only from settlements                                                 | same                                               |
-| Billing         | `issue_charge` refuses until NIT/CI + razón social or the explicit "sin factura" choice is recorded (then no invoice)               | `assertBillingReady`                               |
-| Invoice         | Verified payment → `invoice_jobs` row in the same transaction → SIAT invoice issued by the worker (or `invoice_due` task when off)  | `PaymentEventService`, `InvoiceIssuanceService`    |
-| Provisioning    | Requires `paid` AND double-confirmed data; idempotency key `prov-<orderId>`; failures never auto-retried                            | `FulfillmentService`                               |
+| Step            | Rule                                                                                                                                                                              | Where                                              |
+| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------- |
+| Eligibility     | Checked by code before any quote exists; plugin facts schema is strict                                                                                                            | `QuoteService.createQuote`, plugins                |
+| Price           | Only from the active price table; FX is fixed-point (micros), buffer in basis points, rounding up                                                                                 | `domain/pricing/price-table.ts`, `domain/money.ts` |
+| Caps            | `CAP_MAX_QUANTITY` / `CAP_MAX_AMOUNT_MINOR` ⇒ `awaiting_human` + `cap_review` task                                                                                                | `QuoteService`                                     |
+| Disclosure      | Required policies (`KB_REQUIRED_POLICY_KEYS` + plugin `requiredPolicyKeys`) attached to the quote; missing ⇒ `policy_not_available`                                               | `KbService.requiredPolicyRefs`                     |
+| Acceptance      | Agent must echo exactly the quote's `policies_to_disclose` (doc id, version, content hash)                                                                                        | `QuoteService.acceptTerms`                         |
+| Limits          | Provider limits read before each charge (cache `PROVIDER_LIMITS_CACHE_SECONDS`); unreadable ⇒ no charge                                                                           | `ChargeService.issueCharge`                        |
+| Idempotency     | `Idempotency-Key = "oat-q-" + sha256("charge:" + quoteId)[0..40]`; one charge per quote (DB unique)                                                                               | `chargeIdempotencyKey`                             |
+| Provider answer | `amount`, `amountCents` and `currency` must equal the quote; otherwise `rejected_mismatch` + escalation                                                                           | `ChargeService.createAtProvider`                   |
+| Paid            | Only `PaymentEventService` (verified `charge.paid`) can transition to `paid`                                                                                                      | `payment-event-service.ts`                         |
+| Ledger          | `payment_received` with the GROSS amount only; commission/net only from settlements                                                                                               | same                                               |
+| Extra payment   | A real extra payment (already-paid charge/order, cancelled order) → `extra_payment_received` (refund due) + `refund_request` case                                                 | same                                               |
+| Transfers       | A domain with Google Workspace at another provider → `transfer_not_available`; `create_quote` refuses, nothing created                                                            | `QuoteService.createQuote`                         |
+| Billing         | `issue_charge` refuses until NIT/CI + razón social or the explicit "sin factura" choice is recorded (then no invoice)                                                             | `assertBillingReady`                               |
+| Contact         | `issue_charge` refuses until the contact is recorded (web: e-mail; WhatsApp: the confirmed number + e-mail while `OT_WA_REQUIRE_CONTACT_EMAIL=true`) — `datos_contacto_faltantes` | `assertContactReady`                               |
+| Invoice         | Verified payment → `invoice_jobs` row in the same transaction → SIAT invoice issued by the worker (or `invoice_due` task when off)                                                | `PaymentEventService`, `InvoiceIssuanceService`    |
+| Provisioning    | Requires `paid` AND double-confirmed data; idempotency key `prov-<orderId>`; failures never auto-retried                                                                          | `FulfillmentService`                               |
 
 Status polls (`get_order_status` with `poll_provider=true`) are informational only and never transition
 an order.
@@ -283,6 +288,12 @@ to the single configured provider address (`INVOICE_PROVIDER_EMAIL`), with a fix
 
 On board approval the `never` rules are re-evaluated against current state and cannot be overridden.
 
+Delivery: WhatsApp goes through `WhatsAppOutbound`. The web chat/voice has no outbound push, so an order notice
+(transactional template tied to an order) for a channel without an outbound adapter is e-mailed to the order's
+confirmed contact e-mail (`order_contacts`) and counted `sent` only when the e-mail provider accepted it; otherwise it
+is `failed` (`no_contact_email`, `email_not_configured`, provider code). Any other message on such a channel fails
+with `channel_not_supported`: a log line is never a delivery.
+
 ## 7. Knowledge base
 
 - **Structured policy registry.** Documents (`policy`, `faq`, `script`, `product_sheet`,
@@ -333,8 +344,11 @@ are registered in `src/app.ts`. Details: [docs/products.md](docs/products.md).
 - Each entry stores `prev_hash` and `entry_hash = sha256(canonical(prevHash, seq, at, kind, orderId,
 amountMinor, currency, refs, reversesEntryId, memo, createdBy))`; appends are serialized with an advisory
   lock so `seq` and the chain are linear.
-- Unique indexes allow one `payment_received` per provider charge, one `settlement_reported` per
-  dispersion, one reversal per entry.
+- Kinds: `payment_received`, `extra_payment_received` (a verified real extra payment, `refs.refundDue=true`; received
+  money in the settlement reconciliation, never order revenue, no invoice; refunded by a person), `settlement_reported`,
+  `reversal`.
+- Unique indexes allow one `payment_received` per provider charge, one `extra_payment_received` per (provider, charge,
+  payment reference), one `settlement_reported` per dispersion, one reversal per entry.
 - Corrections are new `reversal` entries (negated amount, `reverses_entry_id`) written only by
   `pnpm board ledger-reverse`.
 - Entries hold provider references and amounts, never PII.

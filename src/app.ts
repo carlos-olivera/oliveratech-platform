@@ -1,6 +1,5 @@
 import { fileURLToPath } from 'node:url';
 import type pg from 'pg';
-import { RecordingChannelGateway } from './adapters/channels.js';
 import { HashingEmbedder, OpenAICompatibleEmbedder } from './adapters/embeddings/index.js';
 import { FilePriceTable } from './adapters/file-price-table.js';
 import { createMemoryRepos, memoryTx } from './adapters/memory/index.js';
@@ -450,7 +449,6 @@ export async function buildApp(config: Config, opts: { logger?: Logger } = {}): 
     products,
     prices,
     payments,
-    channels: new RecordingChannelGateway(logger),
     kb,
     rules: {
       quoteValidityHours: config.QUOTE_VALIDITY_HOURS,
@@ -459,6 +457,7 @@ export async function buildApp(config: Config, opts: { logger?: Logger } = {}): 
       providerLimitsCacheSeconds: config.PROVIDER_LIMITS_CACHE_SECONDS,
       retentionDays: config.RETENTION_DAYS,
       defaultLocale: config.DEFAULT_LOCALE,
+      waRequireContactEmail: config.OT_WA_REQUIRE_CONTACT_EMAIL,
     },
     whatsapp,
     analytics,
@@ -466,6 +465,7 @@ export async function buildApp(config: Config, opts: { logger?: Logger } = {}): 
     accounts,
     rc,
     invoicing,
+    orderLookupCodeKey: config.ORDER_LOOKUP_CODE_KEY ?? null,
   };
   const services = createServices(ctx, verifier);
   const executor = new ToolExecutor(services, new RateLimiter(config.RATE_LIMIT_PER_MINUTE, clock));

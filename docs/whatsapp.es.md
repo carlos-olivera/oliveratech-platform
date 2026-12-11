@@ -100,7 +100,22 @@ registran en los logs.
 - **Nada que venga de WhatsApp puede confirmar un pago.** Una captura de pantalla, una imagen o un texto como
   "ya pagué" se guarda solo como dato de la conversación. Los pedidos pasan a pagados solo mediante el webhook
   verificado del proveedor de pagos. Una prueba lo comprueba, y una prueba estática comprueba que el código de
-  WhatsApp nunca toca el estado de los pedidos, los cobros, los eventos de pago ni el libro mayor.
+  WhatsApp nunca toca el estado de los pedidos, los cobros, los eventos de pago ni el libro mayor. Ante «ya
+  pagué» el agente llama `get_order_status` (un pedido de este lead) o `find_my_order` (una compra hecha en la web o
+  desde otro número: referencia del pedido + dominio, dominio + correo de contacto, o un código de un solo uso
+  enviado por correo con `send_order_lookup_code`) y dice su `customer_message` palabra por palabra; nunca escala por
+  su cuenta.
+- **Datos de contacto antes del QR.** Después de la elección de factura el agente confirma el número de WhatsApp
+  como celular de contacto (`set_contact_details` con `use_whatsapp_number=true`; el agente nunca escribe el número)
+  y, mientras `OT_WA_REQUIRE_CONTACT_EMAIL=true` (por defecto), también pide un correo de contacto que el cliente ya
+  use (nunca uno del dominio que está comprando): «Te enviaremos por correo la confirmación del pago y de tu
+  licencia. ¿Usamos este número de WhatsApp como celular de contacto? Y pásame tu correo, por favor.» Con el
+  indicador apagado: «¿Usamos este número de WhatsApp como celular de contacto? Si quieres, también puedes dejarme
+  un correo.» Los datos se leen de vuelta («Anoto: correo {correo}[, celular {celular}]. ¿Es correcto?») y se
+  registran con `customer_confirmed=true`; hasta entonces `issue_charge` se niega con `datos_contacto_faltantes` (su
+  `details.customer_message` es el texto del canal; nunca se escala). Los textos al cliente nunca prometen un aviso
+  por WhatsApp: la confirmación del pago y de la licencia va por correo mientras la plantilla de licencia activa no
+  esté aprobada.
 
 ## 4. Envío
 
@@ -155,7 +170,8 @@ example.bo (2 usuarios) ya está activo.» Controles, todos con falla cerrada:
 - **Política de envío.** `license_active` es una plantilla del sistema: `never` salvo que el pedido esté
   `active`; `auto` en un hilo iniciado por el cliente o con consentimiento transaccional; si no, un borrador
   para el directorio, como con toda plantilla.
-- **Destinatario.** Solo un lead cuyo canal de contacto es WhatsApp; los demás reciben solo el correo.
+- **Destinatario.** El celular de contacto que el cliente confirmó para el pedido (`set_contact_details`) si lo
+  hay; si no, el número de WhatsApp del lead; un lead sin ninguno de los dos recibe solo el correo.
 - **Como máximo una vez.** El worker de avisos de pedido marca el paso de WhatsApp antes de enviar; una caída a
   mitad del envío nunca se repite. Una falla de Graph no se reintenta (outbox `failed`, como con todo mensaje).
 

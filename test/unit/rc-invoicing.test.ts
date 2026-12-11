@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { InvoicingSettings } from '../../src/application/context.js';
 import { quotePage } from '../../src/http/portal-views.js';
 import {
+  confirmContact,
   createHarness,
   type Harness,
   invoiceTrail,
@@ -58,6 +59,7 @@ async function chargedOrder(h: Harness, billing: Record<string, unknown> | null 
     accepted_policies: q.data.quote.policies_to_disclose,
   });
   if (!acc.ok) throw new Error(JSON.stringify(acc.error));
+  await confirmContact(h, orderId);
   if (billing) {
     const b = await h.call('sales', 'set_billing_details', { order_id: orderId, ...billing });
     if (!b.ok) throw new Error(JSON.stringify(b.error));
@@ -218,6 +220,7 @@ async function pendingQuote(h: Harness) {
     quote_id: quoteId,
     accepted_policies: q.data.quote.policies_to_disclose,
   });
+  await confirmContact(h, orderId);
   return { orderId, quoteId, data: q.data };
 }
 

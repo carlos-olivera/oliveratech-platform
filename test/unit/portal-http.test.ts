@@ -194,7 +194,7 @@ describe('Mi cuenta over HTTP', () => {
     ).toBe(403);
     expect((await b.post('/cuenta/ingresar', { email: 'cliente@example.com' })).res.status).toBe(403);
     await h.services.customerAuth.flush();
-    expect(h.email.sent).toHaveLength(0);
+    expect(h.email.sent.filter((m) => m.tag === 'auth_otp')).toHaveLength(0);
     // Referer from our origin is accepted when a browser omits Origin.
     const ok = await b.post(
       '/cuenta/ingresar',

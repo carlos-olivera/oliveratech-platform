@@ -35,6 +35,7 @@ import type {
 import type { OrderState } from '../domain/order/state-machine.js';
 import type {
   ContactKind,
+  ContactSource,
   Customer,
   CustomerContact,
   CustomerOrderLink,
@@ -57,6 +58,8 @@ import type {
 import type { RcAdminAuditEntry, RcAdminAuditKind, RcFxRateRow, RcLimitsRow } from '../domain/rc-limits.js';
 import type { BillingIdentity, InvoiceJob, InvoiceJobStatus, InvoiceSmokeJob } from '../domain/invoicing.js';
 import type { InboundEmail, InboundStatus } from '../domain/inbound-email.js';
+import type { OrderContact } from '../domain/order-contact.js';
+import type { OrderLookupCode } from '../domain/order-lookup-code.js';
 
 /**
  * Persistence ports. Two adapters implement them: in-memory (unit tests / dev) and Postgres.
@@ -154,6 +157,16 @@ export interface OrderRepo {
    * the payment commit) — `data_confirmed`, or `paid` with confirmed data — last updated before `before`.
    */
   listStalledForAdvance(before: Date, limit: number): Promise<string[]>;
+  /**
+   * find_my_order: the most recent order created at or after `since` whose `facts.domain` equals `domain`
+   * (already normalized, lowercase). Erased orders (redacted facts) never match.
+   */
+  findRecentByDomain(domain: string, since: Date): Promise<Order | null>;
+  /**
+   * find_my_order by the visible order reference: the most recent order created at or after `since` whose id
+   * ends with `ref` (the last 12 characters, lowercase; see customerOrderRef).
+   */
+  findRecentByRef(ref: string, since: Date): Promise<Order | null>;
 }
 
 export interface QuoteRepo {
@@ -179,6 +192,11 @@ export interface ChargeRepo {
    * still carries `expectedKey` goes back to `creating` with `nextKey`. False if another caller won.
    */
   reopenFailed(id: string, expectedKey: string, nextKey: string, at: Date): Promise<boolean>;
+  /**
+   * find_my_order: the newest charge whose QR page or image URL, with a trailing `.png` removed, equals `key`
+   * exactly (see qrLinkKey).
+   */
+  findByQrLink(key: string): Promise<Charge | null>;
 }
 
 export interface PaymentEventRepo {
@@ -201,6 +219,14 @@ export interface LedgerWriter {
 export interface LedgerReader {
   get(id: string): Promise<LedgerEntry | null>;
   findPaymentForCharge(provider: string, providerChargeId: string): Promise<LedgerEntry | null>;
+  /** The `extra_payment_received` entry of (provider, provider charge id, payment reference), if recorded. */
+  findExtraPayment(
+    provider: string,
+    providerChargeId: string,
+    paymentRef: string,
+  ): Promise<LedgerEntry | null>;
+  /** `payment_received` entries of an order (any charge), oldest first. */
+  listPaymentsForOrder(orderId: string): Promise<LedgerEntry[]>;
   findSettlement(provider: string, dispersionId: string): Promise<LedgerEntry | null>;
   findReversalOf(entryId: string): Promise<LedgerEntry | null>;
   /** Totals by kind and currency over the whole period (aggregated by the store, no row cap). */
@@ -395,6 +421,8 @@ export interface CustomerContactRepo {
   findActiveByValue(kind: ContactKind, value: string): Promise<CustomerContact[]>;
   markVerified(id: string, at: Date): Promise<void>;
   markRemoved(id: string, at: Date): Promise<void>;
+  /** Records where an existing contact came from (e.g. confirmed as the order contact). */
+  markSource(id: string, source: ContactSource): Promise<void>;
   /** Erasure: deletes every contact of the customer (removed ones too). */
   deleteForCustomer(customerId: string): Promise<void>;
 }
@@ -645,6 +673,41 @@ export interface RenewalReminderRepo {
   setOutbox(id: string, outboxId: string): Promise<void>;
   listForSubscription(subscriptionId: string): Promise<RenewalReminder[]>;
   deleteForSubscription(subscriptionId: string): Promise<void>;
+}
+
+/** Contact details of a purchase (PII): one row per order, written before the QR. */
+export interface OrderContactRepo {
+  get(orderId: string): Promise<OrderContact | null>;
+  /** Insert or replace the order's contact (callers enforce the "not after the QR" rule). */
+  upsert(c: OrderContact): Promise<void>;
+  /** Erasure: deletes the contacts of these orders. */
+  deleteForOrders(orderIds: string[]): Promise<void>;
+  /** Retention: deletes contacts last updated before `before`; returns the count. */
+  deleteUpdatedBefore(before: Date): Promise<number>;
+  /**
+   * send_order_lookup_code: the most recent order created at or after `since` whose contact e-mail equals `email`
+   * (normalized). Null when none.
+   */
+  findRecentOrderIdByEmail(email: string, since: Date): Promise<string | null>;
+}
+
+/** One-time codes of find_my_order (HMACs only). */
+export interface OrderLookupCodeRepo {
+  insert(c: OrderLookupCode): Promise<void>;
+  /** Codes of the conversation not consumed, not expired at `now` and under the attempts cap, newest first. */
+  listOpenForConversation(
+    conversationKeyHash: string,
+    now: Date,
+    maxAttempts: number,
+  ): Promise<OrderLookupCode[]>;
+  /** One wrong attempt counted on each of these codes. */
+  incrementAttempts(ids: string[]): Promise<void>;
+  /** Marks the code used; false when it was already consumed (concurrent use). */
+  consume(id: string, at: Date): Promise<boolean>;
+  /** Purge: deletes codes that expired before `before`; returns the count. */
+  deleteExpiredBefore(before: Date): Promise<number>;
+  /** Erasure: deletes the codes of these orders. */
+  deleteForOrders(orderIds: string[]): Promise<void>;
 }
 
 /**
@@ -932,6 +995,8 @@ export interface Repos {
   invoiceJobs: InvoiceJobRepo;
   inboundEmails: InboundEmailRepo;
   orderNotices: OrderNoticeRepo;
+  orderContacts: OrderContactRepo;
+  orderLookupCodes: OrderLookupCodeRepo;
 }
 
 /** Runs `fn` atomically. The Postgres adapter binds all repos to one transaction. */

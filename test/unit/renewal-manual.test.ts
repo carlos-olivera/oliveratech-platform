@@ -103,8 +103,8 @@ describe('paid renewal → held for a person (no wholesaler call)', () => {
     const h = await createHarness();
     const r = await chargedRenewal(h);
     await payQuote(h, r.quoteId);
-    const confirmations = h.channels.delivered.filter((m) =>
-      m.body.includes(`Pago confirmado para tu pedido ${r.orderId}`),
+    const confirmations = h.email.sent.filter((m) =>
+      m.text.includes(`Pago confirmado para tu pedido ${r.orderId}`),
     );
     expect(confirmations).toHaveLength(1);
   });

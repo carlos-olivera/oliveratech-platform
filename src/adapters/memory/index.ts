@@ -54,6 +54,9 @@ import type {
   WhatsAppUsageMonth,
 } from '../../domain/model.js';
 import type { OrderState } from '../../domain/order/state-machine.js';
+import { qrLinkKey } from '../../domain/order/customer-status.js';
+import type { OrderContact } from '../../domain/order-contact.js';
+import type { OrderLookupCode } from '../../domain/order-lookup-code.js';
 import type {
   RcLedgerEntry,
   RcLedgerKind,
@@ -113,6 +116,18 @@ export class MemoryLedger {
       throw new DomainError('conflict', 'Payment already recorded for charge');
     }
     if (
+      e.kind === 'extra_payment_received' &&
+      this.entries.some(
+        (x) =>
+          x.kind === 'extra_payment_received' &&
+          x.refs.paymentProvider === provider &&
+          x.refs.chargeId === e.refs.chargeId &&
+          x.refs.paymentRef === e.refs.paymentRef,
+      )
+    ) {
+      throw new DomainError('conflict', 'Extra payment already recorded');
+    }
+    if (
       e.kind === 'settlement_reported' &&
       this.entries.some(
         (x) =>
@@ -148,6 +163,19 @@ export class MemoryLedger {
         x.kind === 'payment_received' && x.refs.paymentProvider === provider && x.refs.chargeId === chargeId,
     );
     return e ? clone(e) : null;
+  }
+  async findExtraPayment(provider: string, chargeId: string, paymentRef: string) {
+    const e = this.entries.find(
+      (x) =>
+        x.kind === 'extra_payment_received' &&
+        x.refs.paymentProvider === provider &&
+        x.refs.chargeId === chargeId &&
+        x.refs.paymentRef === paymentRef,
+    );
+    return e ? clone(e) : null;
+  }
+  async listPaymentsForOrder(orderId: string) {
+    return this.entries.filter((x) => x.kind === 'payment_received' && x.orderId === orderId).map(clone);
   }
   async findSettlement(provider: string, dispersionId: string) {
     const e = this.entries.find(
@@ -196,7 +224,7 @@ export class MemoryLedger {
     for (const e of this.entries) {
       if (e.refs.paymentProvider !== provider || e.currency !== currency) continue;
       if (reversed.has(e.id)) continue;
-      if (e.kind === 'payment_received') {
+      if (e.kind === 'payment_received' || e.kind === 'extra_payment_received') {
         t.paymentsGrossMinor += e.amountMinor;
         t.paymentsCount += 1;
       } else if (e.kind === 'settlement_reported') {
@@ -336,6 +364,8 @@ export function createMemoryRepos(): MemoryRepos {
   const smokeJobs = new Table<InvoiceSmokeJob>();
   const inbound = new Table<InboundEmail>();
   const notices = new Table<OrderNotice>();
+  const orderContacts = new Table<OrderContact>();
+  const lookupCodes = new Table<OrderLookupCode>();
   const webhookDeliveries = new Map<string, Date>();
   const conflict = (what: string) => new DomainError('conflict', `Duplicate record (${what})`);
   /** Same as the Postgres CHECK: a reply matches a real job or a smoke job, never both. */
@@ -428,6 +458,8 @@ export function createMemoryRepos(): MemoryRepos {
       invoiceSmokeJobs: smokeJobs.all(),
       inboundEmails: inbound.all(),
       orderNotices: notices.all(),
+      orderContacts: orderContacts.all(),
+      orderLookupCodes: lookupCodes.all(),
     }),
     leads: {
       insert: async (l) => leads.put(l.id, l),
@@ -516,6 +548,23 @@ export function createMemoryRepos(): MemoryRepos {
           .sort((a, b) => a.updatedAt.getTime() - b.updatedAt.getTime() || a.id.localeCompare(b.id))
           .slice(0, limit)
           .map((o) => o.id),
+      findRecentByDomain: async (domain, since) =>
+        orders
+          .all()
+          .filter(
+            (o) =>
+              typeof o.facts.domain === 'string' &&
+              o.facts.domain.toLowerCase() === domain &&
+              o.createdAt.getTime() >= since.getTime(),
+          )
+          .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime() || b.id.localeCompare(a.id))[0] ??
+        null,
+      findRecentByRef: async (ref, since) =>
+        orders
+          .all()
+          .filter((o) => o.id.slice(-12).toLowerCase() === ref && o.createdAt.getTime() >= since.getTime())
+          .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime() || b.id.localeCompare(a.id))[0] ??
+        null,
       transition: async (
         id: string,
         from: OrderState,
@@ -572,6 +621,14 @@ export function createMemoryRepos(): MemoryRepos {
         charges.patch(id, { status: 'creating', idempotencyKey: nextKey, updatedAt: at });
         return true;
       },
+      findByQrLink: async (key) =>
+        charges
+          .all()
+          .filter((c) =>
+            [c.qr?.pageUrl, c.qr?.imageUrl].some((u) => typeof u === 'string' && qrLinkKey(u) === key),
+          )
+          .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime() || b.id.localeCompare(a.id))[0] ??
+        null,
     },
     paymentEvents: {
       insertIfNew: async (e) => {
@@ -1100,6 +1157,7 @@ export function createMemoryRepos(): MemoryRepos {
           .sort(byCreated),
       markVerified: async (id, at) => contacts.patch(id, { verifiedAt: at }),
       markRemoved: async (id, at) => contacts.patch(id, { removedAt: at }),
+      markSource: async (id, source) => contacts.patch(id, { source }),
       deleteForCustomer: async (customerId) => contacts.deleteWhere((c) => c.customerId === customerId),
     },
     subscriptions: {
@@ -1513,6 +1571,56 @@ export function createMemoryRepos(): MemoryRepos {
       setOutbox: async (id, outboxId) => reminders.patch(id, { outboxId }),
       listForSubscription: async (id) => reminders.all().filter((r) => r.subscriptionId === id),
       deleteForSubscription: async (id) => reminders.deleteWhere((r) => r.subscriptionId === id),
+    },
+    orderContacts: {
+      get: async (orderId) => orderContacts.get(orderId),
+      upsert: async (c) => orderContacts.put(c.orderId, c),
+      deleteForOrders: async (ids) => orderContacts.deleteWhere((c) => ids.includes(c.orderId)),
+      deleteUpdatedBefore: async (before) => {
+        const n = orderContacts.all().filter((c) => c.updatedAt.getTime() < before.getTime()).length;
+        orderContacts.deleteWhere((c) => c.updatedAt.getTime() < before.getTime());
+        return n;
+      },
+      findRecentOrderIdByEmail: async (email, since) =>
+        orderContacts
+          .all()
+          .filter((c) => c.email === email)
+          .map((c) => orders.get(c.orderId))
+          .filter((o): o is Order => !!o && o.createdAt.getTime() >= since.getTime())
+          .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime() || b.id.localeCompare(a.id))[0]?.id ??
+        null,
+    },
+    orderLookupCodes: {
+      insert: async (c) => lookupCodes.put(c.id, c),
+      listOpenForConversation: async (conv, now, maxAttempts) =>
+        lookupCodes
+          .all()
+          .filter(
+            (c) =>
+              c.conversationKeyHash === conv &&
+              c.consumedAt === null &&
+              c.expiresAt.getTime() > now.getTime() &&
+              c.attempts < maxAttempts,
+          )
+          .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime() || b.id.localeCompare(a.id)),
+      incrementAttempts: async (ids) => {
+        for (const id of ids) {
+          const c = lookupCodes.get(id);
+          if (c) lookupCodes.patch(id, { attempts: c.attempts + 1 });
+        }
+      },
+      consume: async (id, at) => {
+        const c = lookupCodes.get(id);
+        if (!c || c.consumedAt) return false;
+        lookupCodes.patch(id, { consumedAt: at });
+        return true;
+      },
+      deleteExpiredBefore: async (before) => {
+        const n = lookupCodes.all().filter((c) => c.expiresAt.getTime() < before.getTime()).length;
+        lookupCodes.deleteWhere((c) => c.expiresAt.getTime() < before.getTime());
+        return n;
+      },
+      deleteForOrders: async (ids) => lookupCodes.deleteWhere((c) => ids.includes(c.orderId)),
     },
     orderNotices: {
       insertIfNew: async (n) => {

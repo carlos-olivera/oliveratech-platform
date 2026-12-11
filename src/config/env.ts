@@ -300,6 +300,9 @@ const schema = z
 
     // WhatsApp Cloud API (Meta, direct). Disabled by default; when enabled every secret is required.
     WHATSAPP_ENABLED: bool.default(false),
+    // WhatsApp purchases also need a confirmed contact e-mail before the QR (the payment/licence confirmation
+    // goes by e-mail while the licence-active WhatsApp template is not approved). Default true.
+    OT_WA_REQUIRE_CONTACT_EMAIL: bool.default(true),
     WHATSAPP_WEBHOOK_PATH: z
       .string()
       .regex(/^\/[a-z0-9/_-]+$/)
@@ -418,6 +421,11 @@ const schema = z
     ),
     /** HMAC key for OTP codes, e-mail/IP pseudonyms, CSRF tokens and the Google state cookie. */
     AUTH_CODE_PEPPER: unsetIfEmpty(z.string().min(32, 'must be at least 32 characters').max(512).optional()),
+    // HMAC key of find_my_order one-time codes (send_order_lookup_code). Optional: unset → derived from
+    // AUTH_CODE_PEPPER; neither set → the code recovery is disabled (the agent asks for the domain instead).
+    ORDER_LOOKUP_CODE_KEY: unsetIfEmpty(
+      z.string().min(32, 'must be at least 32 characters').max(512).optional(),
+    ),
     /** OTP e-mails are sent directly (no board approval). false = e-mail sign-in disabled. */
     AUTH_OTP_DIRECT_SEND: bool.default(true),
     AUTH_OTP_TTL_MINUTES: int(10, 2, 30),

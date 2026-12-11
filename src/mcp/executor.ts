@@ -2,8 +2,29 @@ import { isDomainError } from '../domain/errors.js';
 import type { AgentIdentity, AuditRecord } from '../domain/model.js';
 import type { Services } from '../application/services.js';
 import type { RateLimiter } from './rate-limit.js';
-import { isToolAllowed } from './roles.js';
-import { TOOLS_BY_NAME } from './tools.js';
+import { isCustomerFacingRole, isToolAllowed } from './roles.js';
+import { TOOLS_BY_NAME, type ToolDefinition } from './tools.js';
+
+/** invalid_input in a customer conversation: the agent fixes its own call, the customer never hears about it. */
+export const INVALID_INPUT_NEXT_STEP =
+  'Fix the arguments yourself from what the customer already said and call the tool again. Never tell the customer ' +
+  'about ids, formats, validation or system errors. Do not open a case or escalate because of this.';
+
+/**
+ * LLM clients often send `null` for an argument they do not have (e.g. thread_id: null). A top-level key whose
+ * value is null is dropped when the key is optional in the tool schema, so null means "absent"; nulls on required
+ * keys still fail validation.
+ */
+export function dropNullOptionals(schema: ToolDefinition['input'], args: unknown): unknown {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return args;
+  const shape = schema.shape as Record<string, { safeParse(v: unknown): { success: boolean } }>;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(args)) {
+    if (v === null && shape[k]?.safeParse(undefined).success) continue;
+    out[k] = v;
+  }
+  return out;
+}
 
 export type ToolResult =
   | { ok: true; data: unknown }
@@ -58,19 +79,20 @@ export class ToolExecutor {
       await audit('rate_limited', 'rate_limited');
       return { ok: false, error: { code: 'rate_limited', message: 'Too many requests; slow down' } };
     }
-    const parsed = tool.input.safeParse(rawArgs ?? {});
+    const parsed = tool.input.safeParse(dropNullOptionals(tool.input, rawArgs ?? {}));
     if (!parsed.success) {
       await audit('invalid', 'invalid_input');
+      const issues = parsed.error.issues
+        .slice(0, 10)
+        .map((i) => `${i.path.join('.') || '(root)'}: ${i.message}`);
       return {
         ok: false,
         error: {
           code: 'invalid_input',
           message: 'Invalid arguments',
-          details: {
-            issues: parsed.error.issues
-              .slice(0, 10)
-              .map((i) => `${i.path.join('.') || '(root)'}: ${i.message}`),
-          },
+          details: isCustomerFacingRole(identity.role)
+            ? { issues, customer_message: null, next_step: INVALID_INPUT_NEXT_STEP }
+            : { issues },
         },
       };
     }

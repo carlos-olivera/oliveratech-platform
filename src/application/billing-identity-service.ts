@@ -175,8 +175,10 @@ export class BillingIdentityService {
         status: 'saved_sin_factura' as const,
         billing: presentBilling(b),
         next_step:
-          'Registrado "sin factura": el cliente no dio NIT ni razón social, así que no se emitirá factura para este pedido. ' +
-          'Continúa con issue_charge. Si el cliente luego quiere factura antes del QR, registra NIT/CI y razón social con set_billing_details.',
+          'Registrado: la factura queda en blanco. No vuelvas a mencionar la factura; si lo confirmas, di solo ' +
+          '«Perfecto, la factura queda en blanco.» Nunca digas «sin factura». Continúa con los datos de contacto ' +
+          '(set_contact_details, si faltan) y luego issue_charge. Si el cliente luego da NIT/CI y razón social antes ' +
+          'del QR, regístralos con set_billing_details.',
       };
     }
     if (nitVerification === 'invalid') {
@@ -192,7 +194,8 @@ export class BillingIdentityService {
       status: 'saved' as const,
       billing: presentBilling(b),
       next_step:
-        'Datos de facturación guardados. Continúa con issue_charge. La factura (PDF) se envía por correo después de confirmado el pago.',
+        'Datos de facturación guardados. Continúa con los datos de contacto (set_contact_details, si faltan) y luego ' +
+        'issue_charge. La factura (PDF) se envía por correo después de confirmado el pago.',
     };
   }
 

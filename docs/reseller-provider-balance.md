@@ -142,8 +142,9 @@ activación". Provisioning data can still be confirmed while waiting.
   (`blocked: data_not_confirmed`) without stopping the queue; it stops (strict FIFO) at the first order that
   does not fit the balance or the day budget.
 - **Release CLI requires the board credential**; `rc:sla-check` and `rc:reconcile` need no board credential, only the deployment environment (Postgres, `OT_RC_ENABLED=true`).
-- **Customer e-mail on file**: the customer's account e-mail contacts (verified first, e.g. the admin e-mail
-  confirmed in writing), else the confirmed admin e-mail, else the lead's e-mail handle.
+- **Customer e-mail on file**: the purchase contact e-mail (`set_contact_details`, before the QR), else the
+  customer's account e-mail contacts (verified first), else the lead's e-mail handle; an address on the order's new
+  domain (e.g. the confirmed admin e-mail) only as a last resort.
 - **"Mi cuenta" renewals**: the quote page shows the exact notice above the acceptance checkbox ("… y el plazo
   de activación"); submitting it records the notice acceptance (audit event `activation_notice_accepted`).
 - **SLA refund task**: new board-task kind `refund_option` (reason `rc_activation_sla_breached`).

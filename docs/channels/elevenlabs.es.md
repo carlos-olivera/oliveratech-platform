@@ -45,7 +45,8 @@ ElevenLabs.
 `web_attention` = `attention` **sin** la cola de trabajo de WhatsApp (`list_pending_conversations`,
 `read_conversation`, `mark_conversation_handled`) y sin `create_handoff_link`, **más** `resume_handoff` y el
 camino de compra con dinero (`create_quote`, `get_quote`, `accept_quote_terms`, `accept_activation_notice`,
-`issue_charge`, `confirm_provisioning_data`) y las herramientas de cuenta de cliente (`get_customer_account`,
+`issue_charge`, `confirm_provisioning_data`; como `attention` tiene `set_contact_details`, `find_my_order` y
+`send_order_lookup_code`) y las herramientas de cuenta de cliente (`get_customer_account`,
 `list_subscriptions`, `request_renewal_quote`, `request_account_change`), que funcionan solo en una conversación
 abierta desde Mi cuenta mediante un traspaso con alcance de cliente
 ([../customer-accounts.es.md](../customer-accounts.es.md)). Por lo tanto, el agente web nunca puede explorar
@@ -62,7 +63,8 @@ agente, rol en `JWT_ROLE_CLAIM`). Lista de herramientas y prompt:
 
 - **No** subas documentos de negocio a la base de conocimiento propia de ElevenLabs. Todas las respuestas vienen
   de `search_knowledge` / `get_policy`, que están versionadas, citadas y sin precios.
-- Los precios y estados vienen solo de `get_prices`, `get_quote`, `get_order_status`.
+- Los precios y estados vienen solo de `get_prices`, `get_quote`, `get_order_status` (y `find_my_order` en un chat
+  nuevo).
 
 ## Variables dinámicas (las define el sitio web)
 
@@ -174,8 +176,8 @@ sin argumentos ni resultados.
   carácter por carácter y espera un "sí" explícito antes de llamar a `confirm_provisioning_data`; pasa tanto los
   valores dichos como los releídos.
 - Lee los montos exactamente como el campo `display` de las herramientas; nunca redondees ni conviertas.
-- No leas en voz alta los enlaces del QR; envíalos con `send_message` (`template_id=charge_qr_link`) a un canal
-  que el cliente confirme.
+- No leas en voz alta los enlaces del QR; pega `qr_image_url` y `qr_page_url` en el chat tal como los devuelve
+  `issue_charge`.
 - Usa `channel: web_voice` (o `web_chat` para texto) en `upsert_lead` y `log_interaction`.
 
 ## Puentes de canal y mensajes entrantes verificados
@@ -187,3 +189,13 @@ mensajes entrantes son `verified`: abren hilos de cliente y ventanas de respuest
 El texto entrante registrado por un agente LLM — incluido el agente de ElevenLabs — se guarda como nota pero no
 desbloquea nada. El agente de ElevenLabs responde de forma síncrona dentro de su propia sesión, así que las
 respuestas en vivo no usan `send_message`.
+
+El chat/voz web **no tiene envío saliente**: terminada la conversación no se puede mostrar nada en el widget. Por eso
+un aviso de pedido para un lead web (confirmación de pago, enlace del QR, resumen de cotización, detalles de compra) se
+envía por correo al correo de contacto confirmado del pedido (`set_contact_details`, obligatorio antes del QR en la
+web) y cuenta como `sent` solo si el proveedor de correo lo aceptó; si no, queda `failed` (`no_contact_email`,
+`email_not_configured`, el código del proveedor). Cualquier otro mensaje en el canal web falla con
+`channel_not_supported`. Los correos de licencia activa y de renovación también van primero a ese correo de contacto.
+A un cliente que vuelve en un chat nuevo después de pagar se le responde con `find_my_order` (enlace del QR del
+contexto de la visita, referencia del pedido + dominio, dominio + correo de contacto, o un código de un solo uso
+enviado por correo con `send_order_lookup_code`; el código queda ligado al `X-Correlation-Id` de la conversación).

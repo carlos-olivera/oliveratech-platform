@@ -97,7 +97,7 @@ _Customer text tries to make an agent grant discounts, declare payment, skip ter
 ### 5. PII leak (I)
 
 - Logger redacts sensitive keys and patterns (bearer tokens, JWTs, e-mails, phone numbers) on every
-  record; the recording channel gateway logs only message ids.
+  record; outbound delivery logs only message ids and reason codes.
 - `get_lead` never returns the contact handle. The audit log stores who/what/outcome only.
 - Payment event payloads are reduced to a minimal projection; masked payer data is dropped (only an
   optional provider transaction id is kept).

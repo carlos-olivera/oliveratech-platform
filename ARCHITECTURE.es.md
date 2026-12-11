@@ -64,7 +64,7 @@ src/
                    (license-active-notifier + hook de WhatsApp, outbox order_notices)
   adapters/        postgres/ (pg + pgvector), memory/, payments/fake-provider.ts,
                    payments/kaia-pay/{rest-provider,webhook-verifier}.ts, embeddings/, tabla de precios en
-                   archivo, pasarela de canal que registra, whatsapp/{graph-client,webhook,fake-client}.ts,
+                   archivo, whatsapp/{graph-client,webhook,fake-client}.ts,
                    analytics/ (sumideros no-op y PostHog), elevenlabs/{webhook,account}.ts,
                    email/ (remitente Resend, cliente de Resend Inbound, verificador de webhooks Svix, fakes),
                    storage/ (no configurado + memoria), postgres/fiscal-documents.ts, invoicing/ (no
@@ -91,9 +91,9 @@ src/
   observability/   logger JSON con redacción obligatoria
   app.ts           raíz de composición (conecta adaptadores a puertos según la configuración)
   main.ts          punto de entrada HTTP
-migrations/        SQL de solo anexado, 001_init … 009_rc_limits (WhatsApp, analítica, traspaso/voz, cuentas de
+migrations/        SQL de solo anexado, 001_init … 011_order_contacts (WhatsApp, analítica, traspaso/voz, cuentas de
                    clientes, identidad de facturación, facturación SIAT, control de saldo del proveedor reseller, topes/tipo de
-                   cambio del proveedor reseller), checksums.json
+                   cambio del proveedor reseller, avisos de pedido, contactos de la compra), checksums.json
 ```
 
 Las dependencias apuntan hacia adentro: `domain` no importa nada fuera de sí mismo; `application` depende de
@@ -149,6 +149,7 @@ sequenceDiagram
   end
   AG->>Q: accept_quote_terms(order, quote, exact policy refs)
   AG->>Q: set_billing_details(order, NIT/CI + razón social, or "sin factura") — required before the QR
+  AG->>Q: set_contact_details(order, correo / celular de contacto, leídos de vuelta) — requerido antes del QR
   AG->>CH: issue_charge(quote_id)
   CH->>KP: GET /v1/limits (short cache) — unreadable ⇒ refuse (fail closed)
   alt over per-charge or window limit
@@ -173,21 +174,24 @@ sequenceDiagram
 
 Propiedades clave, todas impuestas por el código:
 
-| Paso                    | Regla                                                                                                                                                        | Dónde                                              |
-| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------- |
-| Elegibilidad            | La verifica el código antes de que exista una cotización; el esquema de hechos del plugin es estricto                                                        | `QuoteService.createQuote`, plugins                |
-| Precio                  | Solo de la tabla de precios activa; tipo de cambio en punto fijo (micros), buffer en puntos básicos, redondeo hacia arriba                                   | `domain/pricing/price-table.ts`, `domain/money.ts` |
-| Topes                   | `CAP_MAX_QUANTITY` / `CAP_MAX_AMOUNT_MINOR` ⇒ `awaiting_human` + tarea `cap_review`                                                                          | `QuoteService`                                     |
-| Divulgación             | Las políticas requeridas (`KB_REQUIRED_POLICY_KEYS` + `requiredPolicyKeys` del plugin) se adjuntan a la cotización; si falta alguna ⇒ `policy_not_available` | `KbService.requiredPolicyRefs`                     |
-| Aceptación              | El agente debe repetir exactamente las `policies_to_disclose` de la cotización (doc id, versión, hash de contenido)                                          | `QuoteService.acceptTerms`                         |
-| Límites                 | Los límites del proveedor se leen antes de cada cobro (caché `PROVIDER_LIMITS_CACHE_SECONDS`); ilegibles ⇒ no hay cobro                                      | `ChargeService.issueCharge`                        |
-| Idempotencia            | `Idempotency-Key = "oat-q-" + sha256("charge:" + quoteId)[0..40]`; un cobro por cotización (único en la BD)                                                  | `chargeIdempotencyKey`                             |
-| Respuesta del proveedor | `amount`, `amountCents` y `currency` deben ser iguales a la cotización; si no, `rejected_mismatch` + escalamiento                                            | `ChargeService.createAtProvider`                   |
-| Pagado                  | Solo `PaymentEventService` (con un `charge.paid` verificado) puede pasar a `paid`                                                                            | `payment-event-service.ts`                         |
-| Libro mayor             | `payment_received` solo con el monto BRUTO; comisión/neto solo a partir de las liquidaciones                                                                 | ídem                                               |
-| Facturación             | `issue_charge` se niega hasta que se registre NIT/CI + razón social o la elección explícita "sin factura" (entonces no hay factura)                          | `assertBillingReady`                               |
-| Factura                 | Pago verificado → fila en `invoice_jobs` en la misma transacción → factura SIAT emitida por el worker (o tarea `invoice_due` si está desactivada)            | `PaymentEventService`, `InvoiceIssuanceService`    |
-| Aprovisionamiento       | Requiere `paid` Y datos doblemente confirmados; clave de idempotencia `prov-<orderId>`; los fallos nunca se reintentan automáticamente                       | `FulfillmentService`                               |
+| Paso                    | Regla                                                                                                                                                                                     | Dónde                                              |
+| ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------- |
+| Elegibilidad            | La verifica el código antes de que exista una cotización; el esquema de hechos del plugin es estricto                                                                                     | `QuoteService.createQuote`, plugins                |
+| Precio                  | Solo de la tabla de precios activa; tipo de cambio en punto fijo (micros), buffer en puntos básicos, redondeo hacia arriba                                                                | `domain/pricing/price-table.ts`, `domain/money.ts` |
+| Topes                   | `CAP_MAX_QUANTITY` / `CAP_MAX_AMOUNT_MINOR` ⇒ `awaiting_human` + tarea `cap_review`                                                                                                       | `QuoteService`                                     |
+| Divulgación             | Las políticas requeridas (`KB_REQUIRED_POLICY_KEYS` + `requiredPolicyKeys` del plugin) se adjuntan a la cotización; si falta alguna ⇒ `policy_not_available`                              | `KbService.requiredPolicyRefs`                     |
+| Aceptación              | El agente debe repetir exactamente las `policies_to_disclose` de la cotización (doc id, versión, hash de contenido)                                                                       | `QuoteService.acceptTerms`                         |
+| Límites                 | Los límites del proveedor se leen antes de cada cobro (caché `PROVIDER_LIMITS_CACHE_SECONDS`); ilegibles ⇒ no hay cobro                                                                   | `ChargeService.issueCharge`                        |
+| Idempotencia            | `Idempotency-Key = "oat-q-" + sha256("charge:" + quoteId)[0..40]`; un cobro por cotización (único en la BD)                                                                               | `chargeIdempotencyKey`                             |
+| Respuesta del proveedor | `amount`, `amountCents` y `currency` deben ser iguales a la cotización; si no, `rejected_mismatch` + escalamiento                                                                         | `ChargeService.createAtProvider`                   |
+| Pagado                  | Solo `PaymentEventService` (con un `charge.paid` verificado) puede pasar a `paid`                                                                                                         | `payment-event-service.ts`                         |
+| Libro mayor             | `payment_received` solo con el monto BRUTO; comisión/neto solo a partir de las liquidaciones                                                                                              | ídem                                               |
+| Pago adicional          | Un pago adicional real (cobro/pedido ya pagado, pedido cancelado) → `extra_payment_received` (devolución pendiente) + caso `refund_request`                                               | ídem                                               |
+| Transferencias          | Un dominio con Google Workspace en otro proveedor → `transfer_not_available`; `create_quote` se niega y no crea nada                                                                      | `QuoteService.createQuote`                         |
+| Facturación             | `issue_charge` se niega hasta que se registre NIT/CI + razón social o la elección explícita "sin factura" (entonces no hay factura)                                                       | `assertBillingReady`                               |
+| Contacto                | `issue_charge` se niega hasta que se registre el contacto (web: correo; WhatsApp: el número confirmado + correo mientras `OT_WA_REQUIRE_CONTACT_EMAIL=true`) — `datos_contacto_faltantes` | `assertContactReady`                               |
+| Factura                 | Pago verificado → fila en `invoice_jobs` en la misma transacción → factura SIAT emitida por el worker (o tarea `invoice_due` si está desactivada)                                         | `PaymentEventService`, `InvoiceIssuanceService`    |
+| Aprovisionamiento       | Requiere `paid` Y datos doblemente confirmados; clave de idempotencia `prov-<orderId>`; los fallos nunca se reintentan automáticamente                                                    | `FulfillmentService`                               |
 
 Las consultas de estado (`get_order_status` con `poll_provider=true`) son solo informativas y nunca cambian el
 estado de un pedido.
@@ -294,6 +298,12 @@ Consulta [docs/siat-invoicing.es.md](docs/siat-invoicing.es.md).
 
 Al aprobar en el directorio, las reglas `never` se reevalúan contra el estado actual y no se pueden anular.
 
+Entrega: WhatsApp sale por `WhatsAppOutbound`. El chat/voz web no tiene envío saliente, así que un aviso de pedido
+(plantilla transaccional ligada a un pedido) para un canal sin adaptador saliente se envía por correo al correo de
+contacto confirmado del pedido (`order_contacts`) y cuenta como `sent` solo si el proveedor de correo lo aceptó; si no,
+queda `failed` (`no_contact_email`, `email_not_configured`, código del proveedor). Cualquier otro mensaje en ese canal
+falla con `channel_not_supported`: una línea de log nunca es una entrega.
+
 ## 7. Base de conocimiento
 
 - **Registro estructurado de políticas.** Los documentos (`policy`, `faq`, `script`, `product_sheet`,
@@ -347,8 +357,11 @@ CRM y KB son compartidos. Los plugins se registran en `src/app.ts`. Detalles:
 - Cada asiento guarda `prev_hash` y `entry_hash = sha256(canonical(prevHash, seq, at, kind, orderId,
 amountMinor, currency, refs, reversesEntryId, memo, createdBy))`; los anexos se serializan con un advisory
   lock para que `seq` y la cadena sean lineales.
-- Los índices únicos permiten un `payment_received` por cobro del proveedor, un `settlement_reported` por
-  dispersión y una reversión por asiento.
+- Tipos: `payment_received`, `extra_payment_received` (un pago adicional real verificado, `refs.refundDue=true`;
+  dinero recibido en la conciliación de liquidaciones, nunca ingreso del pedido, sin factura; lo devuelve una
+  persona), `settlement_reported`, `reversal`.
+- Los índices únicos permiten un `payment_received` por cobro del proveedor, un `extra_payment_received` por
+  (proveedor, cobro, referencia de pago), un `settlement_reported` por dispersión y una reversión por asiento.
 - Las correcciones son nuevos asientos `reversal` (monto negado, `reverses_entry_id`) que solo escribe
   `pnpm board ledger-reverse`.
 - Los asientos guardan referencias del proveedor y montos, nunca datos personales.

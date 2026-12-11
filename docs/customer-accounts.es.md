@@ -140,7 +140,7 @@ espera la aprobación del directorio con el valor por defecto del código `INVOI
 automático con `true`, el valor de producción (decisión del propietario). El formulario de aceptación de la
 renovación en Mi cuenta pide los datos de facturación (NIT o CI y razón social, precargados del registro del
 cliente) antes del QR; ambos pueden quedar en blanco — "Si no nos das NIT y razón social, queda en blanco." —
-y entonces el pedido queda "sin factura" (no se solicita factura; Mi cuenta muestra "Sin factura (no se
+y entonces el pedido queda "sin factura" (no se solicita factura; Mi cuenta muestra "Factura en blanco (no se
 proporcionó NIT ni razón social)" en su comprobante y en la suscripción; consulta
 [siat-invoicing.es.md §17](siat-invoicing.es.md)). Mi cuenta lista las facturas automáticas con la descarga del
 PDF (`/cuenta/documentos/<inv>`, solo el titular; el número se muestra cuando el proveedor lo indicó) y marca las
@@ -258,9 +258,11 @@ cliente.
 ## 7. Recordatorios de renovación
 
 `pnpm board renewal-reminders [--dry-run]` (programarlo a diario). Para suscripciones `active`/`pending` que vencen
-en 30/15/7/1 días calendario de La Paz (plazos menores a 12 meses, es decir el plan mensual: solo 7/1): correo a cada contacto de correo admin/billing **verificado** en cada hito
-(el correo de administración confirmado en la compra está verificado desde el inicio, así que los recibe aunque
-el cliente nunca haya ingresado); WhatsApp solo a 1 día, al identificador de WhatsApp del lead de origen, con la
+en 30/15/7/1 días calendario de La Paz (plazos menores a 12 meses, es decir el plan mensual: solo 7/1): correo en cada hito al correo de contacto que el cliente
+leyó de vuelta y confirmó antes del QR (contacto del cliente con `source = order_contact`, válido sin OTP); solo si no
+hay ninguno, a cada contacto de correo admin/billing **verificado** (el correo de administración confirmado en la
+compra está verificado desde el inicio). El puerto de correo tiene un solo destinatario (sin CC), así que la
+dirección del administrador es un respaldo, no una segunda copia; WhatsApp solo a 1 día, al identificador de WhatsApp del lead de origen, con la
 plantilla de utilidad `RENEWAL_REMINDER_WA_TEMPLATE` (parámetros: `{{1}}` dominio, `{{2}}` fecha de vencimiento,
 `{{3}}` enlace a Mi cuenta). Si falta la plantilla / el canal / el contacto → una fila `skipped` con el motivo.
 Idempotente por ciclo de suscripción, hito, canal y destinatario. Texto: fecha absoluta, sin montos, sin token,

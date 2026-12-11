@@ -20,7 +20,14 @@ import {
 } from '../../src/http/server.js';
 import { StaticPriceTable } from '../../src/domain/pricing/price-table.js';
 import { AgentTokenAuthenticator } from '../../src/mcp/auth.js';
-import { createHarness, type Harness, payQuote, TEST_FINANCE_EMAIL, TEST_FX } from '../helpers/harness.js';
+import {
+  confirmContact,
+  createHarness,
+  type Harness,
+  payQuote,
+  TEST_FINANCE_EMAIL,
+  TEST_FX,
+} from '../helpers/harness.js';
 
 /**
  * DB-backed reseller provider caps (USD) and the USD→BOB FX rate (docs/reseller-provider-balance.md §13). The
@@ -665,6 +672,7 @@ describe('Reseller provider balance currency and auto-renew safety', () => {
         ...ids,
         accepted_policies: q.data.quote.policies_to_disclose,
       });
+      await confirmContact(h, ids.order_id);
       expect((await h.call('sales', 'issue_charge', { quote_id: ids.quote_id })).ok).toBe(true);
       const values = { domain: 'example-customer.test', adminEmail: 'admin@example-customer.test' };
       await h.call('sales', 'confirm_provisioning_data', {

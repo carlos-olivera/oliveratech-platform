@@ -386,6 +386,9 @@ describe('role web_attention (deny by default)', () => {
       'accept_activation_notice',
       'issue_charge',
       'confirm_provisioning_data',
+      // «ya pagué» from a new chat (coarse status only) and its one-time code (attention has them too).
+      'find_my_order',
+      'send_order_lookup_code',
       // Customer-scoped account tools (only work in a conversation opened from "Mi cuenta").
       'get_customer_account',
       'list_subscriptions',
@@ -411,6 +414,9 @@ describe('role web_attention (deny by default)', () => {
     expect(holders('resume_handoff')).toEqual(['attention', 'web_attention']);
     expect(holders('create_quote').sort()).toEqual(['sales', 'web_attention'].sort());
     expect(holders('issue_charge').sort()).toEqual(['sales', 'web_attention'].sort());
+    expect(holders('find_my_order').sort()).toEqual(['attention', 'web_attention']);
+    expect(holders('send_order_lookup_code').sort()).toEqual(['attention', 'web_attention']);
+    expect(holders('set_contact_details').sort()).toEqual(['attention', 'sales', 'web_attention'].sort());
     expect(holders('accept_quote_terms').sort()).toEqual(['sales', 'web_attention'].sort());
     expect(holders('confirm_provisioning_data').sort()).toEqual(['sales', 'support', 'web_attention'].sort());
     expect(TOOLS_BY_NAME.get('create_handoff_link')?.capabilities).toEqual(['handoff:create']);

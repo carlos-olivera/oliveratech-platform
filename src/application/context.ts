@@ -9,7 +9,6 @@ import type { BusinessSchedule } from '../domain/business-hours.js';
 import { DEFAULT_ADD_USERS_PRODUCT_CODE, defaultProductCodes } from '../domain/invoice-request.js';
 import type { IssuerConfig } from '../domain/invoicing.js';
 import type { EmailWebhookVerifier, InboundEmailSource, InvoicingProvider } from '../ports/invoicing.js';
-import type { ChannelGateway } from '../ports/misc.js';
 import type { PaymentProvider } from '../ports/payments.js';
 import type {
   FinanceWebhookSender,
@@ -31,6 +30,17 @@ export interface BusinessRules {
   providerLimitsCacheSeconds: number;
   retentionDays: number;
   defaultLocale: string;
+  /**
+   * OT_WA_REQUIRE_CONTACT_EMAIL (default true): a WhatsApp purchase also needs a confirmed contact e-mail before
+   * the QR (the payment/licence confirmation goes by e-mail while the licence-active WhatsApp template is not
+   * approved). Absent = true.
+   */
+  waRequireContactEmail?: boolean;
+}
+
+/** OT_WA_REQUIRE_CONTACT_EMAIL, default true. */
+export function waRequireContactEmail(ctx: Pick<AppContext, 'rules'>): boolean {
+  return ctx.rules.waRequireContactEmail ?? true;
 }
 
 /** Web agent (ElevenLabs chat + voice), WhatsApp → web handoff and voice limits. */
@@ -277,7 +287,6 @@ export interface AppContext {
   products: ProductRegistry;
   prices: PriceTable;
   payments: PaymentProvider;
-  channels: ChannelGateway;
   kb: KbService;
   rules: BusinessRules;
   /** WhatsApp Cloud API channel; null/absent when WHATSAPP_ENABLED=false. */
@@ -292,6 +301,11 @@ export interface AppContext {
   rc?: RcSettings | null;
   /** SIAT invoicing; absent = defaults (off: invoice_due tasks for humans, as before). */
   invoicing?: InvoicingSettings;
+  /**
+   * ORDER_LOOKUP_CODE_KEY: HMAC key of find_my_order one-time codes. Absent/null → derived from the account
+   * pepper (AUTH_CODE_PEPPER); neither → code recovery disabled.
+   */
+  orderLookupCodeKey?: string | null;
 }
 
 export function invoicingOf(ctx: AppContext): InvoicingSettings {

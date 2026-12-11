@@ -79,7 +79,7 @@ export const isSinFactura = (b: Pick<BillingIdentity, 'invoiceRequested'> | null
   !!b && !b.invoiceRequested;
 
 /** Customer-facing label of an order without an invoice (Mi cuenta). */
-export const SIN_FACTURA_LABEL_ES = 'Sin factura (no se proporcionó NIT ni razón social)';
+export const SIN_FACTURA_LABEL_ES = 'Factura en blanco (no se proporcionó NIT ni razón social)';
 /** The plain statement of the owner rule (agents and the portal say it once, without pressure). */
 export const SIN_FACTURA_NOTICE_ES = 'Si no nos das NIT y razón social, queda en blanco.';
 
@@ -143,14 +143,14 @@ export function normalizeBillingIdentity(input: BillingIdentityInput): Normalize
     if (input.invoiceRequested !== false)
       throw new DomainError(
         BILLING_ERRORS.missing,
-        'Faltan NIT o CI y razón social. Si el cliente prefiere dejarlos en blanco, no se emite factura: regístralo explícitamente como "sin factura".',
+        'Faltan NIT o CI y razón social. Si el cliente prefiere dejarlos en blanco, regístralo explícitamente con invoice_requested=false (la factura queda en blanco).',
         { field: 'document_number' },
       );
     if (rawComplement) throw incomplete('Sin NIT ni CI no corresponde un complemento.', 'complement');
     // A correo para la factura shows the customer wants one: never "sin factura" with it.
     if (cleanText(input.invoiceEmail ?? ''))
       throw incomplete(
-        'Se indicó un correo para la factura: pide NIT o CI y razón social, o confirma que no quiere factura (sin correo).',
+        'Se indicó un correo para la factura: pide NIT o CI y razón social, o confirma que la deja en blanco (sin correo).',
         'invoice_email',
       );
     return {
@@ -164,12 +164,12 @@ export function normalizeBillingIdentity(input: BillingIdentityInput): Normalize
   }
   if (!rawNumber || !rawName)
     throw incomplete(
-      'Indica NIT o CI y razón social, o deja ambos en blanco (entonces no se emite factura).',
+      'Indica NIT o CI y razón social, o deja ambos en blanco.',
       rawNumber ? 'legal_name' : 'document_number',
     );
   if (input.invoiceRequested === false)
     throw invalid(
-      'Se indicó "sin factura" pero también NIT/CI y razón social: confirma con el cliente si quiere factura.',
+      'Se indicó dejar la factura en blanco pero también NIT/CI y razón social: confirma con el cliente cuál prefiere.',
       'invoice_requested',
     );
 
@@ -199,7 +199,7 @@ export function normalizeBillingIdentity(input: BillingIdentityInput): Normalize
   }
   if (/^0+$/.test(documentNumber))
     throw invalid(
-      'El número de documento no puede ser 0. Si el cliente no da NIT ni razón social, no se emite factura (deja ambos en blanco).',
+      'El número de documento no puede ser 0. Si el cliente no da NIT ni razón social, deja ambos en blanco.',
       'document_number',
     );
   if (RESERVED_DOCUMENT_NUMBERS.includes(documentNumber))
@@ -226,7 +226,7 @@ export function normalizeBillingIdentity(input: BillingIdentityInput): Normalize
   // "S/N" is not a name: without NIT and razón social there is no invoice (both blank).
   if (/^S\s*\/?\s*N$/i.test(legalName))
     throw invalid(
-      'S/N no es una razón social. Si el cliente no da NIT ni razón social, no se emite factura (deja ambos en blanco).',
+      'S/N no es una razón social. Si el cliente no da NIT ni razón social, deja ambos en blanco.',
       'legal_name',
     );
 

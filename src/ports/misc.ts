@@ -1,5 +1,3 @@
-import type { Channel } from '../domain/model.js';
-
 /** Deterministic or remote text embeddings for the knowledge base. */
 export interface EmbeddingProvider {
   readonly model: string;
@@ -12,9 +10,4 @@ export interface DnsResolver {
   resolveMx(domain: string): Promise<string[]>;
   resolveTxt(domain: string): Promise<string[]>;
   resolveNs(domain: string): Promise<string[]>;
-}
-
-/** Outbound channel gateway (WhatsApp, web chat …). Delivery only; policy decisions happen before. */
-export interface ChannelGateway {
-  deliver(msg: { channel: Channel; to: string; body: string; messageId: string }): Promise<void>;
 }

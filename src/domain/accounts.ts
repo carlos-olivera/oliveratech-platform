@@ -31,6 +31,15 @@ export type ContactKind = 'email' | 'phone';
 export const CONTACT_ROLES = ['admin', 'billing'] as const;
 export type ContactRole = (typeof CONTACT_ROLES)[number];
 
+/**
+ * Where a contact came from, when it matters for notices. `order_contact`: the contact e-mail / mobile the
+ * customer read back and confirmed before the QR (set_contact_details) — a valid target of order notices and
+ * renewal reminders without an OTP (it was confirmed in the purchase conversation), unlike other unverified
+ * contacts.
+ */
+export const CONTACT_SOURCES = ['order_contact'] as const;
+export type ContactSource = (typeof CONTACT_SOURCES)[number];
+
 export interface CustomerContact {
   id: string;
   customerId: string;
@@ -41,6 +50,8 @@ export interface CustomerContact {
   verifiedAt: Date | null;
   createdAt: Date;
   removedAt: Date | null;
+  /** Absent/null = no special origin (lead handle, Mi cuenta, provisioning). */
+  source?: ContactSource | null;
 }
 
 export const SUBSCRIPTION_STATUSES = ['pending', 'active', 'suspended', 'cancelled'] as const;

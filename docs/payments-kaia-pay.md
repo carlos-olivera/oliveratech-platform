@@ -208,7 +208,19 @@ curl -s -X POST "http://localhost:8080/webhooks/payments/kaia-pay" \
   `paid_late` event inside the quote's validity is processed as a normal payment (order `paid`; the ledger
   entry keeps `status: paid_late`).
 - A payment for an order in any other state (not `charge_issued` or `expired`) is recorded and invoiced,
-  and opens a `payment_review` task.
+  and opens a `payment_review` task — except the extra payments below.
+- **Duplicate vs extra payment.** The same payment delivered again (same event id → deduplicated at ingest; or the
+  same charge without a different provider payment reference `providerPaymentId` / `payerProviderTxId`) is
+  idempotent (`already_recorded`, no money). A REAL extra payment — another provider payment of an already-paid
+  charge (`second_payment_same_charge`), a payment of another charge of an order already paid
+  (`order_already_paid`), or a payment for a cancelled order (`order_cancelled`) — is never dropped and never
+  refunded automatically: one ledger entry of kind `extra_payment_received` (`refs.refundDue=true`,
+  `refs.extraReason`; counted as received money in the settlement reconciliation, never order revenue, no invoice;
+  unique per provider, charge and payment reference, so a redelivery is idempotent), a `refund_request` case
+  escalated to the board (task reason `case_refund_request`), and one e-mail to the customer (contact e-mail first;
+  never the admin mailbox of a domain that is not active yet): «Hola: recibimos un pago adicional para tu pedido
+  {ref}. No tienes que hacer nada: te lo devolvemos dentro de 48 horas. Si tienes dudas, responde a este correo.» A
+  person refunds and the board records the reversal (`pnpm board ledger-reverse`).
 - Status polls and `refresh` never mark paid. Screenshots are never accepted.
 
 ### Ledger on payment
@@ -221,8 +233,8 @@ One `payment_received` entry with the **GROSS** amount only — no commission, n
 transaction writes an `invoice_jobs` row and the invoice is requested automatically from the invoicing
 provider by e-mail
 ([siat-invoicing.md](siat-invoicing.md)); otherwise an `invoice_due` board task reminds humans to issue it.
-`issue_charge` refuses until the buyer's billing identity or the "sin factura" choice is recorded
-(`datos_facturacion_faltantes`); a "sin factura" order requests no invoice.
+`issue_charge` refuses until the buyer's billing identity or the blank-invoice choice ("sin factura" internally,
+`invoice_requested=false`) is recorded (`datos_facturacion_faltantes`); such an order requests no invoice.
 
 ## 12. Settlement (dispersión)
 

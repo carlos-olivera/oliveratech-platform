@@ -35,7 +35,14 @@ export type DomainErrorCode =
   | 'datos_facturacion_incompletos'
   | 'datos_facturacion_nit_invalido'
   /** Anulación outside the SIN window (5th business day of the following month). */
-  | 'invoice_void_window_closed';
+  | 'invoice_void_window_closed'
+  /** Contact details (notices of payment/activation) missing before the QR, or not valid. */
+  | 'datos_contacto_faltantes'
+  | 'datos_contacto_invalidos'
+  /** get_order_status in a customer conversation with something that is not an order of ours (ask the domain). */
+  | 'order_not_found'
+  /** A domain with the suite at another provider: transfers are not offered (yet); nothing was created. */
+  | 'transfer_not_available';
 
 export class DomainError extends Error {
   constructor(

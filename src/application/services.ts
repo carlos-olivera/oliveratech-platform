@@ -18,6 +18,8 @@ import { LicenseActiveNotifier } from './license-active-notifier.js';
 import { WhatsAppLicenseActiveHook } from './license-active-whatsapp.js';
 import type { KbService } from './kb-service.js';
 import { MessagingService } from './messaging-service.js';
+import { OrderContactService } from './order-contact-service.js';
+import { OrderLookupService } from './order-lookup-service.js';
 import { PaymentEventService } from './payment-event-service.js';
 import { PrivacyService } from './privacy-service.js';
 import { QuoteService } from './quote-service.js';
@@ -59,6 +61,10 @@ export interface Services {
   invoicing: InvoiceIssuanceService;
   invoiceInbound: InvoiceInboundService;
   invoiceSmoke: InvoiceSmokeService;
+  /** Contact details of a purchase (before the QR). */
+  orderContacts: OrderContactService;
+  /** Coarse customer status of an order (find_my_order, get_order_status). */
+  orderLookup: OrderLookupService;
 }
 
 export function createServices(
@@ -130,5 +136,7 @@ export function createServices(
     invoicing,
     invoiceInbound,
     invoiceSmoke,
+    orderContacts: new OrderContactService(ctx),
+    orderLookup: new OrderLookupService(ctx),
   };
 }

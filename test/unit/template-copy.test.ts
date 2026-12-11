@@ -230,3 +230,41 @@ describe('WhatsApp template params are human-readable', () => {
     expect(body).not.toContain('charge_issued');
   });
 });
+
+describe('blank invoice: customer-facing text never says «sin factura»', () => {
+  it('copy the customer can see or the agent repeats uses only the approved wording', async () => {
+    const { SIN_FACTURA_LABEL_ES, SIN_FACTURA_NOTICE_ES } = await import('../../src/domain/invoicing.js');
+    const { BILLING_QUESTION_ES } = await import('../../src/application/billing-identity-service.js');
+    const { pendingBalanceNoticeEs } = await import('../../src/domain/customer-copy.js');
+    const copy = [
+      SIN_FACTURA_LABEL_ES,
+      SIN_FACTURA_NOTICE_ES,
+      BILLING_QUESTION_ES,
+      pendingBalanceNoticeEs({ eta: 'next_business_day', withInvoice: false }),
+    ];
+    for (const c of copy) expect(c).not.toMatch(/sin factura|no se emite factura|no se emitirá/i);
+    expect(BILLING_QUESTION_ES).toContain('Si no nos das NIT y razón social, queda en blanco.');
+    expect(SIN_FACTURA_LABEL_ES).toBe('Factura en blanco (no se proporcionó NIT ni razón social)');
+  });
+
+  it('after a blank answer: the next_step confirms «la factura queda en blanco» and issue_charge never mentions the invoice; with NIT it does', async () => {
+    const h = await createHarness();
+    const blank = await quoteAndCharge(h, { billing: null, contact: null });
+    const b = await h.call('sales', 'set_billing_details', {
+      order_id: blank.orderId,
+      invoice_requested: false,
+    });
+    expect(b.data.status).toBe('saved_sin_factura');
+    expect(b.data.next_step).toContain('«Perfecto, la factura queda en blanco.»');
+    expect(b.data.next_step).toContain('No vuelvas a mencionar la factura');
+    expect(b.data.next_step).not.toMatch(/Registrado "sin factura"|no se emitirá factura/);
+    const { confirmContact } = await import('../helpers/harness.js');
+    await confirmContact(h, blank.orderId);
+    const blankQr = await h.call('sales', 'issue_charge', { quote_id: blank.quoteId });
+    expect(blankQr.data.next_step).toMatch(/^Do not mention the invoice/);
+    expect(blankQr.data.next_step).not.toMatch(/factura\) is e-mailed/);
+
+    const withNit = await quoteAndCharge(h, { lead: { channel: 'email', handle: 'nit@example.com' } });
+    expect(withNit.charge.data.next_step).toMatch(/^Tell the customer the invoice \(factura\) is e-mailed/);
+  });
+});

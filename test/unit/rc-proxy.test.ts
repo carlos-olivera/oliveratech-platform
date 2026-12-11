@@ -14,7 +14,7 @@ import { buildApp, buildRcSettings } from '../../src/app.js';
 import { loadConfig } from '../../src/config/env.js';
 import { createLogger, redact, redactString } from '../../src/observability/logger.js';
 import { RcUnavailableError } from '../../src/ports/reseller-provider.js';
-import { createHarness, payQuote, TEST_RC_POLICY_ENV } from '../helpers/harness.js';
+import { confirmContact, createHarness, payQuote, TEST_RC_POLICY_ENV } from '../helpers/harness.js';
 
 /** Fixture credentials — not real secrets of any system. */
 const RC_KEY = 'rc-api-key-fixture-not-real-000';
@@ -340,6 +340,7 @@ describe('Reseller provider gate with the proxy missing in production (fail clos
         quote_id: q.data.quote.quote_id,
         accepted_policies: q.data.quote.policies_to_disclose,
       });
+      await confirmContact(h, q.data.order_id);
       return q;
     };
     const q = await quote();

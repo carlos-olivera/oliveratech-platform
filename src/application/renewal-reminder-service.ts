@@ -1,4 +1,5 @@
 import {
+  type CustomerContact,
   dueMilestone,
   type ReminderChannel,
   type ReminderMilestone,
@@ -27,8 +28,9 @@ export interface ReminderPlanItem {
 
 /**
  * Renewal reminders (no auto-renew anywhere). For each subscription expiring in 30/15/7/1 La Paz
- * calendar days (terms under 12 months, i.e. the monthly plan: 7/1 only), creates outbox items: e-mail to the customer's VERIFIED admin/billing e-mails at every
- * milestone, WhatsApp only at 1 day with an approved utility template. Idempotent per subscription
+ * calendar days (terms under 12 months, i.e. the monthly plan: 7/1 only), creates outbox items: e-mail at every
+ * milestone (see `emailTargets`: the contact e-mail confirmed at purchase first, the verified admin/billing
+ * e-mails only when there is none), WhatsApp only at 1 day with an approved utility template. Idempotent per subscription
  * cycle (expires_at), milestone, channel and recipient.
  *
  * Approval: with RENEWAL_REMINDERS_REQUIRE_APPROVAL=true (default) every item waits for the board
@@ -36,6 +38,22 @@ export interface ReminderPlanItem {
  * policy (`decideSend`): only a transactional template to a customer with a recorded transactional
  * opt-in and no open money/legal case is sent automatically; anything else is still a draft.
  */
+/**
+ * E-mail recipients of a renewal reminder (owner decision, 11 Dec 2026: the contact e-mail is primary):
+ *  1. the contact e-mail(s) the customer read back and confirmed before the QR (`source = order_contact`) — a
+ *     valid target without an OTP;
+ *  2. only when there is none: the VERIFIED e-mails (e.g. the admin address confirmed for provisioning, which
+ *     exists by now since the subscription is active).
+ * The EmailSender port carries a single recipient (no CC), so the admin address is a fallback, not a second
+ * copy of every reminder: sending both would double each reminder, and the customer manages both addresses in
+ * Mi cuenta.
+ */
+export function emailTargets(contacts: CustomerContact[]): CustomerContact[] {
+  const emails = contacts.filter((c) => c.kind === 'email' && !c.removedAt);
+  const primary = emails.filter((c) => c.source === 'order_contact');
+  return primary.length > 0 ? primary : emails.filter((c) => c.verifiedAt !== null);
+}
+
 export class RenewalReminderService {
   constructor(
     private readonly ctx: AppContext,
@@ -88,9 +106,10 @@ export class RenewalReminderService {
       let targets: Array<{ contactId: string | null; threadId: string | null }> = [];
       let skip: string | null = null;
       if (channel === 'email') {
-        targets = (await repos.contacts.listForCustomer(sub.customerId))
-          .filter((c) => c.kind === 'email' && c.verifiedAt !== null)
-          .map((c) => ({ contactId: c.id, threadId: null }));
+        targets = emailTargets(await repos.contacts.listForCustomer(sub.customerId)).map((c) => ({
+          contactId: c.id,
+          threadId: null,
+        }));
         if (targets.length === 0) skip = 'no_verified_email_contact';
       } else if (!settings.whatsappTemplate) skip = 'whatsapp_template_not_configured';
       else if (!this.ctx.whatsapp) skip = 'whatsapp_channel_disabled';

@@ -1,6 +1,7 @@
 import type { LicenseActiveWhatsAppHook, LicenseActiveWhatsAppOutcome } from '../ports/reseller-provider.js';
 import type { AppContext } from './context.js';
 import type { MessagingService } from './messaging-service.js';
+import { whatsappNumberOf } from './order-contact-service.js';
 import type { WhatsAppOutbound } from './whatsapp-outbound.js';
 
 const ACTOR = 'system:order-notices';
@@ -12,7 +13,10 @@ const ACTOR = 'system:order-notices';
  * customer-initiated thread or with transactional opt-in, otherwise a board draft) → outbox →
  * WhatsAppOutbound (which re-checks the approval). No direct Graph call.
  *
- * No-op (`skipped`) while the channel is off, the lead has no WhatsApp handle, or the template is unset /
+ * Recipient: the contact mobile the customer confirmed for the order (set_contact_details) when present, else the
+ * lead's WhatsApp number (existing behaviour).
+ *
+ * No-op (`skipped`) while the channel is off, there is no contact mobile nor WhatsApp handle, or the template is unset /
  * not APPROVED in category UTILITY at Meta (fail closed on any error).
  */
 export class WhatsAppLicenseActiveHook implements LicenseActiveWhatsAppHook {
@@ -30,13 +34,19 @@ export class WhatsAppLicenseActiveHook implements LicenseActiveWhatsAppHook {
     const order = await repos.orders.get(orderId);
     if (!order || order.state !== 'active') return skipped('order_not_active');
     const lead = await repos.leads.get(order.leadId);
-    if (!lead || lead.erasedAt || lead.contactChannel !== 'whatsapp' || !lead.contactHandle)
-      return skipped('no_whatsapp_contact');
+    if (!lead || lead.erasedAt) return skipped('no_whatsapp_contact');
+    // The mobile the customer confirmed for this purchase's notices wins over the lead's WhatsApp number.
+    const contactPhone = (await repos.orderContacts.get(order.id))?.phone ?? null;
+    const leadNumber = whatsappNumberOf(lead);
+    const toContact = contactPhone !== null && contactPhone !== leadNumber;
+    if (!toContact && !leadNumber) return skipped('no_whatsapp_contact');
     const gate = await this.outbound.licenseActiveTemplateApproved();
     if (!gate.approved) return skipped(gate.reason);
-    const thread = (await repos.threads.listForLead(lead.id))
-      .filter((t) => t.channel === 'whatsapp')
-      .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())[0];
+    const thread = toContact
+      ? undefined
+      : (await repos.threads.listForLead(lead.id))
+          .filter((t) => t.channel === 'whatsapp')
+          .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())[0];
     const r = await this.messaging.send({
       leadId: lead.id,
       threadId: thread?.id ?? null,
@@ -47,6 +57,7 @@ export class WhatsAppLicenseActiveHook implements LicenseActiveWhatsAppHook {
       declaresNewCondition: false,
       agentId: ACTOR,
       purpose: 'license_active',
+      ...(toContact ? { recipientPhone: contactPhone } : {}),
     });
     if (r.status === 'sent') return { status: 'sent', reason: null };
     if (r.band === 'draft_for_approval') return { status: 'draft', reason: r.reasons.join(',') };

@@ -106,7 +106,7 @@ herramientas._
 ### 5. Fuga de datos personales (I)
 
 - El logger redacta claves y patrones sensibles (tokens bearer, JWT, correos, números de teléfono) en cada
-  registro; la pasarela de canal de grabación solo registra ids de mensaje.
+  registro; la entrega saliente solo registra ids de mensaje y códigos de motivo.
 - `get_lead` nunca devuelve el identificador de contacto. El log de auditoría guarda solo quién/qué/resultado.
 - Los payloads de eventos de pago se reducen a una proyección mínima; los datos enmascarados del pagador se
   descartan (solo se conserva un id de transacción opcional del proveedor).

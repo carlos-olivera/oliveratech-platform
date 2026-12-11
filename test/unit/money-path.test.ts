@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { chargeIdempotencyKey } from '../../src/application/charge-service.js';
 import { ProviderError } from '../../src/ports/payments.js';
-import { createHarness, kaiaWebhook, paidData, quoteAndCharge } from '../helpers/harness.js';
+import { confirmContact, createHarness, kaiaWebhook, paidData, quoteAndCharge } from '../helpers/harness.js';
 
 describe('money path: quote', () => {
   it('computes the amount by code from the price table (FX + buffer), never from input', async () => {
@@ -129,6 +129,7 @@ describe('money path: charge', () => {
     expect(order?.acceptedPolicies?.map((p) => p.docId).sort()).toEqual(
       ['policy.quote-validity.es', 'policy.refunds.es', 'policy.workspace.terms'].sort(),
     );
+    await confirmContact(h, q.data.order_id);
     const ok = await h.call('sales', 'issue_charge', { quote_id: q.data.quote.quote_id });
     expect(ok.ok).toBe(true);
     expect(ok.data.status).toBe('charge_issued');
@@ -326,7 +327,7 @@ describe('money path: payment confirmation', () => {
       (await h.repos.boardTasks.listOpen()).some((t) => t.kind === 'invoice_due' && t.orderId === orderId),
     ).toBe(true);
     // Transactional "payment confirmed" message went out only after the webhook transitioned the order.
-    expect(h.channels.delivered.some((m) => /Pago confirmado/.test(m.body))).toBe(true);
+    expect(h.email.sent.some((m) => /Pago confirmado/.test(m.text))).toBe(true);
 
     const conf = await h.call('sales', 'confirm_provisioning_data', {
       order_id: orderId,
@@ -339,7 +340,8 @@ describe('money path: payment confirmation', () => {
     expect(conf.data.next_step).toContain(
       '¿A nombre de quién emitimos la factura? Necesito NIT o CI y razón social. Si no nos das NIT y razón social, queda en blanco.',
     );
-    expect(conf.data.next_step).toContain('Never record "sin factura" without asking');
+    expect(conf.data.next_step).toContain('Never record invoice_requested=false without asking');
+    expect(conf.data.next_step).toContain('Never say «sin factura» to the customer');
     expect(h.wholesaler.calls).toHaveLength(1);
     expect(h.wholesaler.calls[0]?.idempotencyKey).toBe(`prov-${orderId}`);
     expect((await h.repos.leads.get(leadId))?.stage).toBe('won');
@@ -474,6 +476,7 @@ describe('money path: web_attention', () => {
     });
     expect(conf.ok).toBe(true);
 
+    await confirmContact(h, q.data.order_id, undefined, 'web_attention');
     const charge = await h.call('web_attention', 'issue_charge', { quote_id: q.data.quote.quote_id });
     expect(charge.ok).toBe(true);
     expect(charge.data.status).toBe('charge_issued');

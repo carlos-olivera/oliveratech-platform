@@ -9,6 +9,7 @@ import { createPool, migrate, MIGRATIONS_DIR } from '../../src/adapters/postgres
 import { createPgRepos, pgTx } from '../../src/adapters/postgres/repos.js';
 import { ManualClock } from '../../src/domain/clock.js';
 import {
+  confirmContact,
   createHarness,
   type Harness,
   invoiceTrail,
@@ -102,6 +103,7 @@ describe.skipIf(!DATABASE_URL)('Reseller provider balance gate on Postgres (inte
         quote_id: q.quoteId,
         accepted: true,
       });
+    await confirmContact(h, q.orderId);
     const c = await h.call('sales', 'issue_charge', { quote_id: q.quoteId });
     if (!c.ok) throw new Error(JSON.stringify(c.error));
     const values = { domain: 'example-customer.test', adminEmail: 'admin@example-customer.test' };

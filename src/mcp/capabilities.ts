@@ -38,6 +38,8 @@ export const CAPABILITIES = [
   'billing:read',
   /** Record who the SIAT invoice is issued to, before the QR (no amounts; locked after the QR). */
   'billing:write',
+  /** Record the buyer's contact e-mail / mobile for the payment and activation notices (before the QR). */
+  'contact:write',
 ] as const;
 export type Capability = (typeof CAPABILITIES)[number];
 

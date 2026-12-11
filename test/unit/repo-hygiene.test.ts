@@ -100,6 +100,11 @@ describe('repository hygiene (public repo)', () => {
     expect(all.filter((f) => retired.test(f.text)).map((f) => f.path)).toEqual([]);
   });
 
+  it('the retired WhatsApp-notice promise appears nowhere (owner decision 11 Dec 2026: confirmation by e-mail)', () => {
+    const retired = new RegExp(['Te avisaremos', 'a este número', 'de WhatsApp'].join(' '));
+    expect(all.filter((f) => retired.test(f.text)).map((f) => f.path)).toEqual([]);
+  });
+
   it('every example KB document is marked as an example', () => {
     const kb = all.filter(
       (f) =>

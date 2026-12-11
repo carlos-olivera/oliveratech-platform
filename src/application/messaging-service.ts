@@ -1,4 +1,4 @@
-import { formatBoliviaDate, type Subscription } from '../domain/accounts.js';
+import { formatBoliviaDate, normalizeEmail, type Subscription } from '../domain/accounts.js';
 import {
   CHARGE_EXPIRY_MISSING_ES,
   CHARGE_REFERENCE_MISSING_ES,
@@ -8,6 +8,7 @@ import {
   orderStateLabelEs,
   policyLabelEs,
   renewalReminderCopy,
+  transactionalEmailSubject,
 } from '../domain/customer-copy.js';
 import { DomainError, notFound } from '../domain/errors.js';
 import type { Lead, Order, OutboundKind, OutboxMessage, Thread } from '../domain/model.js';
@@ -16,6 +17,7 @@ import {
   decideSend,
   type SendDecision,
   type SystemTemplate,
+  TRANSACTIONAL_TEMPLATES,
   type TransactionalTemplate,
 } from '../domain/send-policy.js';
 import { formatBoliviaDateTime } from '../domain/time.js';
@@ -39,6 +41,13 @@ export interface SendMessageInput {
   agentId: string;
   /** Internal marker for automatic messages (e.g. the fixed unsupported-type notice); never from MCP. */
   purpose?: string | null;
+  /**
+   * Internal (order-notice worker only, never from MCP): deliver a `license_active` WhatsApp template to the
+   * mobile the customer confirmed for this order's notices (set_contact_details) instead of the lead's handle.
+   * That confirmation is the opt-in for this notice; the message is sent `auto` or not at all (a draft approved
+   * later could not reach that number).
+   */
+  recipientPhone?: string | null;
 }
 
 interface RenderedTemplate {
@@ -194,8 +203,20 @@ export class MessagingService {
     if (!body) throw new DomainError('invalid_input', 'Message body is empty');
 
     const openCases = await repos.cases.listOpenForLead(lead.id);
-    const channel = thread?.channel ?? lead.contactChannel;
-    const decision = decideSend({
+    const toContactPhone = !!input.recipientPhone && input.templateId === 'license_active';
+    if (input.recipientPhone && !toContactPhone)
+      throw new DomainError('invalid_input', 'recipientPhone is only for the licence-active notice');
+    if (toContactPhone) thread = null;
+    const channel = toContactPhone ? 'whatsapp' : (thread?.channel ?? lead.contactChannel);
+    // The contact e-mail confirmed before the QR was given for exactly this notice («Solo los usamos para esos
+    // avisos»): on a channel without an outbound adapter (it goes by e-mail to that address) it is the transactional
+    // opt-in of the payment confirmation — as the confirmed mobile is for the licence-active WhatsApp notice.
+    const toContactEmail =
+      input.templateId === 'payment_confirmed' &&
+      order !== null &&
+      !(channel === 'whatsapp' && this.whatsapp) &&
+      !!(await repos.orderContacts.get(order.id))?.email;
+    let decision = decideSend({
       kind: input.kind,
       templateId: input.templateId,
       body,
@@ -203,13 +224,16 @@ export class MessagingService {
       orderState: order?.state ?? null,
       orderPaid: order ? await isOrderPaid(repos, order) : false,
       hasMarketingConsent: await this.crm.hasConsent(lead.id, 'marketing'),
-      hasTransactionalOptIn: await this.crm.hasConsent(lead.id, 'transactional'),
+      hasTransactionalOptIn:
+        toContactPhone || toContactEmail || (await this.crm.hasConsent(lead.id, 'transactional')),
       openMoneyOrLegalCase: openCases.some((c) => c.involvesMoneyOrLegal),
       declaresNewCondition: input.declaresNewCondition,
       now: clock.now(),
       replyWindowHours: this.ctx.rules.replyWindowHours,
       channelRules: this.channelRulesFor(channel, thread),
     });
+    if (toContactPhone && decision.band === 'draft_for_approval')
+      decision = { band: 'never', reasons: [...decision.reasons, 'contact_phone_notice_requires_auto'] };
     const msg: OutboxMessage = {
       id: ids.next('msg'),
       leadId: lead.id,
@@ -240,7 +264,9 @@ export class MessagingService {
       });
     }
     if (decision.band === 'auto') {
-      const outcome = await this.deliver(msg, lead, 'system:send-policy', input.purpose ?? null);
+      // The confirmed contact mobile replaces the handle for this delivery only (it is not stored on the message).
+      const to = toContactPhone ? { ...lead, contactHandle: input.recipientPhone ?? null } : lead;
+      const outcome = await this.deliver(msg, to, 'system:send-policy', input.purpose ?? null);
       msg.status = outcome.status;
       if (outcome.status === 'failed')
         return {
@@ -466,12 +492,20 @@ export class MessagingService {
         return { status: 'failed', failure: r.reason };
       }
     } else {
-      await this.ctx.channels.deliver({
-        channel: msg.channel,
-        to: lead.contactHandle ?? lead.id,
-        body: msg.body,
-        messageId: msg.id,
-      });
+      // No real outbound adapter for this channel (web chat/voice, or WhatsApp while it is off): an order notice
+      // goes by e-mail; anything else fails. A log line is never counted as a delivery.
+      const r = await this.deliverByEmail(msg, lead);
+      if (!r.ok) {
+        await this.ctx.repos.outbox.decide(msg.id, 'failed', by, this.ctx.clock.now());
+        // Ids and reason only (never the address or the body).
+        this.ctx.logger.warn('outbound message not delivered', {
+          messageId: msg.id,
+          channel: msg.channel,
+          templateId: msg.templateId,
+          reason: r.reason,
+        });
+        return { status: 'failed', failure: r.reason };
+      }
     }
     await this.ctx.repos.outbox.decide(msg.id, 'sent', by, this.ctx.clock.now());
     if (msg.threadId) {
@@ -486,6 +520,45 @@ export class MessagingService {
       });
     }
     return { status: 'sent' };
+  }
+
+  /**
+   * Delivery for channels without a real outbound adapter. The web chat cannot push a message once the
+   * conversation is over (the widget only shows replies inside a live conversation), so:
+   *  - a transactional template tied to an order (TRANSACTIONAL_TEMPLATES: quote summary, QR link, reminder,
+   *    payment confirmation, purchase details) goes by e-mail to the order's confirmed contact e-mail
+   *    (set_contact_details; for an e-mail lead, its own address) through the EmailSender port;
+   *  - on the e-mail channel, any other approved message goes to the lead's address;
+   *  - anything else fails with `channel_not_supported` (never "sent" after a log line).
+   * `license_active` is excluded: the licence-active notice e-mails the customer itself (LicenseActiveNotifier),
+   * so a WhatsApp licence notice that cannot go out never becomes a second e-mail.
+   * Failure reasons: no_contact_email, email_not_configured, channel_not_supported, or the e-mail provider's code.
+   */
+  private async deliverByEmail(
+    msg: OutboxMessage,
+    lead: Lead,
+  ): Promise<{ ok: true } | { ok: false; reason: string }> {
+    const leadEmail =
+      !lead.erasedAt && lead.contactChannel === 'email' && lead.contactHandle
+        ? normalizeEmail(lead.contactHandle)
+        : null;
+    const orderNotice =
+      msg.orderId !== null && (TRANSACTIONAL_TEMPLATES as readonly string[]).includes(msg.templateId ?? '');
+    let to: string | null;
+    if (orderNotice) to = (await this.ctx.repos.orderContacts.get(msg.orderId as string))?.email ?? leadEmail;
+    else if (msg.channel === 'email') to = leadEmail;
+    else return { ok: false, reason: 'channel_not_supported' };
+    if (!to) return { ok: false, reason: 'no_contact_email' };
+    const r = await accountsOf(this.ctx).email.send({
+      to,
+      from: 'notices',
+      tag: orderNotice ? `order_${msg.templateId}` : 'message',
+      subject: transactionalEmailSubject(msg.templateId, lead.locale),
+      text: msg.body,
+      // The same outbox message is delivered once even if a retry follows a lost answer.
+      idempotencyKey: `outbox-${msg.id}`,
+    });
+    return r.ok ? { ok: true } : { ok: false, reason: r.reason.slice(0, 80) };
   }
 
   /**
