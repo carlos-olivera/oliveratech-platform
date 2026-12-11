@@ -34,6 +34,15 @@ import { SIAT_DOCUMENT_TYPE_NAMES } from '../domain/invoicing.js';
 import type { CreateQuoteResult } from '../application/quote-service.js';
 import type { Capability } from './capabilities.js';
 import { isToolAllowed } from './roles.js';
+import { BILLING_QUESTION_ES } from '../application/billing-identity-service.js';
+
+/** Returned by confirm_provisioning_data: the invoice question is asked (verbatim) and answered before any record. */
+export const CONFIRMED_DATA_NEXT_STEP =
+  'If the invoice choice was not recorded yet for this order: in a NEW message ask the customer word for word: "' +
+  BILLING_QUESTION_ES +
+  '" and WAIT for the answer. Call set_billing_details only with what the customer answered (NIT/CI and razón social, ' +
+  'or invoice_requested=false only after the customer said "sin factura" or left it blank). Never record "sin factura" ' +
+  'without asking. Then issue_charge.';
 
 /** Roles that see aggregated revenue per currency in get_funnel_stats. */
 const REVENUE_ROLES: readonly AgentRole[] = ['finance_supervisor', 'ceo'];
@@ -650,14 +659,16 @@ export const TOOLS: readonly ToolDefinition[] = [
       read_back_values: z.record(z.string().regex(/^[a-zA-Z]{2,40}$/), z.string().max(254)),
       thread_id: id('thr').optional(),
     }),
-    handler: async (i, c, s) =>
-      s.fulfillment.confirmProvisioningData({
+    handler: async (i, c, s) => {
+      const r = await s.fulfillment.confirmProvisioningData({
         orderId: i.order_id,
         values: i.values,
         readBackValues: i.read_back_values,
         threadId: i.thread_id ?? null,
         agentId: c.identity.agentId,
-      }),
+      });
+      return { ...r, next_step: CONFIRMED_DATA_NEXT_STEP };
+    },
   }),
 
   // ------------------------------------------------------------------ Support

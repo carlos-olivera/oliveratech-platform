@@ -335,6 +335,11 @@ describe('money path: payment confirmation', () => {
     });
     expect(conf.ok).toBe(true);
     expect(conf.data.state).toBe('active');
+    // The next step asks the approved invoice question word for word and waits for the answer.
+    expect(conf.data.next_step).toContain(
+      '¿A nombre de quién emitimos la factura? Necesito NIT o CI y razón social. Si no nos das NIT y razón social, queda en blanco.',
+    );
+    expect(conf.data.next_step).toContain('Never record "sin factura" without asking');
     expect(h.wholesaler.calls).toHaveLength(1);
     expect(h.wholesaler.calls[0]?.idempotencyKey).toBe(`prov-${orderId}`);
     expect((await h.repos.leads.get(leadId))?.stage).toBe('won');
