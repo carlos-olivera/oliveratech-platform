@@ -213,6 +213,8 @@ export class OrderLookupService {
       state: order.state,
       paid: await isOrderPaid(repos, order),
       paymentWindowClosed,
+      workspaceSetup:
+        order.state === 'active' ? ((await repos.workspaceSetups.get(order.id))?.status ?? null) : null,
     });
     const domain = typeof order.facts.domain === 'string' ? order.facts.domain : null;
     const contact = await repos.orderContacts.get(order.id);

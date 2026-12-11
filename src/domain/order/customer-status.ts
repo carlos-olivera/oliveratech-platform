@@ -1,3 +1,4 @@
+import type { WorkspaceSetupStatus } from '../workspace-setup.js';
 import type { OrderState } from './state-machine.js';
 
 /**
@@ -21,6 +22,11 @@ export interface CustomerStatusInput {
   paid: boolean;
   /** The quote/QR can no longer be paid (quote valid_until or QR expires_at reached). */
   paymentWindowClosed: boolean;
+  /**
+   * Google Workspace admin setup status (`workspace_setups`, OT_RC_ADMIN_SETUP_ENABLED); null/absent when the
+   * order has none. An `active` order whose admin account is not created yet is not active for the customer.
+   */
+  workspaceSetup?: WorkspaceSetupStatus | null;
 }
 
 /**
@@ -29,7 +35,8 @@ export interface CustomerStatusInput {
  *  - expired: not paid and the QR/quote expired (or the order was cancelled before payment);
  *  - paid: payment verified, provisioning data not confirmed yet;
  *  - activating: paid, provisioning on its way (data confirmed, provisioning, waiting for the wholesaler balance);
- *  - active: licence active;
+ *  - active: licence active (Workspace admin setup on: once the admin account exists; before that activating,
+ *    or in_review when the setup failed and a person finishes it);
  *  - in_review: paid but held for a person (awaiting_human after payment, manual renewal, failed provisioning,
  *    cancelled after payment).
  */
@@ -47,6 +54,8 @@ export function customerOrderStatus(i: CustomerStatusInput): CustomerOrderStatus
     case 'awaiting_balance':
       return 'activating';
     case 'active':
+      if (i.workspaceSetup === 'admin_pending') return 'activating';
+      if (i.workspaceSetup === 'failed') return 'in_review';
       return 'active';
     case 'failed':
       return 'in_review';

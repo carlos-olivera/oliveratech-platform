@@ -8,7 +8,14 @@ import { createPool, migrate, MIGRATIONS_DIR } from '../../src/adapters/postgres
 import { createPgRepos, pgTx } from '../../src/adapters/postgres/repos.js';
 import { ManualClock } from '../../src/domain/clock.js';
 import { StaticDnsResolver } from '../../src/products/workspace/index.js';
-import { createHarness, type Harness, payQuote, TEST_RC_COSTS, TEST_RC_PLANS } from '../helpers/harness.js';
+import {
+  confirmContact,
+  createHarness,
+  type Harness,
+  payQuote,
+  TEST_RC_COSTS,
+  TEST_RC_PLANS,
+} from '../helpers/harness.js';
 
 /**
  * Migration 012 (`workspace_setups`) and the Workspace admin setup on Postgres: additive and re-runnable, one
@@ -18,6 +25,8 @@ import { createHarness, type Harness, payQuote, TEST_RC_COSTS, TEST_RC_PLANS } f
  */
 const DATABASE_URL = process.env.DATABASE_URL;
 const DOMAIN = 'example-customer.test';
+/** Contact e-mail of the contact step (order_contacts), different from the lead's e-mail handle. */
+const STORED_CONTACT = 'ana.personal@example.org';
 
 describe.skipIf(!DATABASE_URL)('workspace admin setup on Postgres (integration)', () => {
   const run = randomBytes(4).toString('hex');
@@ -106,6 +115,7 @@ describe.skipIf(!DATABASE_URL)('workspace admin setup on Postgres (integration)'
         })
       ).ok,
     ).toBe(true);
+    await confirmContact(h, orderId, { contact_email: STORED_CONTACT });
     const c = await h.call('sales', 'issue_charge', { quote_id: quoteId });
     if (!c.ok) throw new Error(JSON.stringify(c.error));
     await payQuote(h, quoteId);
@@ -121,6 +131,12 @@ describe.skipIf(!DATABASE_URL)('workspace admin setup on Postgres (integration)'
     const h = await pgHarness(pool, client, new ManualClock('2026-03-10T12:00:00.000Z'));
     const o = await paidOrder(h);
     expect(client.adminCalls).toHaveLength(1);
+    // The order contact stored by the contact step (order_contacts on Postgres) is the admin alternate e-mail
+    // and receives the account-created notice.
+    expect(client.adminCalls[0]?.alternateEmail).toBe(STORED_CONTACT);
+    expect(h.email.sent.filter((m) => m.tag === 'workspace_account_created').map((m) => m.to)).toEqual([
+      STORED_CONTACT,
+    ]);
     const row = await h.repos.workspaceSetups.get(o.orderId);
     expect(row).toMatchObject({
       status: 'awaiting_domain_verification',

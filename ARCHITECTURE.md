@@ -84,9 +84,9 @@ src/
   observability/   JSON logger with mandatory redaction
   app.ts           composition root (wires adapters to ports from config)
   main.ts          HTTP entry point
-migrations/        append-only SQL, 001_init … 011_order_contacts (WhatsApp, analytics, handoff/voice, customer
+migrations/        append-only SQL, 001_init … 012_workspace_setups (WhatsApp, analytics, handoff/voice, customer
                    accounts, billing identity, SIAT invoicing, reseller provider balance gate, reseller provider caps/FX,
-                   order notices, purchase contacts), checksums.json
+                   order notices, purchase contacts, Workspace admin setup), checksums.json
 ```
 
 Dependencies point inwards: `domain` imports nothing outside itself; `application` depends on `domain`

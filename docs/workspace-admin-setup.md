@@ -19,15 +19,18 @@ handles, generates, stores, logs or sends a Google password (the call has no pas
 1. **Before payment** (workspace admin step, double confirmation with read-back): `adminEmail` (on the domain),
    `adminFirstName`, `adminLastName` — asked as one short question in the same step as the e-mail: «¿Cuál es el
    nombre y apellido del administrador?». With the flag off the name fields are accepted but optional.
-2. **`issue_charge` refuses** a NEW Workspace order (no payment gateway call, nothing charged) with
+2. **`issue_charge` refuses** a NEW Workspace order (no payment gateway call, nothing charged) — right after the
+   contact check (`datos_contacto_faltantes`, set_contact_details), so the questions keep the approved order
+   (admin e-mail and names → invoice → contact → QR) — with
    `workspace_admin_data_missing` and `details = { missing: [...], invalid: [...], problems, next_step }` when the
    admin e-mail / first name / last name are not confirmed, or when there is no contact e-mail OUTSIDE the
    customer's domain (`missing: ["contactEmail"]`, or `invalid: ["contactEmail"]` when the only one is on the domain
    or a subdomain).
 3. **Data sent** to admin add: `order-id` (provider order id), `email-address` (admin), `first-name`, `last-name`,
-   `alternate-email-address` = the order's **contact e-mail** (never asked twice; resolved from the customer's
-   account contacts — verified first —, the lead's e-mail handle, then the invoice delivery e-mail, first one outside
-   the domain), `name` = razón social or the admin's full name, `company` = razón social → admin full name → domain,
+   `alternate-email-address` = the order's **contact e-mail** (never asked twice; resolved from the contact e-mail
+   confirmed in the order's contact step (`order_contacts`, set_contact_details), then the customer's account
+   contacts — verified first —, the lead's e-mail handle and the invoice delivery e-mail: the first one outside the
+   domain), `name` = razón social or the admin's full name, `company` = razón social → admin full name → domain,
    `zip` = `0000`. No `transfer-token` (transfers are handled separately). Request bodies and provider messages are
    never logged; the admin names stay in the order confirmation (erased with the subject).
 4. **After the provider order succeeds** — direct activation after payment AND an order released later from the
@@ -93,8 +96,10 @@ addresses, provider messages or passwords. Privacy: erasure redacts the order co
 
 1. Deploy the code with the flag OFF (`OT_RC_ADMIN_SETUP_ENABLED=false`, default) and run the migration:
    `pnpm migrate` (or `node dist/cli/migrate.js`) → applies `012_workspace_setups.sql`.
-2. Make sure the contact step stores a contact e-mail outside the customer's domain before the QR (web and
-   WhatsApp); otherwise `issue_charge` refuses new Workspace orders once the flag is on.
+2. The contact step (`set_contact_details`, migration `011_order_contacts.sql`) stores a contact e-mail outside the
+   customer's domain before the QR: web always, WhatsApp while `OT_WA_REQUIRE_CONTACT_EMAIL=true` (default). With
+   that flag off, a WhatsApp buyer who gives only the number gets `workspace_admin_data_missing`
+   (`missing: ["contactEmail"]`) once the admin setup flag is on.
 3. Add the cron service (Railway cron, same image and environment as the app, Postgres, `OT_RC_ENABLED=true`):
    command `node dist/cli/rc-workspace-setup.js` (`pnpm rc:workspace-setup`; `--no-dns` skips the DNS watch),
    schedule `*/15 * * * *`. The server also retries due admin calls and notices every 5 minutes.
@@ -102,3 +107,9 @@ addresses, provider messages or passwords. Privacy: erasure redacts the order co
    step.
 5. Watch the board for `workspace_admin_setup_failed`, `workspace_account_notice_failed` and
    `workspace_domain_not_verified`. Rollback: set the flag to `false` (rows stay; nothing else reads them).
+
+## Follow-ups
+
+- WhatsApp «cuenta creada» notice once the template is approved by Meta (not built now; today the notice goes by
+  e-mail to the contact e-mail only).
+- Confirm on the next real order that any provider status other than Active means the admin is still pending.
