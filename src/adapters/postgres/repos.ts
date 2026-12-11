@@ -539,6 +539,13 @@ const GATE_PATCH_COLUMNS: Record<string, string> = {
   releasedAt: 'released_at',
   updatedAt: 'updated_at',
 };
+/**
+ * SQL predicate on `rc_reservations r`: the reservation's gate is in currency `param` (a reservation has its
+ * gate's currency); one whose gate is missing still counts (conservative).
+ */
+const RESERVATION_IN_CURRENCY = (param: string) =>
+  `NOT EXISTS (SELECT 1 FROM rc_order_gates g WHERE g.order_id = r.order_id AND g.currency <> ${param}::text)`;
+
 const RESERVATION_PATCH_COLUMNS: Record<string, string> = {
   status: 'status',
   expiresAt: 'expires_at',
@@ -3158,12 +3165,12 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
         );
         return r.rowCount === 1;
       },
-      async sumActiveReservations(at, exclude = null) {
+      async sumActiveReservations(at, currency, exclude = null) {
         const r = await q(
-          `SELECT COALESCE(SUM(amount_minor), 0) AS s FROM rc_reservations
-           WHERE status = 'active' AND (expires_at IS NULL OR expires_at > $1)
-             AND ($2::text IS NULL OR order_id <> $2)`,
-          [at, exclude],
+          `SELECT COALESCE(SUM(r.amount_minor), 0) AS s FROM rc_reservations r
+           WHERE r.status = 'active' AND (r.expires_at IS NULL OR r.expires_at > $1)
+             AND ($2::text IS NULL OR r.order_id <> $2) AND ${RESERVATION_IN_CURRENCY('$3')}`,
+          [at, exclude, currency],
         );
         return num(r.rows[0]?.s ?? 0);
       },
@@ -3174,17 +3181,21 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
           [at],
           toReservation,
         ),
-      reservationTotals: async () =>
+      reservationTotals: async (currency) =>
         (
           await q(
-            `SELECT status, COUNT(*) AS n, COALESCE(SUM(amount_minor), 0) AS s
-             FROM rc_reservations GROUP BY status ORDER BY status`,
+            `SELECT r.status, COUNT(*) AS n, COALESCE(SUM(r.amount_minor), 0) AS s
+             FROM rc_reservations r WHERE ${RESERVATION_IN_CURRENCY('$1')}
+             GROUP BY r.status ORDER BY r.status`,
+            [currency],
           )
         ).rows.map((r) => ({ status: r.status, count: num(r.n), sumMinor: num(r.s) })),
-      async awaitingBalanceTotals() {
+      async awaitingBalanceTotals(currency) {
         const r = await q(
           `SELECT COUNT(*) AS n, COALESCE(SUM(g.required_minor), 0) AS s
-           FROM rc_order_gates g JOIN orders o ON o.id = g.order_id WHERE o.state = 'awaiting_balance'`,
+           FROM rc_order_gates g JOIN orders o ON o.id = g.order_id
+           WHERE o.state = 'awaiting_balance' AND g.currency = $1`,
+          [currency],
         );
         return { count: num(r.rows[0]?.n ?? 0), sumRequiredMinor: num(r.rows[0]?.s ?? 0) };
       },

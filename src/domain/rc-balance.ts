@@ -6,8 +6,8 @@ import type { Quote } from './model.js';
  * Reseller provider wholesaler balance gate: pure rules (no I/O). Every provider-side amount (balance,
  * reservations, ledger, cost, required, caps once converted, thresholds) is an integer number of minor
  * units of the reseller provider ACCOUNT CURRENCY (`OT_RC_ACCOUNT_CURRENCY`, default BOB — the currency the
- * reseller provider bills the wallet in). Caps are business policy defined in USD and converted with the
- * USD→account FX rate at each check. FX rates are fixed-point integers scaled by 1e6 ("micros"). Nothing here
+ * wallet is actually held in, whatever code the balance API labels it with: OT_RC_REPORTED_CURRENCY_LABEL).
+ * Caps are business policy defined in USD and converted with the USD→account FX rate at each check. FX rates are fixed-point integers scaled by 1e6 ("micros"). Nothing here
  * moves money.
  */
 
@@ -149,7 +149,8 @@ export function monthlyCostPerSeat(entry: RcCostEntry): number | null {
  * The quote amount in the account currency (fallback cost): the charged amount when charged in the
  * account currency, else the list total when listed in it; USD amounts are converted with the effective
  * USD→account rate (rounded up); with a USD account, non-USD quotes are converted back at the price
- * table's rate (no buffer). Null when not derivable.
+ * table's rate (no buffer), else — no FX in the quote — at `quoteRateMicros` (USD → quote currency, the
+ * stored admin rate), rounded UP so the cost is never understated. Null when not derivable.
  */
 export function quoteAccountEquivalentMinor(
   quote: Pick<
@@ -158,6 +159,7 @@ export function quoteAccountEquivalentMinor(
   >,
   accountCurrency: string,
   usdRateMicros: bigint,
+  quoteRateMicros: bigint | null = null,
 ): number | null {
   const listTotal = quote.listUnitPriceMinor * quote.billableUnits;
   if (quote.currency === accountCurrency) return quote.amountMinor;
@@ -165,6 +167,8 @@ export function quoteAccountEquivalentMinor(
   if (accountCurrency === 'USD') {
     if (quote.fx && quote.fx.from === 'USD' && quote.fx.to === quote.currency)
       return toSafeNumber(ceilDiv(BigInt(quote.amountMinor) * RATE_SCALE, BigInt(quote.fx.rateMicros)));
+    if (quoteRateMicros !== null && quoteRateMicros > 0n)
+      return toSafeNumber(ceilDiv(BigInt(quote.amountMinor) * RATE_SCALE, quoteRateMicros));
     return null;
   }
   if (quote.currency === 'USD') return usdToAccountMinorCeil(quote.amountMinor, usdRateMicros);
@@ -307,7 +311,7 @@ export interface FinanceWebhookPayload {
   delivery_id: string;
   /** ISO 8601 UTC. */
   occurred_at: string;
-  /** Currency of every amount in `order` and `balance` (the reseller provider account currency, e.g. BOB). */
+  /** Currency of every amount in `order` and `balance` (the reseller provider account currency, e.g. USD). */
   currency: string;
   order: {
     ref: string;

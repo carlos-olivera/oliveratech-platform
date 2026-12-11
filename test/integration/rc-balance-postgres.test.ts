@@ -200,7 +200,30 @@ describe.skipIf(!DATABASE_URL)('Reseller provider balance gate on Postgres (inte
     const h2 = await pgHarness(pool, client, clock, false);
     const quotes = await Promise.all([newQuote(h1), newQuote(h2), newQuote(h1), newQuote(h2)]);
     expect(quotes.map((q) => q.data.fulfillment_mode).filter((m) => m === 'reserved')).toHaveLength(1);
-    expect(await h1.repos.rc.sumActiveReservations(clock.now())).toBe(2640);
+    expect(await h1.repos.rc.sumActiveReservations(clock.now(), 'BOB')).toBe(2640);
+  });
+
+  it('sums never mix currencies: a reservation has its gate currency; awaiting totals by currency', async () => {
+    const pool = await freshPool();
+    const client = fakeRc(1_000_00);
+    const clock = new ManualClock('2026-03-10T12:00:00.000Z');
+    const h = await pgHarness(pool, client, clock);
+    const a = await newQuote(h);
+    const b = await newQuote(h);
+    expect([a.data.fulfillment_mode, b.data.fulfillment_mode]).toEqual(['reserved', 'reserved']);
+    client.setBalance(0);
+    await paidOrder(h); // BOB awaiting 26.40
+    // A row kept from a period with another account currency (never restated).
+    await pool.query(`UPDATE rc_order_gates SET currency = 'USD' WHERE order_id = $1`, [b.orderId]);
+    const now = clock.now();
+    expect(await h.repos.rc.sumActiveReservations(now, 'BOB')).toBe(2640);
+    expect(await h.repos.rc.sumActiveReservations(now, 'USD')).toBe(2640);
+    expect(await h.repos.rc.sumActiveReservations(now, 'USD', b.orderId)).toBe(0);
+    expect(await h.repos.rc.reservationTotals('USD')).toEqual([
+      { status: 'active', count: 1, sumMinor: 2640 },
+    ]);
+    expect(await h.repos.rc.awaitingBalanceTotals('BOB')).toEqual({ count: 1, sumRequiredMinor: 2640 });
+    expect(await h.repos.rc.awaitingBalanceTotals('USD')).toEqual({ count: 0, sumRequiredMinor: 0 });
   });
 
   it('concurrent release runs on two instances never double-activate (SKIP LOCKED + attempt row)', async () => {

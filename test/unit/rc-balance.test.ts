@@ -183,6 +183,39 @@ describe('Reseller provider gate: pure rules', () => {
     ).toBeNull();
   });
 
+  it('fallback, USD account, quote charged in BOB without FX: converted at the stored USD→BOB rate, rounded UP', () => {
+    const bobQuote = {
+      amountMinor: 24_024,
+      currency: 'BOB',
+      billableUnits: 24,
+      listCurrency: 'BOB',
+      listUnitPriceMinor: 1001,
+      fx: null,
+    };
+    // No rate known: still unknown (→ cap_review), as before.
+    expect(quoteAccountEquivalentMinor(bobQuote, 'USD', 1_000_000n)).toBeNull();
+    expect(quoteAccountEquivalentMinor(bobQuote, 'USD', 1_000_000n, null)).toBeNull();
+    // Bs 240.24 / 10.00 = USD 24.024 → 2403 cents (never understated).
+    expect(quoteAccountEquivalentMinor(bobQuote, 'USD', 1_000_000n, 10_000_000n)).toBe(2403);
+    // Exact division stays exact: Bs 240.00 / 10.00 = USD 24.00.
+    expect(
+      quoteAccountEquivalentMinor({ ...bobQuote, amountMinor: 24_000 }, 'USD', 1_000_000n, 10_000_000n),
+    ).toBe(2400);
+    // A non-integer rate (fictitious 6.960000): 24 024 / 6.96 = 3451.72… → 3452.
+    expect(quoteAccountEquivalentMinor(bobQuote, 'USD', 1_000_000n, 6_960_000n)).toBe(3452);
+    // The FX the quote carries still wins over the stored rate.
+    expect(
+      quoteAccountEquivalentMinor(
+        { ...bobQuote, fx: { from: 'USD', to: 'BOB', rateMicros: '7000000', bufferBps: 250 } },
+        'USD',
+        1_000_000n,
+        10_000_000n,
+      ),
+    ).toBe(3432);
+    // A BOB account ignores the extra rate (the charged amount is already in the account currency).
+    expect(quoteAccountEquivalentMinor(bobQuote, 'BOB', 10_000_000n, 99_000_000n)).toBe(24_024);
+  });
+
   it('caps per order and per day (account currency); low-balance default', () => {
     const caps = { maxOrderMinor: 100_000, maxDayMinor: 400_000 };
     expect(checkCaps(100_000, 0, caps)).toEqual({ ok: true });
@@ -192,6 +225,9 @@ describe('Reseller provider gate: pure rules', () => {
     expect(defaultLowBalanceMinor({ 'ws-standard': { new: 600, renewal: 500 } }, 10_000_000n)).toBe(14_400);
     // No ws-standard entry: the USD fallback (150) at the rate (Bs 1500.00, the example threshold).
     expect(defaultLowBalanceMinor({}, 10_000_000n)).toBe(150_000);
+    // USD account (identity rate, cost table in USD cents): thresholds are in USD.
+    expect(defaultLowBalanceMinor({ 'ws-standard': 70 }, 1_000_000n)).toBe(1_680);
+    expect(defaultLowBalanceMinor({}, 1_000_000n)).toBe(150_00);
   });
 
   it('pending-balance notice: exact text, ETA phrase by business hours, invoice sentence only with an invoice', () => {
@@ -613,7 +649,7 @@ describe('Reseller provider gate: reservations are race-safe and expire', () => 
     const quotes = await Promise.all([newQuote(h), newQuote(h), newQuote(h)]);
     const modes = quotes.map((q) => q.data.fulfillment_mode).sort();
     expect(modes).toEqual(['pending_balance', 'pending_balance', 'reserved']);
-    expect(await h.repos.rc.sumActiveReservations(h.clock.now())).toBe(2640);
+    expect(await h.repos.rc.sumActiveReservations(h.clock.now(), 'BOB')).toBe(2640);
   });
 
   it('an expired reservation is released (ledger) and frees the balance for the next quote', async () => {
@@ -630,6 +666,66 @@ describe('Reseller provider gate: reservations are race-safe and expire', () => 
     );
     expect(release).toMatchObject({ amountMinor: 2640, detail: 'expired' });
     expect((await h.repos.rc.getGate(a.orderId))?.releasedAt).not.toBeNull();
+  });
+});
+
+describe('Reseller provider sums never mix currencies', () => {
+  it('reservations, awaiting totals and the day cap count only rows of the requested currency', async () => {
+    const h = await createHarness({ rc: { balanceMinor: 1_000_00 } });
+    const reserved = await newQuote(h); // BOB gate + active reservation 26.40
+    h.rcClient?.setBalance(0);
+    const awaitingBob = await paidOrder(h); // BOB gate, awaiting 26.40, no reservation
+    expect(await state(h, awaitingBob.orderId)).toBe('awaiting_balance');
+    // Rows kept from a period with another account currency (fictitious, never restated): USD gate + reservation.
+    const now = h.clock.now();
+    const gate = await h.repos.rc.getGate(reserved.orderId);
+    if (!gate) throw new Error('gate expected');
+    const usdId = 'ord_usd_era_fixture';
+    await h.repos.rc.insertGate({
+      ...gate,
+      orderId: usdId,
+      currency: 'USD',
+      requiredMinor: 9_99,
+      costMinor: 9_08,
+    });
+    await h.repos.rc.insertReservation({
+      id: 'rcr_usd_era_fixture',
+      orderId: usdId,
+      amountMinor: 9_99,
+      status: 'active',
+      expiresAt: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    expect(await h.repos.rc.sumActiveReservations(now, 'BOB')).toBe(2640);
+    expect(await h.repos.rc.sumActiveReservations(now, 'USD')).toBe(9_99);
+    expect(await h.repos.rc.sumActiveReservations(now, 'USD', usdId)).toBe(0);
+    expect((await h.repos.rc.reservationTotals('USD')).find((r) => r.status === 'active')?.sumMinor).toBe(
+      9_99,
+    );
+    expect((await h.repos.rc.reservationTotals('BOB')).find((r) => r.status === 'active')?.sumMinor).toBe(
+      2640,
+    );
+    expect(await h.repos.rc.awaitingBalanceTotals('BOB')).toEqual({ count: 1, sumRequiredMinor: 2640 });
+    expect(await h.repos.rc.awaitingBalanceTotals('USD')).toEqual({ count: 0, sumRequiredMinor: 0 });
+    const day = { from: new Date(now.getTime() - 3_600_000), to: new Date(now.getTime() + 3_600_000) };
+    expect(await h.repos.rc.sumRequiredCreatedBetween(day.from, day.to, 'USD')).toBe(9_99);
+    // The service reads its own (BOB) rows only: the USD reservation does not shrink the BOB balance.
+    expect((await h.services.rc?.snapshot())?.reservedMinor).toBe(2640);
+
+    // A reservation whose gate is missing has no known currency: it still counts (conservative).
+    await h.repos.rc.insertReservation({
+      id: 'rcr_gateless_fixture',
+      orderId: 'ord_gateless_fixture',
+      amountMinor: 1_00,
+      status: 'active',
+      expiresAt: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+    expect(await h.repos.rc.sumActiveReservations(now, 'BOB')).toBe(2740);
+    expect(await h.repos.rc.sumActiveReservations(now, 'USD')).toBe(10_99);
   });
 });
 

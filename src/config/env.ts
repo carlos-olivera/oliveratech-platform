@@ -197,7 +197,11 @@ export const NON_PRODUCTION_DEFAULTS = {
 type NonProductionDefaulted = keyof typeof NON_PRODUCTION_DEFAULTS;
 
 /** Fills the unset NON_PRODUCTION_DEFAULTS keys (production has already failed if a required one is unset). */
-function withNonProductionDefaults<T extends { [K in NonProductionDefaulted]?: unknown }>(c: T) {
+function withNonProductionDefaults<
+  T extends { NODE_ENV: string; OT_RC_ACCOUNT_CURRENCY: string } & {
+    [K in NonProductionDefaulted]?: unknown;
+  },
+>(c: T) {
   const d = NON_PRODUCTION_DEFAULTS;
   return {
     ...c,
@@ -219,8 +223,13 @@ function withNonProductionDefaults<T extends { [K in NonProductionDefaulted]?: u
     OT_RC_LIMITS_CEILING_DAY_USD:
       (c.OT_RC_LIMITS_CEILING_DAY_USD as number | undefined) ?? d.OT_RC_LIMITS_CEILING_DAY_USD,
     OT_RC_LOW_BALANCE: (c.OT_RC_LOW_BALANCE as string | undefined) ?? d.OT_RC_LOW_BALANCE,
+    // Production with a USD account does not require it: left unset there (never the fictitious figure),
+    // so a BOB quote converted for the fallback cost uses only a rate the operator set.
     OT_RC_FX_USD_BOB_FALLBACK:
-      (c.OT_RC_FX_USD_BOB_FALLBACK as string | undefined) ?? d.OT_RC_FX_USD_BOB_FALLBACK,
+      (c.OT_RC_FX_USD_BOB_FALLBACK as string | undefined) ??
+      (c.NODE_ENV === 'production' && c.OT_RC_ACCOUNT_CURRENCY === 'USD'
+        ? undefined
+        : d.OT_RC_FX_USD_BOB_FALLBACK),
   };
 }
 
@@ -550,6 +559,18 @@ const schema = z
         .regex(/^[A-Z]{3}$/, 'must be an ISO 4217 code such as BOB')
         .optional(),
     ).default('BOB'),
+    /**
+     * Currency code the reseller provider writes next to the balance (`sellingcurrencysymbol`) when it differs
+     * from the currency the wallet is actually held in (e.g. the label says BOB while the panel shows USD).
+     * A balance with this label is read as OT_RC_ACCOUNT_CURRENCY; any other label fails closed. Unset = the
+     * account currency.
+     */
+    OT_RC_REPORTED_CURRENCY_LABEL: unsetIfEmpty(
+      z
+        .string()
+        .regex(/^[A-Z]{3}$/, 'must be a 3-letter ISO 4217-style code such as BOB')
+        .optional(),
+    ),
     OT_RC_API_KEY: unsetIfEmpty(z.string().min(16).max(256).optional()),
     OT_RC_REGION: unsetIfEmpty(
       z
@@ -586,7 +607,9 @@ const schema = z
     OT_RC_LOW_BALANCE: unsetIfEmpty(decimal2.optional()),
     /**
      * USD → account-currency rate (official BCB rate, set by the operator) used until a stored rate exists,
-     * and as the first ±10 % reference. Required in production when the account currency is not USD.
+     * and as the first ±10 % reference. Required in production when the account currency is not USD; with a
+     * USD account it is optional and only converts BOB quotes for the fallback cost when no USD/BOB rate is
+     * stored.
      */
     OT_RC_FX_USD_BOB_FALLBACK: rate6Optional,
     /** Absolute bounds of any stored/fallback rate (applied even with force). */
@@ -855,8 +878,9 @@ const schema = z
     const rateNum = (v: string) => Number(v);
     req(rateNum(c.OT_RC_FX_MIN) < rateNum(c.OT_RC_FX_MAX), 'OT_RC_FX_MIN', 'must be lower than OT_RC_FX_MAX');
     req(
-      rateNum(d.OT_RC_FX_USD_BOB_FALLBACK) >= rateNum(c.OT_RC_FX_MIN) &&
-        rateNum(d.OT_RC_FX_USD_BOB_FALLBACK) <= rateNum(c.OT_RC_FX_MAX),
+      d.OT_RC_FX_USD_BOB_FALLBACK === undefined ||
+        (rateNum(d.OT_RC_FX_USD_BOB_FALLBACK) >= rateNum(c.OT_RC_FX_MIN) &&
+          rateNum(d.OT_RC_FX_USD_BOB_FALLBACK) <= rateNum(c.OT_RC_FX_MAX)),
       'OT_RC_FX_USD_BOB_FALLBACK',
       'must be within OT_RC_FX_MIN..OT_RC_FX_MAX',
     );

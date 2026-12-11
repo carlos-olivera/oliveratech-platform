@@ -160,10 +160,29 @@ export class RcLimitsService {
     return `USD/${this.s.accountCurrency}`;
   }
 
+  /** OT_RC_FX_USD_BOB_FALLBACK; config validation guarantees it whenever FX applies. */
+  private get fallbackRateMicros(): bigint {
+    if (this.s.fx.fallbackRateMicros === null) throw new Error('OT_RC_FX_USD_BOB_FALLBACK is not configured');
+    return this.s.fx.fallbackRateMicros;
+  }
+
   /** Last known rate (synchronous: e-mail equivalents, thresholds); the fallback before the first read. */
   lastRateMicros(): bigint {
     if (!this.fxApplies) return RATE_SCALE;
-    return this.cache?.value.fx.rateMicros ?? this.s.fx.fallbackRateMicros;
+    return this.cache?.value.fx.rateMicros ?? this.fallbackRateMicros;
+  }
+
+  /**
+   * USD → `currency` rate used to convert a USD account's fallback cost of a quote charged in `currency`
+   * without FX in the quote: the stored `USD/<currency>` rate (set through the FX admin endpoint / CLI while
+   * the account currency was that currency), else OT_RC_FX_USD_BOB_FALLBACK for BOB when configured. Null
+   * otherwise, and always null when the account currency is not USD (the caps rate already converts).
+   */
+  async quoteRateMicros(currency: string): Promise<bigint | null> {
+    if (this.fxApplies || currency === 'USD') return null;
+    const row = await this.ctx.repos.rc.getFxRate(`USD/${currency}`);
+    if (row) return row.rateMicros;
+    return currency === 'BOB' ? this.s.fx.fallbackRateMicros : null;
   }
 
   invalidate(): void {
@@ -201,7 +220,7 @@ export class RcLimitsService {
     if (!row)
       return {
         pair: this.pair,
-        rateMicros: this.s.fx.fallbackRateMicros,
+        rateMicros: this.fallbackRateMicros,
         source: 'env_fallback',
         sourceUrl: null,
         rateDate: null,
@@ -377,14 +396,17 @@ export class RcLimitsService {
           request_id: null,
           actor: null,
         },
-        await this.ctx.repos.rc.sumActiveReservations(now),
+        await this.ctx.repos.rc.sumActiveReservations(now, this.s.accountCurrency),
       );
     });
   }
 
   private notifyLimits(limits: FinanceWebhookLimits): void {
     this.alerts.track(limits.kind === 'limits' ? 'rc.limits.changed' : 'rc.limits.reverted', async () =>
-      this.alerts.limitsChanged(limits, await this.ctx.repos.rc.sumActiveReservations(this.ctx.clock.now())),
+      this.alerts.limitsChanged(
+        limits,
+        await this.ctx.repos.rc.sumActiveReservations(this.ctx.clock.now(), this.s.accountCurrency),
+      ),
     );
   }
 
@@ -465,7 +487,7 @@ export class RcLimitsService {
       stale_after_hours: Math.round(this.s.fx.staleAfterMs / HOUR_MS),
       max_change_pct: this.s.fx.maxChangePct,
       bounds: { min: rateToString(this.s.fx.minRateMicros), max: rateToString(this.s.fx.maxRateMicros) },
-      fallback_rate: rateToString(this.s.fx.fallbackRateMicros),
+      fallback_rate: rateToString(this.fallbackRateMicros),
       effective_caps: this.capsView(e),
       audit: audit.map((x) => this.auditView(x)),
     };
@@ -870,7 +892,7 @@ export class RcLimitsService {
             request_id: req.id,
             actor: input.actor,
           },
-          await this.ctx.repos.rc.sumActiveReservations(this.ctx.clock.now()),
+          await this.ctx.repos.rc.sumActiveReservations(this.ctx.clock.now(), this.s.accountCurrency),
         ),
       );
     return result(p, 'ok', auditId);
