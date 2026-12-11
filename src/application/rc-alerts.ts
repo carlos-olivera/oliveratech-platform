@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { monthsEs } from '../domain/customer-copy.js';
 import type { Order } from '../domain/model.js';
 import {
   accountToUsdMinorFloor,
@@ -135,7 +136,7 @@ export class RcAlerts {
       `Pedido: ${order.id}`,
       `Plan: ${order.sku}`,
       `Cantidad: ${order.quantity}`,
-      `Plazo: ${order.termMonths ?? '-'} meses`,
+      `Plazo: ${order.termMonths ? monthsEs(order.termMonths) : '-'}`,
       `Costo requerido (incluye margen): ${this.money(gate.requiredMinor)} (${gate.costSource})`,
       `Saldo actual del proveedor reseller: ${snap.balanceMinor === null ? 'no disponible' : this.money(snap.balanceMinor)}`,
       `Reservado: ${this.money(snap.reservedMinor)}`,
@@ -240,7 +241,7 @@ export class RcAlerts {
           `Pedido en el proveedor reseller: ${rcOrderId}`,
           `Plan: ${order.sku}`,
           `Cantidad: ${order.quantity}`,
-          `Plazo: ${order.termMonths ?? '-'} meses`,
+          `Plazo: ${order.termMonths ? monthsEs(order.termMonths) : '-'}`,
           'Código: rc_autorenew_on',
         ],
       ),

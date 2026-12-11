@@ -6,6 +6,11 @@ import type { OrderState } from './order/state-machine.js';
  * states, KB doc ids) are never sent to the customer as-is.
  */
 
+/** A term in months, singular for one (`1 mes`, `12 meses`). */
+export const monthsEs = (n: number): string => (n === 1 ? '1 mes' : `${n} meses`);
+/** English counterpart of `monthsEs` (`1 month`, `12 months`). */
+export const monthsEn = (n: number): string => (n === 1 ? '1 month' : `${n} months`);
+
 /** Short Spanish label per order state. A Record so a new OrderState fails typecheck until labelled. */
 export const ORDER_STATE_LABELS_ES: Readonly<Record<OrderState, string>> = {
   draft: 'en preparación',

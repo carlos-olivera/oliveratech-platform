@@ -3,6 +3,8 @@ import {
   CHARGE_EXPIRY_MISSING_ES,
   CHARGE_REFERENCE_MISSING_ES,
   licenseActiveWhatsAppCopy,
+  monthsEn,
+  monthsEs,
   orderStateLabelEs,
   policyLabelEs,
   renewalReminderCopy,
@@ -82,8 +84,8 @@ export class MessagingService {
         const until = formatBoliviaDateTime(quote.validUntil);
         const params = [quote.id, item, formatMoney(quote), until, policies];
         const body = es
-          ? `Cotización ${quote.id}: ${order.productType}/${order.sku} × ${quote.quantity}${quote.termMonths ? ` (${quote.termMonths} meses)` : ''}. Total: ${formatMoney(quote)}. Válida hasta ${until}. Condiciones aplicables: ${policies}.`
-          : `Quote ${quote.id}: ${order.productType}/${order.sku} × ${quote.quantity}${quote.termMonths ? ` (${quote.termMonths} months)` : ''}. Total: ${formatMoney(quote)}. Valid until ${until}. Applicable conditions: ${policies}.`;
+          ? `Cotización ${quote.id}: ${order.productType}/${order.sku} × ${quote.quantity}${quote.termMonths ? ` (${monthsEs(quote.termMonths)})` : ''}. Total: ${formatMoney(quote)}. Válida hasta ${until}. Condiciones aplicables: ${policies}.`
+          : `Quote ${quote.id}: ${order.productType}/${order.sku} × ${quote.quantity}${quote.termMonths ? ` (${monthsEn(quote.termMonths)})` : ''}. Total: ${formatMoney(quote)}. Valid until ${until}. Applicable conditions: ${policies}.`;
         return { body, params };
       }
       case 'charge_qr_link': {

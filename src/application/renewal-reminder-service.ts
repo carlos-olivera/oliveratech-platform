@@ -27,7 +27,7 @@ export interface ReminderPlanItem {
 
 /**
  * Renewal reminders (no auto-renew anywhere). For each subscription expiring in 30/15/7/1 La Paz
- * calendar days, creates outbox items: e-mail to the customer's VERIFIED admin/billing e-mails at every
+ * calendar days (terms under 12 months, i.e. the monthly plan: 7/1 only), creates outbox items: e-mail to the customer's VERIFIED admin/billing e-mails at every
  * milestone, WhatsApp only at 1 day with an approved utility template. Idempotent per subscription
  * cycle (expires_at), milestone, channel and recipient.
  *
@@ -54,7 +54,7 @@ export class RenewalReminderService {
     );
     const items: ReminderPlanItem[] = [];
     for (const sub of subs) {
-      const m = dueMilestone(sub.expiresAt, now);
+      const m = dueMilestone(sub.expiresAt, now, sub.termMonths);
       if (m === null) continue;
       try {
         items.push(...(await this.forSubscription(sub, m, opts.dryRun)));

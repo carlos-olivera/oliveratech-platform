@@ -278,10 +278,18 @@ export function daysLeft(expiresAt: Date, now: Date): number {
   return Math.round((b - a) / 86_400_000);
 }
 
-/** The reminder milestone due today for a subscription, if any (La Paz calendar days). */
-export function dueMilestone(expiresAt: Date, now: Date): ReminderMilestone | null {
+/** Milestones of a subscription term: annual (≥ 12 months) 30/15/7/1 days; shorter terms (monthly) 7/1 only. */
+export function reminderMilestones(termMonths: number): readonly ReminderMilestone[] {
+  return termMonths >= 12 ? REMINDER_MILESTONES : [7, 1];
+}
+
+/**
+ * The reminder milestone due today for a subscription, if any (La Paz calendar days). `termMonths` defaults to
+ * the annual set; a subscription with a term under 12 months gets only the 7- and 1-day milestones.
+ */
+export function dueMilestone(expiresAt: Date, now: Date, termMonths = 12): ReminderMilestone | null {
   const d = daysLeft(expiresAt, now);
-  return (REMINDER_MILESTONES as readonly number[]).includes(d) ? (d as ReminderMilestone) : null;
+  return (reminderMilestones(termMonths) as readonly number[]).includes(d) ? (d as ReminderMilestone) : null;
 }
 
 /** WhatsApp reminders only for the last milestone (1 day); e-mail for all. */
