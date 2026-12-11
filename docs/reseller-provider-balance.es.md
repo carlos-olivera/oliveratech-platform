@@ -13,27 +13,60 @@ liberación responde 404. El aprovisionamiento pasa por el `WorkspaceWholesaler`
 
 ## 0. Modelo de monedas (leer primero)
 
-- **La moneda de la cuenta del proveedor reseller es BOB.** Una llamada de saldo en vivo de solo lectura (a través del proxy)
-  responde con `sellingcurrencysymbol` = `"BOB"` más los campos `sellingcurrencybalance` y
-  `sellingcurrencylockedbalance`: el proveedor lleva nuestra billetera (moneda contable y de venta) en bolivianos. Todo
-  monto del lado del proveedor — saldo, reservas, libro mayor, costo, `required`, los topes convertidos, el umbral de
-  saldo bajo, los montos del webhook y del correo, las respuestas de liberación y de conciliación — es un número
-  entero de unidades menores (centavos) de `OT_RC_ACCOUNT_CURRENCY` (por defecto `BOB`). `rc_order_gates` y
-  `rc_ledger` registran la moneda por fila, tal como era en ese momento (nunca se reexpresa).
-- **El tipo de cambio interno del proveedor.** El proveedor cobra la billetera en BOB con su propio tipo de cambio USD→BOB, que
-  difiere del tipo de cambio oficial del BCB (y de cualquier tipo de cambio histórico fijo). Por eso la tabla de
-  costos se toma directamente en centavos de BOB del `reseller-price.json` del proveedor (precio en la moneda de la
-  cuenta), nunca convertida desde USD por nosotros.
-- **Los topes son política del negocio en USD** (`OT_RC_MAX_ORDER_USD` / `_DAY_USD`, o la fila de la base de datos
-  de la §13) y se convierten a la moneda de la cuenta en cada verificación con el **tipo de cambio USD/BOB
-  guardado** (tipo de cambio oficial del BCB, actualizado a diario por el agente CEO, §13):
-  `cap_minor = floor(cap_usd_minor × rate_micros / 10^6)`, aritmética entera exacta (el tipo de cambio como
-  entero de punto fijo con 6 decimales). Ejemplo: `<order-cap-usd>` × `<rate>` → `<order-cap-bob>` por pedido,
-  `<day-cap-usd>` × `<rate>` → `<day-cap-bob>` por día.
-- **Falla cerrado:** un saldo informado en otra moneda que `OT_RC_ACCOUNT_CURRENCY` nunca se compara — se trata
-  como ilegible (`rc_currency_mismatch`, registrado en el log) → pending_balance / awaiting_balance. Un control
-  creado en otra moneda queda retenido para personas (`rc_currency_mismatch`). Con `OT_RC_ACCOUNT_CURRENCY=USD`
-  el tipo de cambio es 1 y los endpoints de tipo de cambio responden 404.
+- **Moneda de la cuenta = la moneda en la que realmente está la billetera** (`OT_RC_ACCOUNT_CURRENCY`, por
+  defecto `BOB`; verifíquela en el panel de operador del proveedor). Todo monto del lado del proveedor — saldo,
+  reservas, libro mayor, costo, `required`, los topes convertidos, el umbral de saldo bajo, los montos del webhook
+  y del correo, las respuestas de liberación y de conciliación — es un número entero de unidades menores
+  (centavos) de esa moneda. `rc_order_gates` y `rc_ledger` registran la moneda por fila, tal como era en ese
+  momento (nunca se reexpresa); una reserva tiene la moneda de su control.
+- **La etiqueta del saldo puede estar mal.** La llamada de saldo de solo lectura responde `sellingcurrencysymbol`
+  más `sellingcurrencybalance` / `sellingcurrencylockedbalance`. El símbolo es una etiqueta, no necesariamente la
+  moneda real de la billetera: una billetera en USD (como muestra el panel de operador) puede venir etiquetada
+  `"BOB"`. La etiqueta se acepta cuando es igual a `OT_RC_REPORTED_CURRENCY_LABEL` (por defecto:
+  `OT_RC_ACCOUNT_CURRENCY`); los montos se leen entonces **en la moneda de la cuenta**, nunca se convierten.
+  Cuando ambas difieren se registra una línea `info` al arrancar (ambos códigos, sin cifras). La respuesta de
+  alta de pedido no trae moneda: su `sellingamount` se lee en la moneda de la cuenta.
+- **Los tipos de cambio internos del proveedor.** El proveedor valora la billetera con sus propios tipos de
+  cambio, que difieren del oficial del BCB. Por eso la tabla de costos se toma directamente del
+  `reseller-price.json` del proveedor en la moneda de la cuenta (unidades menores por puesto-mes), nunca
+  convertida por nosotros.
+- **Los topes son política del negocio en USD** (`OT_RC_MAX_ORDER_USD` / `_DAY_USD`, o la fila de la base de
+  datos de la §13). Con una cuenta que no es USD se convierten en cada verificación con el **tipo de cambio
+  USD/<cuenta> guardado** (oficial del BCB, §13): `cap_minor = floor(cap_usd_minor × rate_micros / 10^6)`,
+  aritmética entera exacta (el tipo de cambio como entero de punto fijo con 6 decimales). Ejemplo:
+  `<order-cap-usd>` × `<rate>` → `<order-cap-bob>` por pedido. Con una cuenta en USD el tipo de cambio es 1 y
+  los endpoints de tipo de cambio responden 404.
+- **Falla cerrado:** un saldo con una etiqueta distinta de `OT_RC_REPORTED_CURRENCY_LABEL` nunca se compara — se
+  trata como ilegible (`rc_currency_mismatch`, registrado en el log) → pending_balance / awaiting_balance. Un
+  control creado en otra moneda queda retenido para personas (`rc_currency_mismatch`). Las sumas (reservas, tope
+  diario, totales en espera, débitos) solo suman filas de la moneda actual de la cuenta.
+- **Costo de respaldo con una cuenta en USD.** Para un SKU que no está en la tabla de costos el costo es el monto
+  de la cotización en USD: el total de lista en USD; si no, el monto cobrado en BOB convertido con el tipo de
+  cambio de la propia cotización; si no — una cotización en BOB sin tipo de cambio — con el tipo de cambio
+  `USD/BOB` guardado (la fila de la §13 que quedó de cuando la cuenta era BOB); si no,
+  `OT_RC_FX_USD_BOB_FALLBACK` si está definido: `ceil(bob_minor × 10^6 / rate_micros)`, redondeado HACIA ARRIBA
+  (nunca subestimado). Sin tipo de cambio la cotización queda retenida (`rc_cost_unknown`). Mientras la cuenta
+  sea USD los endpoints de tipo de cambio de la §13 responden 404, así que esa fila ya no cambia: mantenga en la
+  tabla de costos todo SKU que venda y el respaldo no se usa.
+
+### Configuración recomendada para una billetera en USD etiquetada BOB
+
+Solo cifras de ejemplo ficticias (las reales se definen en la configuración del despliegue):
+
+```dotenv
+OT_RC_ACCOUNT_CURRENCY=USD              # lo que muestra el panel de operador
+OT_RC_REPORTED_CURRENCY_LABEL=BOB       # lo que la API de saldo escribe en sellingcurrencysymbol
+# centavos de USD por puesto-mes; un número o {"new":n,"renewal":n} (no existen claves por plazo)
+OT_RC_COST_TABLE_JSON={"ws-starter":100,"ws-standard":{"new":200,"renewal":190}}
+OT_RC_LOW_BALANCE=48.00                 # USD (aquí 2 × 12 meses de un puesto ws-standard)
+OT_RC_MAX_ORDER_USD=100                 # los topes siguen en USD; tipo de cambio 1
+OT_RC_MAX_DAY_USD=400
+OT_RC_FX_USD_BOB_FALLBACK=10.00         # opcional: solo convierte cotizaciones en BOB de SKU ausentes de la tabla
+```
+
+Haga el cambio sin nada en curso: `pnpm rc:reconcile` no muestra reservas activas ni pedidos en
+`awaiting_balance`. Las filas creadas en BOB siguen en BOB: quedan fuera de las sumas en USD, y un control en BOB
+que llega a la activación queda retenido para personas (`rc_currency_mismatch`).
 
 ## 1. Flujo
 
@@ -72,14 +105,15 @@ awaiting_human | cancelled`. Cuenta como pagado (`PAID_OR_LATER`, `isOrderPaid`)
 ## 2. Decisiones tomadas donde el encargo dejaba opción
 
 - **Unidad de la tabla de costos**: `OT_RC_COST_TABLE_JSON` es SKU → unidades menores de la moneda de la cuenta
-  (BOB) **por puesto por mes**, ya sea un número (ambas operaciones) o `{ "new": n, "renewal": n }` (la
+  (centavos de BOB o de USD) **por puesto por mes**, ya sea un número (ambas operaciones) o `{ "new": n, "renewal": n }` (la
   `operation` del pedido elige uno); costo = entrada × puestos × meses. La forma de objeto puede agregar
   `"monthly": n` — el costo por puesto de un **plazo de 1 mes** (plan mensual de workspace): un pedido de 1 mes
   cuesta `monthly × puestos`; sin `monthly` recurre al monto de la cotización (`fallback_quote`, conservador) —
   nunca a la cifra mensual del plan anual, que subestima un plazo de 1 mes. Las claves pueden incluir SKU que el
   plugin todavía no vende (`ws-plus`, `ws-enterprise`): no hacen daño. Un SKU sin entrada recurre al monto de la
-  cotización en la moneda de la cuenta (el monto cobrado cuando se cobra en BOB; un monto en USD × el tipo de
-  cambio guardado, redondeado hacia arriba), registrado como `cost_source=fallback_quote`. Si no existe ninguno,
+  cotización en la moneda de la cuenta (el monto cobrado cuando se cobra en ella; un monto en USD × el tipo de
+  cambio guardado, redondeado hacia arriba; con una cuenta en USD, un monto en BOB ÷ el tipo de cambio USD/BOB
+  guardado, redondeado hacia arriba — §0), registrado como `cost_source=fallback_quote`. Si no existe ninguno,
   la cotización queda retenida (`rc_cost_unknown`). Los costos reales viven solo en la configuración del
   despliegue (archivo del propietario), nunca en el repositorio.
 - **Margen**: `required = ceil(cost × (1 + OT_RC_BALANCE_MARGIN_PCT/100))` al centavo. Los topes comparan
@@ -366,14 +400,15 @@ tipo de cambio, auditoría — §13) sigue a la 008.
 | `OT_RC_AUTH_USERID`, `OT_RC_API_KEY`                      | —                            | gestor de secretos; obligatorios en producción cuando está habilitado                                                                                      |
 | `OT_RC_RESELLER_ID`                                       | `OT_RC_AUTH_USERID`          | `reseller-id` de la lectura de saldo (el proveedor lo exige)                                                                                               |
 | `OT_RC_ACCOUNT_CURRENCY`                                  | `BOB`                        | Moneda de la billetera del proveedor reseller; todo monto del proveedor la usa (§0)                                                                        |
+| `OT_RC_REPORTED_CURRENCY_LABEL`                           | `OT_RC_ACCOUNT_CURRENCY`     | 3 letras; etiqueta del saldo leída como la moneda de la cuenta; cualquier otra etiqueta falla cerrado (§0)                                                 |
 | `OT_RC_REGION`                                            | `gbl`                        | segmento de ruta de `/api/gapps/{region}/add.json`                                                                                                         |
 | `OT_RC_CUSTOMER_ID`                                       | —                            | Cliente del proveedor reseller bajo el que se hacen los pedidos; obligatorio en producción                                                                 |
 | `OT_RC_PLAN_MAP_JSON`                                     | —                            | SKU → id de plan del proveedor reseller, p. ej. `{"ws-starter":"<rc-plan-id>"}` (ids del catálogo del proveedor para su región); obligatorio en producción |
-| `OT_RC_COST_TABLE_JSON`                                   | `{}`                         | centavos de BOB por puesto-mes, `n` o `{new,renewal[,monthly]}`; nunca se sube al repositorio                                                              |
+| `OT_RC_COST_TABLE_JSON`                                   | `{}`                         | unidades menores de la moneda de la cuenta por puesto-mes, `n` o `{new,renewal[,monthly]}`; nunca se sube al repositorio                                   |
 | `OT_RC_BALANCE_MARGIN_PCT`                                | obligatorio en prod. (abajo) | margen de seguridad sobre el costo (§2)                                                                                                                    |
 | `OT_RC_MAX_ORDER_USD`, `OT_RC_MAX_DAY_USD`                | obligatorio en prod. (abajo) | USD; valores por defecto mientras no haya fila en la base de datos (§13); pedido ≤ día ≤ techos; definir por despliegue                                    |
 | `OT_RC_LIMITS_CEILING_ORDER_USD`, `…_DAY_USD`             | obligatorio en prod. (abajo) | techos duros en USD de los cambios en tiempo de ejecución; definir por despliegue                                                                          |
-| `OT_RC_FX_USD_BOB_FALLBACK`                               | obligatorio en prod. (abajo) | tipo de cambio USD→moneda de la cuenta hasta que exista uno guardado                                                                                       |
+| `OT_RC_FX_USD_BOB_FALLBACK`                               | obligatorio en prod. (abajo) | tipo de cambio USD→moneda de la cuenta hasta que exista uno guardado; cuenta en USD: opcional, solo costo de respaldo en BOB (§0)                          |
 | `OT_RC_FX_MIN`, `OT_RC_FX_MAX`                            | en el código                 | límites absolutos (también con `force`)                                                                                                                    |
 | `OT_RC_LIMITS_ADMIN_TOKEN`                                | —                            | ≥ 32 caracteres, ≠ token de liberación; no definido → endpoints de la §13 responden 404                                                                    |
 | `OT_RC_LIMITS_RATE_PER_MINUTE`                            | `10`                         | por IP del cliente, antes de la autenticación                                                                                                              |
@@ -390,7 +425,8 @@ una advertencia, así que todo pedido queda en pending_balance y no se compra na
 **Las cifras de política del negocio no tienen valor por defecto en producción.** Con `NODE_ENV=production` y
 `OT_RC_ENABLED=true`, el arranque falla nombrando cada variable sin definir: `OT_RC_BALANCE_MARGIN_PCT`,
 `OT_RC_MAX_ORDER_USD`, `OT_RC_MAX_DAY_USD`, `OT_RC_LIMITS_CEILING_ORDER_USD`, `OT_RC_LIMITS_CEILING_DAY_USD`,
-`OT_RC_LOW_BALANCE` y `OT_RC_FX_USD_BOB_FALLBACK` (salvo que la moneda de la cuenta sea USD). Fuera de producción
+`OT_RC_LOW_BALANCE` y `OT_RC_FX_USD_BOB_FALLBACK` (salvo que la moneda de la cuenta sea USD; entonces queda sin
+definir salvo que se configure — nunca la cifra de ejemplo). Fuera de producción
 toman los valores ficticios de `.env.example` (`NON_PRODUCTION_DEFAULTS` en `src/config/env.ts`); las cifras
 reales viven solo en la configuración del despliegue.
 
@@ -429,8 +465,9 @@ de reenvío HTTP(S) con una IP fija: `OT_RC_PROXY_URL=http://user:pass@host:3128
   `reseller-id` es obligatorio, con el mismo valor que `auth-userid`) → `{"sellingcurrencysymbol":"<currency>",
 "sellingcurrencybalance":<number>,"sellingcurrencylockedbalance":<number>}`. Disponible = saldo − bloqueado,
   acotado en 0, calculado en unidades exactas de 1e-6 y redondeado HACIA ABAJO al centavo; los tres campos son
-  obligatorios (cualquier otra cosa falla cerrado). La moneda se compara con `OT_RC_ACCOUNT_CURRENCY`
-  (`rc_currency_mismatch`). Las credenciales viajan en la query string (como documenta el proveedor): las URL y las query
+  obligatorios (cualquier otra cosa falla cerrado). La moneda se compara con `OT_RC_REPORTED_CURRENCY_LABEL`
+  (por defecto `OT_RC_ACCOUNT_CURRENCY`; `rc_currency_mismatch`) y los montos se leen en la moneda de la cuenta
+  (§0). Las credenciales viajan en la query string (como documenta el proveedor): las URL y las query
   strings nunca se registran en el log (los logs llevan `op`, el estado HTTP y solo un código de motivo — probado
   en las rutas de éxito, error HTTP, timeout y fallo de parseo), y el proxy de reenvío (§9a) solo ve el destino
   del CONNECT.
@@ -461,7 +498,7 @@ de reenvío HTTP(S) con una IP fija: `OT_RC_PROXY_URL=http://user:pass@host:3128
 | Avalanchas de alertas                                          | saldo bajo ≤ 1 cada 12 h; SLA una vez por pedido; alerta de espera una vez por entrada                  |
 | Proxy no definido en producción                                | ninguna llamada directa; `rc_proxy_not_configured`; pending/awaiting; alerta ≤ 1 cada 12 h              |
 | Proxy caído / credenciales incorrectas                         | `rc_unavailable` (red): las mismas rutas de falla cerrada; no se registra nada sobre el proxy           |
-| Saldo en otra moneda                                           | `rc_currency_mismatch`: tratado como ilegible (pending/awaiting), registrado                            |
+| Saldo con una etiqueta de moneda inesperada                    | `rc_currency_mismatch`: tratado como ilegible (pending/awaiting), registrado                            |
 | Tipo de cambio guardado con más de 72 h                        | igual se aplica (las ventas siguen); correo + webhook `rc.fx_rate.stale` ≤ 1 cada 12 h                  |
 | El proveedor reseller informa la renovación automática ACTIVA  | el pedido queda activo; tarea `escalation` por pedido; alerta ≤ 1 cada 12 h; las personas la apagan     |
 | Falla la notificación de cambio de topes                       | se registra; el cambio queda confirmado (las notificaciones van desacopladas)                           |

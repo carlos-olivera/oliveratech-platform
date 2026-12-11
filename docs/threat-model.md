@@ -376,7 +376,7 @@ Only with `OT_RC_ENABLED=true` (details: [reseller-provider-balance.md](reseller
 
 - **Money moved by agents**: impossible by construction. No tool takes amounts or balances; the reseller provider cost comes
   from deployment config (`OT_RC_COST_TABLE_JSON`) or the quote; buying happens only in code after a verified
-  payment, inside caps per order/day (USD policy converted to the BOB wallet currency with the stored FX rate);
+  payment, inside caps per order/day (USD policy converted to the wallet's account currency with the stored FX rate);
   there is no top-up or refund code path. The new MCP tools are
   `accept_activation_notice` (records a customer acceptance, sales/web_attention) and the read-only
   `get_wholesaler_reconciliation` (finance_supervisor/ceo); the forbidden-name list still holds.
@@ -417,10 +417,12 @@ Only with `OT_RC_ENABLED=true` (details: [reseller-provider-balance.md](reseller
   timestamp before any QR; agents are told to read it verbatim. The licence-active and activation-delay e-mails to
   the customer are also fixed code-rendered texts, triggered only by code (activation, SLA breach) and sent directly
   to the customer's e-mail on file, without board approval.
-- **Currency confusion** (T): the reseller provider wallet is in BOB. Every provider amount carries or implies the account currency;
-  a balance reported in another currency is never compared (fails closed as unreadable,
-  `rc_currency_mismatch`); gates and ledger rows store their currency; caps (USD) are converted with exact
-  integer math. Real reseller provider costs stay in deployment configuration, never in the repository.
+- **Currency confusion** (T): every provider amount carries or implies the account currency
+  (`OT_RC_ACCOUNT_CURRENCY`, the currency the wallet is really held in). The balance API's currency label can
+  differ from it; only the configured label (`OT_RC_REPORTED_CURRENCY_LABEL`) is accepted and read as the account
+  currency, never converted — any other label is never compared (fails closed as unreadable,
+  `rc_currency_mismatch`); gates and ledger rows store their currency and sums never mix currencies; caps (USD)
+  are converted with exact integer math; a converted fallback cost is rounded up. Real reseller provider costs stay in deployment configuration, never in the repository.
 - **Caps / FX admin surface** (S, T, E, R, D): `GET/POST /admin/rc/limits` and `/admin/rc/fx-rate` exist only
   with the gate on and `OT_RC_LIMITS_ADMIN_TOKEN` (≥ 32 chars) set — a **separate** token: the release token is
   refused there and this token is refused by the release endpoint (config rejects equal values). Constant-time
