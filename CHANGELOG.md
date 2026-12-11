@@ -7,6 +7,35 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+### Added / Fixed (monthly workspace plan, stage 1 — behind `WORKSPACE_MONTHLY_ENABLED`)
+
+- **Monthly plan, first month only.** `WORKSPACE_MONTHLY_ENABLED` (default `false` = annual only, unchanged) adds
+  the 1-month term to `ws-starter`, `ws-standard`, `ws-plus` and `ws-enterprise` (`termsMonths: [12, 1]`, 12 stays
+  the default). The first month is a normal new order at the reseller provider (`months=1`, `auto-renew=false`,
+  `NoInvoice`); the subscription runs one calendar month.
+- **Price table `termMonths`.** Optional on price entries. An entry for the requested term wins (operation-specific
+  first); entries without `termMonths` apply only to the SKU's default term, so a 1-month quote without a 1-month
+  entry is `price_not_configured` (never the annual per-month price). Existing tables are unchanged. `get_prices`
+  lists one item per (SKU, offered term) with `term_label`; `load-prices` rejects duplicate term entries and warns
+  about terms not offered. The example table has fictitious 1-month entries.
+- **Balance gate cost.** `OT_RC_COST_TABLE_JSON` object entries may add `monthly` (per seat, 1-month tenure);
+  without it a 1-month order is costed with the quote amount (`fallback_quote`).
+- **Renewals are never provisioned by code (fix).** A paid workspace renewal (annual or monthly) could reach the
+  reseller provider add-order call. It now goes to `awaiting_human` (`renewal_requires_manual`) with one
+  `account_review` task in the payment transaction; its reservation is released, the invoice job stands. `advance`
+  and the finance release run hold earlier-paid renewals the same way; the adapter refuses `operation=renewal`
+  and a missing term (`rc_term_missing`, previously defaulted to 1 month) without calling the provider. A person
+  renews at the provider panel and runs `pnpm board subscription-apply-order <orderId>`. Subscriptions are no
+  longer extended at payment for these renewals.
+- **Invoicing codes per term.** 1-month defaults `GWS-START-MO`, `GWS-STD-MO`, `GWS-PLUS-MO`, `GWS-ENT-MO`;
+  `INVOICE_PRODUCT_CODES_JSON` accepts `<type>/<sku>@1` keys. Other terms still go to a human.
+- **Reminders and wording.** Monthly subscriptions get only the 7- and 1-day reminders; "Mi cuenta" renews them
+  for 1 month by default; "(1 meses)" is now "(1 mes)".
+- **Agents.** Sales, attention, web and support prompts offer the monthly plan only when `get_prices` lists it and
+  explain it (prepaid each month by QR, no automatic debit, not refundable, renewals confirmed by a person).
+- **Deferred to stage 2:** monthly cycles and a QR per cycle, automatic reminders D-5/D-1/D0/D+3, suspension and
+  closure notices, adding users, switching monthly ↔ annual, the provider's automatic renew call.
+
 ### Fixed / Added (automatic sale: licence-active notice on both activation paths)
 
 - **Instant activation now notifies the customer.** The "Tu licencia ya está activa" notice was sent only by the

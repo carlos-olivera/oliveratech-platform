@@ -229,6 +229,9 @@ INVOICE_PROVIDER_FROM>>`, etiqueta `category=invoice_request`. El Message-ID y e
   `{"workspace/ws-starter@1":"<CÓDIGO>"}`; cualquier otra clave es un error al arrancar. Los ids antiguos
   `<sku>-renewal` se asignan a su SKU base. Cualquier otro plazo o un SKU sin asignar → `needs_review`, tarea
   `no_provider_product_code`. Nunca se adivina.
+- **Plan mensual, etapa 1** ([products.es.md](products.es.md)): cada mes pagado es su propio cobro y su propia
+  factura — el primer mes al pagarse, cada renovación completada manualmente al pagarse — con una línea de código
+  mensual. La regla de "sin factura" no cambia. Diferido a la etapa 2: facturar por ciclo mensual automático.
 - `ws-plus` (`Business Plus seat`) y `ws-enterprise` (`Enterprise Plus seat`) existen en el catálogo pero no tienen
   entrada de precio en la tabla de ejemplo: siguen sin poder cotizarse (`price_not_configured`) hasta que el
   propietario cargue precios.

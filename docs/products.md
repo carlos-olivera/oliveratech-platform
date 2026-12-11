@@ -13,7 +13,7 @@ shared by all product types.
 | `type`, `title`                           | Product type id (`[a-z0-9-]`, used in tools as `product_type`) and display title                                                                                                                                                            |
 | `skus`                                    | `SkuDefinition[]`: `sku`, `title`, `pricingUnit` (`per_unit_month` = price × quantity × months, `per_unit` = price × quantity), optional `termsMonths` (allowed terms; any other term → `term_not_supported`), `minQuantity`, `maxQuantity` |
 | `factsSchema`                             | Strict zod schema of customer-provided facts (flat scalars). Customer text is data: validate and normalize here.                                                                                                                            |
-| `lifecycle`                               | `supports` (`new`, `renewal`), `cancellation: 'case_only'` (never automated), `notes`                                                                                                                                                       |
+| `lifecycle`                               | `supports` (`new`, `renewal`), `cancellation: 'case_only'` (never automated), optional `manualRenewal` (paid renewals are held for a person, never provisioned), `notes`                                                                    |
 | `checkEligibility(facts)`                 | Code decides eligibility before any quote: `{ eligible, reasons[], requiresHuman? }`. `requiresHuman` holds the order in `awaiting_human` with a `cap_review` task. Reasons are stable codes without PII.                                   |
 | `confirmationFields`                      | Fields the customer must double-confirm (stated + read back) before provisioning: `name`, `description`, `schema`, optional `normalize`, optional `mustMatchFact` (the confirmed value must equal that fact used for eligibility)           |
 | `validateConfirmation?(confirmed, facts)` | Cross-field checks; returns reason codes                                                                                                                                                                                                    |
@@ -41,6 +41,14 @@ shared by all product types.
    both; if an operation-specific entry and a generic one exist, the operation-specific one wins. This lets
    a product price a renewal or transfer differently from a new sale. `get_prices` takes an optional
    `operation` (default `new`) and `create_quote` uses the quote's `operation`.
+   An entry may also carry an optional `termMonths` (positive integer). For a requested term T, an entry with
+   `termMonths === T` wins (operation-specific first, then generic); entries **without** `termMonths` apply only
+   to the SKU's default term (the first element of `termsMonths`; SKUs without terms are unchanged). A
+   non-default term is therefore quotable only with its own entry (`price_not_configured` otherwise) — it is never
+   priced from another term. The unit price stays per user-month; billable units = quantity × term. Without
+   `term_months`, `get_prices` returns one item per (SKU, offered term), labelled `term_months` / `term_label`;
+   a non-default term without its own entry is not listed. `load-prices` validates the schema (duplicate
+   term-specific entries are rejected) and warns about entries for terms not offered right now.
 4. **Publish the required policies** in the KB for every key in `requiredPolicyKeys` (`kind: policy`,
    matching `policy_key`, optionally `product_type`). If any required policy is missing, `create_quote`
    **fails closed** with `policy_not_available`.
@@ -61,8 +69,10 @@ Never let a plugin accept amounts: quantities and SKUs come from the agent, mone
 ### `workspace` (productivity-suite seats, reseller)
 
 - SKUs `ws-starter`, `ws-standard`, `ws-plus` (Business Plus seat), `ws-enterprise` (Enterprise Plus seat);
-  `per_unit_month`, term 12 months only (`termsMonths: [12]`; any other term → `term_not_supported`), quantity 1–300; supports `new` and `renewal`. A SKU without a
-  price entry in the active table is listed by `get_prices` as unavailable and cannot be quoted (`price_not_configured`).
+  `per_unit_month`, term 12 months (`termsMonths: [12]`; any other term → `term_not_supported`), quantity 1–300;
+  supports `new` and `renewal` (`manualRenewal: true`: a paid renewal is held for a person, see below). With
+  `WORKSPACE_MONTHLY_ENABLED=true` the four SKUs offer `[12, 1]` (12 stays the default). A SKU without a price
+  entry in the active table is listed by `get_prices` as unavailable and cannot be quoted (`price_not_configured`).
 - Facts: `{ domain }` (normalized lowercase, no trailing dot, validated hostname).
 - Eligibility via a `DnsResolver` port (NS, MX, TXT): no records ⇒ `domain_not_resolvable`; MX host
   ending with one of `WORKSPACE_EXISTING_TENANT_MX_SUFFIXES` ⇒ eligible only through a human-run transfer flow
@@ -79,7 +89,34 @@ Never let a plugin accept amounts: quantities and SKUs come from the agent, mone
   absent. Adapters: `ResellerProviderWorkspaceWholesaler` (wired in `app.ts` only with `OT_RC_ENABLED=true`, behind
   the balance gate: see [reseller-provider-balance.md](reseller-provider-balance.md)), `UnconfiguredWorkspaceWholesaler`
   (default otherwise, always fails with `wholesaler_not_configured` so orders escalate) and `FakeWholesaler`
-  (tests, idempotent by key).
+  (tests, idempotent by key). The request carries the order `operation`; the reseller provider adapter refuses a
+  renewal (`renewal_requires_manual`) and a missing/invalid term (`rc_term_missing`) without calling the provider.
+
+#### Monthly plan — stage 1 (`WORKSPACE_MONTHLY_ENABLED`)
+
+Owner decision: a prepaid **1-month** plan for the four workspace SKUs. Stage 1 sells and activates the **first
+month only**; each later month is renewed **manually** by a person.
+
+- **Off (default)**: exactly the annual-only behaviour (`termsMonths: [12]`).
+- **On**: `termsMonths: [12, 1]`. A 1-month quote needs an explicit `termMonths: 1` price entry per SKU (else
+  `price_not_configured`; never 1/12 of the annual price). `get_prices` then lists the monthly item
+  (`term_months: 1`, `term_label: monthly`) next to the annual one; agents offer it only when it is listed.
+- **First month**: a normal new order — the reseller provider's add-order call with `months=1`, `auto-renew=false`
+  and `NoInvoice` (the provider sells Workspace with a 1-month tenure for add and renew). The subscription runs
+  one month (`addMonthsLaPaz`: 31 January → 28/29 February).
+- **Balance gate**: the wholesale cost uses the cost table's `monthly` figure (per seat); without it, the quote
+  amount (`fallback_quote`), never the annual per-month cost ([reseller-provider-balance.md §2](reseller-provider-balance.md)).
+- **Invoice**: one line with the monthly code (`GWS-…-MO`), `Cantidad` = users ([siat-invoicing.md §4](siat-invoicing.md)).
+- **Renewals** (monthly and annual): never automatic. A paid renewal goes to `awaiting_human`
+  (`renewal_requires_manual`, one `account_review` task); a person renews at the reseller provider panel and runs
+  `pnpm board subscription-apply-order <orderId>` ([automatic-sale.md §1](automatic-sale.md)). Monthly
+  subscriptions get only the 7- and 1-day renewal reminders; "Mi cuenta" renews them for 1 month by default.
+- **Deferred to stage 2**: monthly cycles and a QR per cycle, automatic reminders (D-5/D-1/D0/D+3), suspension
+  and closure notices, adding users to a monthly subscription, switching between monthly and annual, and the
+  provider's automatic renew call.
+- **To turn it on**: load a price table with `termMonths: 1` entries (`pnpm board load-prices`), optionally add
+  `"monthly"` to `OT_RC_COST_TABLE_JSON` entries, check the monthly codes (`INVOICE_PRODUCT_CODES_JSON` keys
+  `<type>/<sku>@1`), set `WORKSPACE_MONTHLY_ENABLED=true` and restart.
 
 ### `virtual-card` (stub)
 
