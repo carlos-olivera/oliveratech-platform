@@ -4,6 +4,7 @@ import { presentQuestion } from '../application/analytics-service.js';
 import { UNANSWERED_STATUSES, type UnansweredStatus } from '../domain/analytics.js';
 import { INBOUND_STATUSES, type InboundStatus } from '../domain/inbound-email.js';
 import { INVOICE_JOB_STATUSES, type InvoiceJobStatus } from '../domain/invoicing.js';
+import { priceTableSchema, priceTableTermWarnings } from '../domain/pricing/price-table.js';
 import { bootstrap, print, requireBoardCredential, runCli } from './common.js';
 import { parseCreateAgentArgs } from './create-agent-args.js';
 
@@ -187,12 +188,17 @@ runCli(async () => {
         return print('deactivated');
       case 'load-prices': {
         if (!app.pool) throw new Error('requires postgres');
-        const version = await PgPriceTable.activate(
-          app.pool,
-          JSON.parse(await readFile(arg(0, 'file'), 'utf8')),
-          actor,
-        );
-        return print({ activated: version });
+        const raw: unknown = JSON.parse(await readFile(arg(0, 'file'), 'utf8'));
+        const version = await PgPriceTable.activate(app.pool, raw, actor);
+        // Same schema as the loaders; warnings name entries that are inert with the current catalogue/flags.
+        const warnings = priceTableTermWarnings(priceTableSchema.parse(raw), (type, sku) => {
+          try {
+            return s.ctx.products.sku(type, sku);
+          } catch {
+            return null;
+          }
+        });
+        return print({ activated: version, ...(warnings.length ? { warnings } : {}) });
       }
       case 'ledger-reverse':
         return print(

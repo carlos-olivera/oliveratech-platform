@@ -1,13 +1,16 @@
 import { DomainError, notFound } from '../domain/errors.js';
 import type { Order, PolicyRef, Quote } from '../domain/model.js';
 import { formatMoney } from '../domain/money.js';
-import { computePrice } from '../domain/pricing/price-table.js';
+import { computePrice, defaultTermMonths } from '../domain/pricing/price-table.js';
 import { analyticsOf, type AppContext, createBoardTask } from './context.js';
 
 /** Workspace plugin reason for a domain that already has a suite tenant (transfer flow → human). */
 export const EXISTING_TENANT_REASON = 'existing_tenant_detected_transfer_required';
 import { loadOrder, transitionOrder } from './orders.js';
 import type { RcBalanceService, RcQuoteDecision } from './rc-balance-service.js';
+
+/** `monthly` for 1 month, `annual` for 12, else `<n> months` (get_prices labels; amounts stay code-computed). */
+export const termLabel = (m: number): string => (m === 1 ? 'monthly' : m === 12 ? 'annual' : `${m} months`);
 
 export type CreateQuoteResult = Awaited<ReturnType<QuoteService['createQuote']>>;
 
@@ -65,7 +68,12 @@ export class QuoteService {
     return plugin.checkEligibility(f);
   }
 
-  /** Read-only, code-computed indicative prices. Binding amounts exist only in quotes. */
+  /**
+   * Read-only, code-computed indicative prices. Binding amounts exist only in quotes. Without `termMonths`,
+   * one item per (SKU, allowed term): the default term is always listed (`unavailable` when not priced);
+   * other terms (e.g. the 1-month workspace plan) only when the price table has an entry for them. With
+   * `termMonths`, only that term.
+   */
   async getPrices(q: {
     productType: string;
     sku?: string;
@@ -78,29 +86,32 @@ export class QuoteService {
     const skus = q.sku ? [this.ctx.products.sku(q.productType, q.sku)] : plugin.skus;
     const items = [];
     for (const sku of skus) {
-      try {
-        const quantity = q.quantity ?? sku.minQuantity;
-        const p = computePrice(
-          table,
-          sku,
-          q.productType,
-          quantity,
-          q.termMonths ?? null,
-          q.operation ?? 'new',
-        );
-        items.push({
-          sku: sku.sku,
-          title: sku.title,
-          quantity: p.quantity,
-          term_months: p.termMonths,
-          amount_minor: p.amountMinor,
-          currency: p.currency,
-          display: formatMoney({ amountMinor: p.amountMinor, currency: p.currency }),
-        });
-      } catch (e) {
-        if (e instanceof DomainError && e.code === 'price_not_configured') {
-          items.push({ sku: sku.sku, title: sku.title, unavailable: true });
-        } else throw e;
+      const requested = q.termMonths ?? null;
+      const defaultTerm = defaultTermMonths(sku);
+      const terms: Array<number | null> =
+        requested !== null || sku.pricingUnit !== 'per_unit_month'
+          ? [requested]
+          : [...(sku.termsMonths ?? [defaultTerm])];
+      for (const term of terms) {
+        try {
+          const quantity = q.quantity ?? sku.minQuantity;
+          const p = computePrice(table, sku, q.productType, quantity, term, q.operation ?? 'new');
+          items.push({
+            sku: sku.sku,
+            title: sku.title,
+            quantity: p.quantity,
+            term_months: p.termMonths,
+            ...(p.termMonths !== null ? { term_label: termLabel(p.termMonths) } : {}),
+            amount_minor: p.amountMinor,
+            currency: p.currency,
+            display: formatMoney({ amountMinor: p.amountMinor, currency: p.currency }),
+          });
+        } catch (e) {
+          if (!(e instanceof DomainError && e.code === 'price_not_configured')) throw e;
+          // A non-default term without its own price entry is simply not offered (not listed).
+          if (requested !== null || term === defaultTerm)
+            items.push({ sku: sku.sku, title: sku.title, unavailable: true });
+        }
       }
     }
     const table_version = table.version;
