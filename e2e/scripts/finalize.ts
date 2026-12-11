@@ -1,6 +1,6 @@
 /**
  * Host-side end of a T2 run: post-run checks that need the containers' logs or the isolation probes
- * (S-BOOT-01, S-MIG-01, S-LOG-01, S-ISO-A…D), merged with the runner phases into report.json + report.md.
+ * (S-BOOT-01, S-MIG-01, S-LOG-01, S-SEED-01, S-ISO-A…D), merged with the runner phases into report.json + report.md.
  * Usage: finalize.ts <runDir> <reportDir> <runId>. Exit 1 on any fail (or an unexpected pass with E2E_STRICT=1).
  */
 import { execFileSync } from 'node:child_process';
@@ -157,33 +157,43 @@ posts.push(
       const secrets = read(join(runDir, 'secrets', 'all-dummy-values.txt'))
         .split('\n')
         .filter((s) => s.length >= 12);
-      const logs = [
-        'platform-phase-default.log',
-        'platform.log',
-        'ops.log',
-        'edge.log',
-        'sims.log',
-        'runner-default.log',
-        'runner-flag-on.log',
-        'seed.log',
-        'migrate-1.log',
-      ];
-      const emailRe = /[A-Za-z0-9._%+-]+@(?:example\.com|[a-z0-9-]+\.ejemplo-e2e\.test)\b/g;
+      // Every file of out/logs is scanned: exactly the set that is copied to the report (and uploaded by CI).
+      const logs = existsSync(join(out, 'logs')) ? readdirSync(join(out, 'logs')).sort() : [];
+      // Any e-mail address at all (customer addresses are synthetic, business ones live in the env files).
+      const emailRe = /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}\b/g;
       c(
         'platform logs captured for both phases',
         read(join(out, 'logs', 'platform-phase-default.log')).split('\n').length > 5 &&
           read(join(out, 'logs', 'platform.log')).length > 0,
+      );
+      c(
+        'every expected log file present',
+        ['runner-default.log', 'runner-variant.log', 'postgres.log'].every((f) => logs.includes(f)),
+        logs,
       );
       for (const f of logs) {
         const text = read(join(out, 'logs', f));
         if (!text) continue;
         const secretHits = secrets.filter((s) => text.includes(s)).length;
         c(`${f}: no dummy secret`, secretHits === 0, secretHits);
-        if (!f.startsWith('runner')) {
-          const emails = [...new Set(text.match(emailRe) ?? [])];
-          c(`${f}: no customer e-mail in clear`, emails.length === 0, emails.length);
-        }
+        const emails = [...new Set(text.match(emailRe) ?? [])];
+        c(`${f}: no e-mail address in clear`, emails.length === 0, emails.length);
       }
+    },
+  ),
+);
+
+// ---------------------------------------------------------------- S-SEED-01
+posts.push(
+  post(
+    'S-SEED-01',
+    'seed',
+    'The seed (agents by reference, prices, policies) completed',
+    'seed exit 0',
+    (c) => {
+      const seed = Number(process.env.E2E_SEED_STATUS ?? 'NaN');
+      c('seed exit 0', seed === 0, seed);
+      c('seed log captured', read(join(out, 'logs', 'seed.log')).length > 0);
     },
   ),
 );
@@ -231,6 +241,7 @@ posts.push(
       );
       c('probe: never reached', !read(join(out, 'isolation', 'layer-b-probe.txt')).includes('REACHED'));
       const dns = lines<{ name: string; unknown: boolean }>(join(out, 'sims', 'dns.jsonl'));
+      c('DNS query log recorded (not empty)', dns.length > 0, dns.length);
       c('probe: no DNS query for the probe host', !dns.some((d) => d.name.includes('kaialatam')));
       const v = lines<Record<string, unknown>>(join(out, 'guard', 'egress-violations.jsonl'));
       c('zero egress violations in any service', v.length === 0, v.slice(0, 5));
@@ -297,12 +308,20 @@ posts.push(
       const rcDirect = ledger.filter((e) => e.host === 'rc' && !e.viaTunnel);
       c('reseller provider reached only through the proxy tunnel', rcDirect.length === 0, rcDirect.length);
       const connects = ledger.filter((e) => e.host === 'rc-proxy');
+      // A full run (no E2E_SCENARIOS filter) always talks to the reseller provider through the proxy.
+      if (!process.env.E2E_SCENARIOS)
+        c(
+          'reseller traffic and proxy CONNECTs recorded (not empty)',
+          connects.length > 0 && ledger.some((e) => e.host === 'rc'),
+          connects.length,
+        );
       c(
         'every CONNECT targeted the reseller host with valid credentials',
         connects.every((e) => e.keys.target === 'rc.sandbox.test:443' && (e.reqOk || e.fault === 'bad_auth')),
         connects.filter((e) => !e.reqOk && e.fault !== 'bad_auth').length,
       );
       const dns = lines<{ name: string; unknown: boolean }>(join(out, 'sims', 'dns.jsonl'));
+      c('DNS query log recorded (not empty)', dns.length > 0, dns.length);
       const unknownDns = [...new Set(dns.filter((d) => d.unknown).map((d) => d.name))];
       c('zero DNS queries for names outside the sandbox', unknownDns.length === 0, unknownDns.slice(0, 10));
     },
@@ -310,7 +329,7 @@ posts.push(
 );
 
 // ---------------------------------------------------------------- merge
-const phases = ['default', 'flag-on']
+const phases = ['default', 'variant']
   .map((p) =>
     readJson<{ results?: Result[]; mutations?: unknown[]; startedAt?: string; finishedAt?: string } | null>(
       join(out, 'runner', `report-${p}.json`),
@@ -330,7 +349,7 @@ const counts = all.reduce<Record<string, number>>(
   (m, r) => ({ ...m, [r.result]: (m[r.result] ?? 0) + 1 }),
   {},
 );
-const missingPhases = ['default', 'flag-on'].filter(
+const missingPhases = ['default', 'variant'].filter(
   (p) => !existsSync(join(out, 'runner', `report-${p}.json`)),
 );
 

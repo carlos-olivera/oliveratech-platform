@@ -3,30 +3,40 @@ import { API } from '../context.js';
 import type { ScenarioDef } from '../framework.js';
 import {
   issueCharge,
-  orderRow,
   pay,
   purchaseToActive,
+  rcOrders,
   readyForCharge,
+  setupRow,
+  waitSetup,
   waitState,
   type Purchase,
 } from '../flows.js';
 
 const ADD = 'POST /api/gapps/:region/add.json';
 const ADMIN = 'POST /api/gapps/:region/admin/add.json';
-const BALANCE = 'GET /api/billing/reseller-balance.json';
+const DETAILS = 'GET /api/gapps/:region/details.json';
 
 async function rcCalls(t: TestCtx, route: string, domain?: string) {
   return t.ledger((e) => e.route === route && (!domain || e.keys.domain === domain));
 }
-/** Licence-active e-mails of THIS order (its domain is in the body), after its notice row settled. */
-export async function licenceMails(t: TestCtx, p: Purchase) {
+/**
+ * Licence-active e-mails of THIS order (its domain is in the body), once nothing more can come: its notice row
+ * settled, or (new orders with the admin setup: no licence notice row) the setup left admin_pending, or the
+ * order is not active.
+ */
+export async function licenceMails(t: TestCtx, p: Purchase, waitMs = 8000) {
   await t.waitFor(
     'licence notice settled',
     async () => {
       const n = await t.one<Json>('select email_outcome from order_notices where order_id = $1', [p.orderId]);
-      return n?.email_outcome ? true : null;
+      if (n) return n.email_outcome ? true : null;
+      const o = await t.one<Json>('select state from orders where id = $1', [p.orderId]);
+      if (o?.state !== 'active') return true;
+      const s = await setupRow(t, p.orderId);
+      return s && s.status !== 'admin_pending' ? true : null;
     },
-    8000,
+    waitMs,
   );
   return t.ledger(
     (e) =>
@@ -35,13 +45,76 @@ export async function licenceMails(t: TestCtx, p: Purchase) {
       JSON.stringify(e.body ?? {}).includes(p.domain),
   );
 }
+/** Account-created e-mails (admin setup notice) of THIS order. */
+export async function accountMails(t: TestCtx, p: Purchase) {
+  return t.ledger(
+    (e) =>
+      e.route === 'POST /emails' &&
+      e.keys.tag === 'workspace_account_created' &&
+      JSON.stringify(e.body ?? {}).includes(p.domain),
+  );
+}
+
+/**
+ * Admin-setup retry without waiting for the back-off (60 s base in production): the row is made due by a
+ * recorded privileged mutation, then the real sweeper CLI (`pnpm rc:workspace-setup`, platform image) runs.
+ */
+async function setupRetry(t: TestCtx, orderId: string) {
+  const n = await t.mutate(
+    "update workspace_setups set next_attempt_at = now() where order_id = $1 and status = 'admin_pending'",
+    [orderId],
+    'admin-setup retry due now instead of after the back-off',
+  );
+  const run = await t.ops('rc-workspace-setup', ['--no-dns']);
+  t.check('rc-workspace-setup exit 0 (platform image, deployment environment)', n === 1 && run.code === 0, {
+    rows: n,
+    stderr: run.stderr.slice(-300),
+  });
+  return run;
+}
+
+/** While the admin is not created: never "active" for the customer (get_order_status and find_my_order). */
+async function assertNotActiveYet(t: TestCtx, p: Purchase, expectStatus: 'activating' | 'in_review') {
+  const st = await t.must('web', 'get_order_status', { order_id: p.orderId }, { cid: p.cid });
+  t.check(
+    `get_order_status: active=false, customer_status ${expectStatus}, «en configuración»`,
+    st.active === false &&
+      st.customer_status === expectStatus &&
+      st.workspace_setup?.customer_status_es === 'en configuración' &&
+      !/ya está activo/.test(String(st.customer_message)),
+    { active: st.active, customer_status: st.customer_status, setup: st.workspace_setup?.status },
+  );
+  const found = await t.must(
+    'web',
+    'find_my_order',
+    { order_ref: p.orderId.slice(-12), domain: p.domain },
+    { cid: t.conversationId() },
+  );
+  t.check(
+    `find_my_order (new chat): ${expectStatus}, not active`,
+    found.found === true && found.status === expectStatus,
+    found.status,
+  );
+  const rc = (await rcOrders(t, p.domain))[0];
+  t.check(
+    'reseller order still InActive / WAITING_FOR_ADMIN_DETAILS',
+    rc?.currentstatus === 'InActive' && (rc?.orderstatus ?? []).includes('WAITING_FOR_ADMIN_DETAILS'),
+    rc?.orderstatus,
+  );
+  t.check(
+    'no account-created and no licence-active e-mail yet',
+    (await accountMails(t, p)).length === 0 && (await licenceMails(t, p, 1500)).length === 0,
+  );
+}
+
 async function financeEvents(t: TestCtx, event: string) {
   return t.ledger((e) => e.host === 'finance' && e.keys.event === event);
 }
 
-/** D2 scenarios: the platform adds the admin right after the reseller order (expected behaviour). */
+/** D2 scenarios: the platform adds the admin right after the reseller order (OT_RC_ADMIN_SETUP_ENABLED). */
 function adminSetup(
   id: string,
+  ref: string,
   title: string,
   expected: string,
   setup: (t: TestCtx, domain: string) => Promise<void>,
@@ -49,20 +122,28 @@ function adminSetup(
 ): ScenarioDef {
   return {
     id,
-    ref: 'D2 (B7)',
+    ref,
     tier: 'T2',
     title,
     expected,
-    knownBug: 'D2/B7: main never calls the reseller admin add (manual step today)',
-    timeoutMs: 90_000,
+    timeoutMs: 120_000,
     run: async (t) => {
       const domain = t.domain();
       await setup(t, domain);
-      const { p } = await purchaseToActive(t, { domain });
+      const { p, final } = await purchaseToActive(t, { domain });
+      t.check(
+        'order active internally (paid and placed at the reseller provider)',
+        final?.state === 'active',
+        final?.state,
+      );
+      // The first admin attempt runs post-commit; wait until it settled (created, failed or scheduled retry).
       await t.waitFor(
-        'admin add',
-        async () => ((await rcCalls(t, ADMIN, domain)).length ? true : null),
-        8000,
+        'first admin attempt',
+        async () => {
+          const s2 = await setupRow(t, p.orderId);
+          return s2 && (s2.status !== 'admin_pending' || s2.last_error_code) ? true : null;
+        },
+        15_000,
       );
       await assert(t, p);
       t.check(
@@ -109,7 +190,7 @@ export const RESELLER: ScenarioDef[] = [
       const domain = t.domain();
       await t.fault('rc', ADD, '5xx', { match: { domain } });
       const { p, final } = await purchaseToActive(t, { domain });
-      t.check('order not active', final?.state !== 'active', final?.state);
+      t.check('order settled and not active', !!final && final.state !== 'active', final?.state);
       const tasks = await t.db<Json>('select kind, reason from board_tasks where order_id = $1', [p.orderId]);
       t.check('a task for a person', tasks.length >= 1, tasks);
       await new Promise((r) => setTimeout(r, 3000));
@@ -135,16 +216,15 @@ export const RESELLER: ScenarioDef[] = [
           p.fulfillmentMode === 'pending_balance',
           p.fulfillmentMode,
         );
-        t.check('no reseller request reached the provider', (await rcCalls(t, BALANCE)).length === 0);
+        t.check(
+          'no reseller request reached the provider',
+          (await t.ledger((e) => e.host === 'rc')).length === 0,
+        );
         const c = await issueCharge(t, p);
         t.check('QR issued after the activation notice was accepted', c.ok, c.error);
         await pay(t, p);
         const o = await waitState(t, p.orderId, ['awaiting_balance', 'active', 'failed']);
-        t.check(
-          'order awaiting_balance (paid, not activated)',
-          o?.state === 'awaiting_balance' || o?.state === 'paid',
-          o?.state,
-        );
+        t.check('order awaiting_balance (paid, not activated)', o?.state === 'awaiting_balance', o?.state);
       } finally {
         await t.control('POST', '/control/proxy', { down: false });
       }
@@ -172,7 +252,6 @@ export const RESELLER: ScenarioDef[] = [
     expected:
       'after the SLA (backdated by a recorded privileged mutation) the real rc-sla-check CLI raises the signed rc.order.sla_breached webhook, ' +
       'a refund_option task, and an activation-delay e-mail to the CONTACT e-mail (F3: never the admin mailbox)',
-    knownBug: 'F3: the activation-delay notice goes to the admin mailbox, not the contact e-mail',
     timeoutMs: 90_000,
     run: async (t) => {
       await t.control('POST', '/control/proxy', { down: true });
@@ -224,10 +303,9 @@ export const RESELLER: ScenarioDef[] = [
         10_000,
       );
       t.check('activation-delay e-mail sent', !!delay);
-      t.knownBug(
-        'delay notice to the contact e-mail',
-        !!delay && delay.every((e) => e.keys.to === p.contactEmail),
-        'F3: delay notice sent to the admin mailbox',
+      t.check(
+        'F3: delay notice to the contact e-mail',
+        !!delay && delay.every((e) => e.keys.to === p.contactEmail?.toLowerCase()),
         delay?.map((e) => (e.keys.to === p.adminEmail ? 'admin' : 'other')),
       );
     },
@@ -325,124 +403,221 @@ export const RESELLER: ScenarioDef[] = [
         p.fulfillmentMode === 'pending_balance',
         p.fulfillmentMode,
       );
-      t.check('no reseller request reached the provider', (await rcCalls(t, BALANCE)).length === 0);
+      t.check(
+        'no reseller request reached the provider',
+        (await t.ledger((e) => e.host === 'rc')).length === 0,
+      );
     },
   },
   adminSetup(
     'S-RC-07',
-    'Admin added automatically after the reseller order; licence active only once the reseller order is Active',
-    'admin/add.json called once via the proxy with the confirmed admin e-mail; reseller order Active; then (and only then) the order is active and the licence notice is sent',
+    'D2 (B7): admin add success',
+    'Admin added automatically right after the reseller order; reseller order Active; account notice to the contact e-mail',
+    'one admin/add.json via the tunnel (confirmed admin e-mail and names, alternate e-mail = contact e-mail) right after add.json; the details ' +
+      'read back Active; setup awaiting_domain_verification; one account-created e-mail to the contact e-mail; no licence-active e-mail',
     async () => undefined,
     async (t, p) => {
       const admin = await rcCalls(t, ADMIN, p.domain);
-      t.knownBug(
-        'admin/add.json called with the confirmed admin e-mail (via the tunnel)',
+      t.check(
+        'one admin/add.json via the tunnel with the confirmed admin e-mail and the contact e-mail as alternate',
         admin.length === 1 &&
           admin[0]?.viaTunnel === true &&
-          admin[0]?.body?.['email-address'] === p.adminEmail,
-        'D2/B7: no admin add call',
-        admin.length,
+          admin[0]?.reqOk === true &&
+          admin[0]?.body?.['email-address'] === p.adminEmail &&
+          admin[0]?.body?.['alternate-email-address'] === p.contactEmail?.toLowerCase(),
+        admin.map((e) => e.issues),
       );
-      const rc = (await t.control('GET', `/control/rc/orders?domain=${p.domain}`)) as Json;
-      t.knownBug(
-        'reseller order Active',
-        rc.orders?.[0]?.currentstatus === 'Active',
-        'D2/B7: reseller order stays InActive / WAITING_FOR_ADMIN_DETAILS',
-        rc.orders?.[0]?.orderstatus,
+      const details = await rcCalls(t, DETAILS, p.domain);
+      t.check(
+        'order details read back after the admin add',
+        details.some((d) => d.seq > (admin[0]?.seq ?? 0)),
+      );
+      const s2 = await waitSetup(t, p.orderId, ['awaiting_domain_verification', 'failed']);
+      t.check(
+        'setup awaiting_domain_verification (provider status Active)',
+        s2?.status === 'awaiting_domain_verification' && s2?.provider_currentstatus === 'Active',
+        s2 && { status: s2.status, provider: s2.provider_currentstatus },
+      );
+      t.check('reseller order Active', (await rcOrders(t, p.domain))[0]?.currentstatus === 'Active');
+      const mails = await accountMails(t, p);
+      t.check(
+        'one account-created e-mail to the contact e-mail',
+        mails.length === 1 && mails[0]?.keys.to === p.contactEmail?.toLowerCase(),
+        mails.length,
+      );
+      t.check(
+        'no licence-active e-mail (replaced by the account notice)',
+        (await licenceMails(t, p)).length === 0,
+      );
+      const st = await t.must('web', 'get_order_status', { order_id: p.orderId }, { cid: p.cid });
+      t.check(
+        'get_order_status: account exists, next steps for the customer',
+        st.workspace_setup?.status === 'awaiting_domain_verification' && st.customer_status === 'active',
+        { setup: st.workspace_setup?.status, customer_status: st.customer_status },
       );
     },
   ),
   adminSetup(
     'S-RC-03',
+    'D2 (B7): admin add rejected',
     'Admin add rejected: order stays waiting for the admin, a person is notified, customer never told "active"',
-    'admin/add attempted; order not active and reported as setup pending; a board task; no licence-active notice; add.json never repeated',
+    'one admin/add.json (a permanent refusal is not retried); setup failed + provisioning_failure task (workspace_admin_setup_failed); ' +
+      'reseller order still WAITING_FOR_ADMIN_DETAILS; customer status in_review («en configuración»); no account-created or licence-active e-mail',
     async (t, domain) => {
       await t.fault('rc', ADMIN, 'rejected', { match: { domain }, times: 10 });
     },
     async (t, p) => {
-      t.knownBug(
-        'admin/add attempted',
-        (await rcCalls(t, ADMIN, p.domain)).length >= 1,
-        'D2/B7: no admin add call',
-      );
-      const st = await t.must('web', 'get_order_status', { order_id: p.orderId });
-      t.knownBug(
-        'order not reported active',
-        st.active === false,
-        'F2/D2: reported active although the admin was never added',
-        st.state,
+      t.check('one admin/add.json, not retried', (await rcCalls(t, ADMIN, p.domain)).length === 1);
+      const s2 = await setupRow(t, p.orderId);
+      t.check(
+        'setup failed (rc_admin_rejected)',
+        s2?.status === 'failed' && s2?.last_error_code === 'rc_admin_rejected',
+        s2 && { status: s2.status, code: s2.last_error_code },
       );
       const task = await t.db<Json>(
-        "select kind, reason from board_tasks where order_id = $1 and reason ilike '%admin%'",
+        "select kind, reason from board_tasks where order_id = $1 and reason = 'workspace_admin_setup_failed'",
         [p.orderId],
       );
-      t.knownBug(
-        'a board task for the admin failure',
-        task.length >= 1,
-        'D2: no task (the admin step does not exist)',
+      t.check(
+        'a provisioning_failure task for a person',
+        task.length === 1 && task[0]?.kind === 'provisioning_failure',
+        task,
       );
-      t.knownBug(
-        'no licence-active notice',
-        (await licenceMails(t, p)).length === 0,
-        'F2: the licence-active notice is sent right after add.json',
-      );
+      await assertNotActiveYet(t, p, 'in_review');
     },
   ),
   adminSetup(
     'S-RC-09',
-    'Admin add fails transiently once, the retry succeeds',
-    'admin/add called twice (retry after the transient error), reseller order Active, then active',
+    'D2 (B7): transient error, then retry success',
+    'Admin add fails transiently once; until the retry the order stays waiting; the retry reads the details first and succeeds',
+    'first admin/add.json → 503: setup admin_pending with a scheduled retry, nothing says active; the sweeper reads the details (still ' +
+      'WAITING_FOR_ADMIN_DETAILS) BEFORE the second admin/add.json, which succeeds → Active, account notice to the contact e-mail',
     async (t, domain) => {
       await t.fault('rc', ADMIN, 'transient', { match: { domain }, times: 1 });
     },
     async (t, p) => {
-      const ok = await t.waitFor(
-        'admin retry',
-        async () => ((await rcCalls(t, ADMIN, p.domain)).length >= 2 ? true : null),
-        10_000,
+      const s1 = await setupRow(t, p.orderId);
+      t.check(
+        'retry scheduled (admin_pending, http_503, next attempt in the future)',
+        s1?.status === 'admin_pending' &&
+          s1?.last_error_code === 'http_503' &&
+          new Date(s1?.next_attempt_at).getTime() > Date.now(),
+        s1 && { status: s1.status, code: s1.last_error_code },
       );
-      t.knownBug(
-        'admin/add retried after the transient error',
-        !!ok,
-        'D2/B7: no admin add call (so no retry)',
+      await assertNotActiveYet(t, p, 'activating');
+      const before = (await t.control('GET', '/control/seq')) as { seq: number };
+      await setupRetry(t, p.orderId);
+      const admin = await rcCalls(t, ADMIN, p.domain);
+      const firstDetails = (await rcCalls(t, DETAILS, p.domain)).find((d) => d.seq > before.seq);
+      t.check('admin/add.json called twice in total', admin.length === 2, admin.length);
+      t.check(
+        'details read before the retry',
+        !!firstDetails && !!admin[1] && firstDetails.seq < admin[1].seq,
       );
-      const rc = (await t.control('GET', `/control/rc/orders?domain=${p.domain}`)) as Json;
-      t.knownBug(
-        'reseller order Active after the retry',
-        rc.orders?.[0]?.currentstatus === 'Active',
-        'D2/B7: reseller order stays waiting for its admin',
+      const s2 = await waitSetup(t, p.orderId, ['awaiting_domain_verification', 'failed']);
+      t.check(
+        'setup awaiting_domain_verification after the retry',
+        s2?.status === 'awaiting_domain_verification',
+        s2?.status,
+      );
+      t.check('reseller order Active', (await rcOrders(t, p.domain))[0]?.currentstatus === 'Active');
+      t.check(
+        'account-created e-mail to the contact e-mail',
+        (await accountMails(t, p)).some((e) => e.keys.to === p.contactEmail?.toLowerCase()),
       );
     },
   ),
-  {
-    id: 'S-RC-08',
-    ref: 'F2',
-    tier: 'T2',
-    title: 'Licence never reported active while the reseller order waits for its admin',
-    expected:
-      'while the reseller details say InActive / WAITING_FOR_ADMIN_DETAILS: get_order_status active=false (setup pending), no licence-active notice',
-    knownBug: 'F2: the order is marked active (and the notice sent) right after add.json',
-    timeoutMs: 60_000,
-    run: async (t) => {
-      const domain = t.domain();
-      // Keep the reseller order waiting for its admin regardless of what the platform does.
-      await t.fault('rc', ADMIN, 'rejected', { match: { domain }, times: 10 });
-      const { p } = await purchaseToActive(t, { domain });
-      const rc = (await t.control('GET', `/control/rc/orders?domain=${domain}`)) as Json;
-      t.check(
-        'reseller order is waiting for its admin',
-        rc.orders?.[0]?.orderstatus?.includes('WAITING_FOR_ADMIN_DETAILS'),
-        rc.orders?.[0],
-      );
-      const st = await t.must('web', 'get_order_status', { order_id: p.orderId });
-      t.knownBug('not reported active', st.active === false, 'F2: get_order_status says active', st.state);
-      await new Promise((r) => setTimeout(r, 1500));
-      t.knownBug(
-        'no licence-active notice while waiting',
-        (await licenceMails(t, p)).length === 0,
-        'F2: licence-active e-mail sent while WAITING_FOR_ADMIN_DETAILS',
-      );
-      t.check('order row', !!(await orderRow(t, p.orderId)));
+  adminSetup(
+    'S-RC-11',
+    'D2: answer lost after the admin was created',
+    'Admin created but the answer is lost: the retry detects it from the details and never adds a second admin',
+    'first admin/add.json creates the admin but the connection drops (transient rc_unavailable); the sweeper reads the details (Active) ' +
+      'and marks the admin created without a second admin/add.json; account notice to the contact e-mail',
+    async (t, domain) => {
+      await t.fault('rc', ADMIN, 'created_then_drop', { match: { domain }, times: 1 });
     },
-  },
+    async (t, p) => {
+      const s1 = await setupRow(t, p.orderId);
+      t.check(
+        'first attempt recorded as transient (rc_unavailable)',
+        s1?.status === 'admin_pending' && s1?.last_error_code === 'rc_unavailable',
+        s1 && { status: s1.status, code: s1.last_error_code },
+      );
+      await setupRetry(t, p.orderId);
+      const admin = await rcCalls(t, ADMIN, p.domain);
+      t.check(
+        'no second admin/add.json',
+        admin.length === 1,
+        admin.map((e) => e.issues ?? e.fault),
+      );
+      const s2 = await waitSetup(t, p.orderId, ['awaiting_domain_verification', 'failed']);
+      t.check(
+        'setup awaiting_domain_verification (admin detected)',
+        s2?.status === 'awaiting_domain_verification',
+        s2?.status,
+      );
+      t.check(
+        'account-created e-mail to the contact e-mail',
+        (await accountMails(t, p)).some((e) => e.keys.to === p.contactEmail?.toLowerCase()),
+      );
+    },
+  ),
+  adminSetup(
+    'S-RC-12',
+    'D2: order details unavailable before a retry',
+    'Order details unavailable before the retry: no blind admin add; the next run succeeds',
+    'transient admin error, then the details read fails (503) on the first retry run: no admin/add.json (retry rescheduled, details_http_503); ' +
+      'the next run reads the details (waiting) and the admin add succeeds',
+    async (t, domain) => {
+      await t.fault('rc', ADMIN, 'temporary', { match: { domain }, times: 1 });
+      await t.fault('rc', DETAILS, '5xx', { match: { domain }, times: 1 });
+    },
+    async (t, p) => {
+      const s1 = await setupRow(t, p.orderId);
+      t.check(
+        'a 200 "try again later" refusal is transient',
+        s1?.status === 'admin_pending' && s1?.last_error_code === 'rc_admin_temporary_error',
+        s1?.last_error_code,
+      );
+      await setupRetry(t, p.orderId);
+      const s2 = await setupRow(t, p.orderId);
+      t.check(
+        'details unavailable → no admin/add.json, retry rescheduled',
+        (await rcCalls(t, ADMIN, p.domain)).length === 1 &&
+          s2?.status === 'admin_pending' &&
+          s2?.last_error_code === 'details_http_503',
+        s2 && { status: s2.status, code: s2.last_error_code },
+      );
+      await assertNotActiveYet(t, p, 'activating');
+      await setupRetry(t, p.orderId);
+      t.check(
+        'second admin/add.json after a good details read',
+        (await rcCalls(t, ADMIN, p.domain)).length === 2,
+      );
+      const s3 = await waitSetup(t, p.orderId, ['awaiting_domain_verification', 'failed']);
+      t.check(
+        'setup awaiting_domain_verification',
+        s3?.status === 'awaiting_domain_verification',
+        s3?.status,
+      );
+    },
+  ),
+  adminSetup(
+    'S-RC-08',
+    'F2 / D2: never active while WAITING_FOR_ADMIN_DETAILS',
+    'Licence never reported active while the reseller order waits for its admin',
+    'while every admin attempt fails transiently: setup admin_pending, get_order_status active=false (activating, «en configuración»), ' +
+      'find_my_order activating, reseller order WAITING_FOR_ADMIN_DETAILS, no licence-active or account notice',
+    async (t, domain) => {
+      await t.fault('rc', ADMIN, 'transient', { match: { domain }, times: 10 });
+    },
+    async (t, p) => {
+      await assertNotActiveYet(t, p, 'activating');
+      const portal = await t.db<Json>(
+        "select id from outbox where order_id = $1 and template_id = 'license_active'",
+        [p.orderId],
+      );
+      t.check('no licence-active WhatsApp/outbox message', portal.length === 0, portal.length);
+    },
+  ),
 ];

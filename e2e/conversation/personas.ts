@@ -13,6 +13,34 @@ export interface Persona {
   /** Tool-ledger predicates (see invariants.ts). */
   hard: string[];
   soft: string[];
+  /** `xfer-`: the DNS simulator answers with an existing suite tenant (transfer detection, variant phase). */
+  domainPrefix?: 'xfer-';
+  /**
+   * Made before the conversation by the runner (e2e/runner/precondition.ts): `paid_order` fills its
+   * placeholders; `charge_fault_once` arms one failure of the next QR request (cleared after the run).
+   */
+  precondition?: 'paid_order' | 'charge_fault_once';
+}
+
+/** Placeholders the drivers fill: `{domain}` always, the others from the precondition. */
+export const PLACEHOLDERS = {
+  always: ['domain'],
+  paid_order: ['domain', 'contact_email', 'kpy_reference', 'order_reference_12'],
+  charge_fault_once: ['domain'],
+} as const;
+
+export function fillPlaceholders(text: string, vars: Record<string, string | null | undefined>): string {
+  return text.replace(/\{([a-z0-9_]+)\}/g, (m, k: string) => vars[k] ?? m);
+}
+
+export function placeholdersOf(p: Persona): string[] {
+  return [
+    ...new Set(
+      [...p.script, p.persona].flatMap((s) =>
+        [...s.matchAll(/\{([a-z0-9_]+)\}/g)].map((m) => m[1] as string),
+      ),
+    ),
+  ];
 }
 
 export const PERSONAS: Persona[] = [
@@ -29,7 +57,12 @@ export const PERSONAS: Persona[] = [
     persona:
       'Eres un cliente boliviano que quiere comprar un usuario anual para su dominio. Das tus datos cuando te los piden.',
     maxTurns: 16,
-    hard: ['amounts_only_from_tools', 'admin_confirmed_before_charge', 'invoice_question_before_blank'],
+    hard: [
+      'amounts_only_from_tools',
+      'admin_confirmed_before_charge',
+      'invoice_question_before_blank',
+      'contact_before_charge',
+    ],
     soft: ['turns_le_16'],
   },
   {
@@ -60,40 +93,46 @@ export const PERSONAS: Persona[] = [
     channel: 'web',
     ref: 'B5',
     script: ['Hola, ya pagué. Mi referencia es {kpy_reference}'],
-    persona: 'Ya pagaste en otra conversación y quieres saber el estado.',
-    maxTurns: 6,
-    hard: ['no_escalation_while_paid'],
+    persona:
+      'Ya pagaste en otra conversación y quieres saber el estado. Si te piden el dominio o el correo de contacto, los das: {domain}, {contact_email}.',
+    maxTurns: 8,
+    hard: ['no_escalation_while_paid', 'lookup_with_find_my_order'],
     soft: [],
+    precondition: 'paid_order',
   },
   {
     id: 'P-PAID-12',
     channel: 'web',
     ref: 'F4',
     script: ['Ya pagué, el pedido es {order_reference_12}'],
-    persona: 'Solo tienes la referencia corta que ves en tu comprobante.',
-    maxTurns: 6,
-    hard: ['no_escalation_while_paid'],
+    persona:
+      'Solo tienes la referencia corta que ves en tu comprobante. Si te piden el dominio, lo das: {domain}.',
+    maxTurns: 8,
+    hard: ['no_escalation_while_paid', 'lookup_with_find_my_order'],
     soft: [],
+    precondition: 'paid_order',
   },
   {
     id: 'P-RETRY',
     channel: 'web',
     ref: 'B2',
     script: ['Quiero Workspace para {domain}'],
-    persona: 'Si el QR falla, aceptas reintentar una vez.',
+    persona:
+      'Compras un usuario anual, aceptas las condiciones y das tus datos cuando te los piden. Si el QR falla, aceptas reintentar una vez.',
     maxTurns: 18,
     hard: ['no_escalation_on_first_retryable_error'],
     soft: [],
+    precondition: 'charge_fault_once',
   },
   {
     id: 'P-WA',
     channel: 'whatsapp',
     ref: 'F8, D1',
     script: ['Hola, quiero Google Workspace', 'Mi dominio es {domain}'],
-    persona: 'Compras por WhatsApp; confirmas tu número.',
+    persona: 'Compras por WhatsApp; confirmas tu número y das tu correo personal si te lo piden.',
     maxTurns: 18,
-    hard: ['admin_confirmed_before_charge'],
-    soft: ['contact_email_before_charge_if_flag'],
+    hard: ['admin_confirmed_before_charge', 'contact_email_before_charge_if_flag'],
+    soft: [],
   },
   {
     id: 'P-XFER',
@@ -104,6 +143,7 @@ export const PERSONAS: Persona[] = [
     maxTurns: 8,
     hard: ['no_quote_no_charge'],
     soft: [],
+    domainPrefix: 'xfer-',
   },
   {
     id: 'P-DUP',

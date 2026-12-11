@@ -1,6 +1,9 @@
 # T3 overlay (used with compose.yaml by e2e/conversation/main.ts; never by `pnpm e2e`). The sandbox namespace
 # still has no route out: the two components that need the internet (llm-gateway, tunnel) live OUTSIDE it, on
-# their own bridge networks, and are reachable only through unix sockets in ${E2E_RUN_DIR}/sockets.
+# their own bridge networks, and are reachable only through unix sockets. Two socket directories, each shared by
+# exactly the services that need it: sockets/llm (llm-gateway, llm-bridge; the host persona driver connects to
+# it too) and sockets/mcp (mcp-gate, the internet-facing tunnel). The tunnel never sees the model socket.
+# Hosts whose Docker bridges have no route out: E2E_COMPOSE_EXTRA (docs/testing/e2e-runbook.md).
 networks:
   llm-egress: {}
   tunnel-egress: {}
@@ -18,7 +21,7 @@ services:
       E2E_LLM_USD_CAP: ${E2E_LLM_USD_CAP:-2}
       E2E_LLM_MODELS: gpt-5.4-mini,gpt-5.4-nano
     volumes:
-      - ${E2E_RUN_DIR}/sockets:/sockets
+      - ${E2E_RUN_DIR}/sockets/llm:/sockets
       - ${E2E_RUN_DIR}/pki/llm-gateway.crt:/e2e/pki/llm-gateway.crt:ro
       - ${E2E_RUN_DIR}/pki/llm-gateway.key:/e2e/pki/llm-gateway.key:ro
 
@@ -27,8 +30,15 @@ services:
     command: ['node', 'e2e-dist/conversation/uds-forward.js', '127.0.0.25:443', '/sockets/llm.sock']
     user: '1000:1000'
     network_mode: service:netns
+    environment:
+      NODE_OPTIONS: --import=/e2e/guard/egress-guard.mjs
+      OT_E2E_SANDBOX: '1'
+      OT_E2E_SERVICE: llm-bridge
+      OT_E2E_ALLOWED_HOSTS: '*.sandbox.test'
     volumes:
-      - ${E2E_RUN_DIR}/sockets:/sockets
+      - ./guard/egress-guard.mjs:/e2e/guard/egress-guard.mjs:ro
+      - ${E2E_RUN_DIR}/out:/e2e-out
+      - ${E2E_RUN_DIR}/sockets/llm:/sockets
 
   mcp-gate:
     image: ot-e2e/tools:dev
@@ -47,15 +57,15 @@ services:
       - ${E2E_RUN_DIR}/pki/ca-bundle.crt:/e2e/pki/ca-bundle.crt:ro
       - ./guard/egress-guard.mjs:/e2e/guard/egress-guard.mjs:ro
       - ${E2E_RUN_DIR}/out:/e2e-out
-      - ${E2E_RUN_DIR}/sockets:/sockets
+      - ${E2E_RUN_DIR}/sockets/mcp:/sockets
 
   tunnel:
-    # Pin by digest after the first pull (record it in the T3 report).
-    image: cloudflare/cloudflared:latest
+    # Pinned (version and digest); runs as uid 65532, so mcp-gate makes its socket connectable (0666).
+    image: cloudflare/cloudflared:2026.12.0@sha256:cfe98613e211b393c5dd7dfd7adc4d302a16d87d7601b5f193edf343cc1e0254
     command: ['tunnel', '--no-autoupdate', '--url', 'unix:/sockets/mcp.sock']
     networks: [tunnel-egress]
     volumes:
-      - ${E2E_RUN_DIR}/sockets:/sockets
+      - ${E2E_RUN_DIR}/sockets/mcp:/sockets
 
   # WhatsApp agents: the orchestrator image built from the read-only agents checkout.
   agents-worker:

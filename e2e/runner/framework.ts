@@ -7,7 +7,11 @@
  */
 import type { TestCtx } from './context.js';
 
-export type Phase = 'default' | 'flag-on';
+/**
+ * `default`: production values (+ the owner-decided OT_RC_ADMIN_SETUP_ENABLED). `variant`: OT_WA_REQUIRE_CONTACT_EMAIL
+ * =false and the existing-tenant detection on (WORKSPACE_EXISTING_TENANT_MX_SUFFIXES), see e2e/run.sh.
+ */
+export type Phase = 'default' | 'variant';
 export type CheckStatus = 'pass' | 'fail' | 'xfail' | 'xpass';
 
 export interface Checkpoint {
@@ -66,6 +70,8 @@ export class Checks {
 
 export function resultOf(checks: Checkpoint[], error?: string): { result: CheckStatus; reason: string } {
   if (error) return { result: 'fail', reason: error };
+  // A scenario that recorded nothing proved nothing.
+  if (checks.length === 0) return { result: 'fail', reason: 'no checkpoint recorded' };
   const failed = checks.filter((c) => c.status === 'fail');
   if (failed.length) return { result: 'fail', reason: `failed: ${failed.map((c) => c.name).join('; ')}` };
   const xpass = checks.filter((c) => c.status === 'xpass');

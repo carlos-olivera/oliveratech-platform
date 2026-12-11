@@ -1,6 +1,6 @@
-import { readFileSync, rmSync } from 'node:fs';
+import { chmodSync, readFileSync, rmSync } from 'node:fs';
+import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
-import type { IncomingMessage, ServerResponse } from 'node:http';
 
 /**
  * Model-endpoint-only forwarder (T3). The ONLY component that holds the real model key (from its own env)
@@ -14,6 +14,7 @@ export interface GatewayConfig {
   models: string[];
   usdCap: number;
   maxOutputTokens: number;
+  maxBodyBytes: number;
   /** USD per 1M tokens: { model: [input, output] }. */
   prices: Record<string, [number, number]>;
 }
@@ -33,6 +34,7 @@ export function configFromEnv(env: NodeJS.ProcessEnv): GatewayConfig {
       .filter(Boolean),
     usdCap: Number(env.E2E_LLM_USD_CAP ?? '2'),
     maxOutputTokens: Number(env.E2E_LLM_MAX_OUTPUT_TOKENS ?? '1024'),
+    maxBodyBytes: Number(env.E2E_LLM_MAX_BODY_BYTES ?? 1024 * 1024),
     prices: env.E2E_LLM_PRICES_JSON
       ? (JSON.parse(env.E2E_LLM_PRICES_JSON) as Record<string, [number, number]>)
       : DEFAULT_PRICES,
@@ -63,8 +65,13 @@ export function checkRequest(
   if (!b || typeof b.model !== 'string' || !cfg.models.includes(b.model))
     return { ok: false, status: 403, error: 'model not allowed' };
   if (!cfg.prices[b.model]) return { ok: false, status: 403, error: 'model has no price entry' };
-  for (const k of ['max_tokens', 'max_completion_tokens', 'max_output_tokens'])
-    if (typeof b[k] === 'number') b[k] = Math.min(b[k] as number, cfg.maxOutputTokens);
+  // A limit that is not a positive number would serialise as null (= no limit upstream): refused.
+  for (const k of ['max_tokens', 'max_completion_tokens', 'max_output_tokens']) {
+    if (b[k] === undefined || b[k] === null) continue;
+    const n = typeof b[k] === 'number' ? (b[k] as number) : Number.NaN;
+    if (!Number.isFinite(n) || n < 1) return { ok: false, status: 400, error: `invalid ${k}` };
+    b[k] = Math.min(Math.floor(n), cfg.maxOutputTokens);
+  }
   if (path === '/v1/responses')
     b.max_output_tokens = Math.min(Number(b.max_output_tokens ?? cfg.maxOutputTokens), cfg.maxOutputTokens);
   else
@@ -87,22 +94,33 @@ export function costOf(cfg: GatewayConfig, model: string, text: string): number 
   return (input * inP + output * outP) / 1_000_000;
 }
 
-function serve() {
-  const cfg = configFromEnv(process.env);
-  const key = process.env.OT_OPENAI_API_KEY ?? '';
-  if (!key || !cfg.token) {
-    console.error('llm-gateway: OT_OPENAI_API_KEY and E2E_LLM_GATEWAY_TOKEN are required');
-    process.exit(2);
-  }
+export interface GatewayFiles {
+  socket: string;
+  key: string | Buffer;
+  cert: string | Buffer;
+}
+
+/** HTTPS on a unix socket (mode 0666: reachable by the bridge, the host driver and nothing else that cannot
+ * already reach the socket directory). Exported for the offline dry-run check. */
+export function startGateway(cfg: GatewayConfig, upstreamKey: string, files: GatewayFiles): Promise<Server> {
   let spent = 0;
-  const socket = process.env.E2E_LLM_GATEWAY_SOCKET ?? '/sockets/llm.sock';
-  rmSync(socket, { force: true });
+  rmSync(files.socket, { force: true });
   const server = createHttpsServer(
-    { key: readFileSync('/e2e/pki/llm-gateway.key'), cert: readFileSync('/e2e/pki/llm-gateway.crt') },
+    { key: files.key, cert: files.cert },
     (req: IncomingMessage, res: ServerResponse) => {
       const chunks: Buffer[] = [];
-      req.on('data', (c: Buffer) => chunks.push(c));
+      let size = 0;
+      req.on('data', (c: Buffer) => {
+        size += c.length;
+        if (size > cfg.maxBodyBytes) {
+          res.writeHead(413).end();
+          req.destroy();
+          return;
+        }
+        chunks.push(c);
+      });
       req.on('end', () => {
+        if (size > cfg.maxBodyBytes) return;
         void (async () => {
           let body: unknown;
           try {
@@ -123,9 +141,9 @@ function serve() {
             res.end(JSON.stringify({ error: { message: d.error } }));
             return;
           }
-          const up = await fetch(`${cfg.upstream}${req.url}`, {
+          const up = await fetch(`${cfg.upstream}${(req.url ?? '').split('?')[0]}`, {
             method: 'POST',
-            headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
+            headers: { authorization: `Bearer ${upstreamKey}`, 'content-type': 'application/json' },
             body: JSON.stringify(d.body),
             redirect: 'error',
             signal: AbortSignal.timeout(120_000),
@@ -149,7 +167,28 @@ function serve() {
       });
     },
   );
-  server.listen(socket, () =>
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(files.socket, () => {
+      chmodSync(files.socket, 0o666);
+      resolve(server);
+    });
+  });
+}
+
+function serve() {
+  const cfg = configFromEnv(process.env);
+  const key = process.env.OT_OPENAI_API_KEY ?? '';
+  if (!key || !cfg.token) {
+    console.error('llm-gateway: OT_OPENAI_API_KEY and E2E_LLM_GATEWAY_TOKEN are required');
+    process.exit(2);
+  }
+  const socket = process.env.E2E_LLM_GATEWAY_SOCKET ?? '/sockets/llm.sock';
+  void startGateway(cfg, key, {
+    socket,
+    key: readFileSync('/e2e/pki/llm-gateway.key'),
+    cert: readFileSync('/e2e/pki/llm-gateway.crt'),
+  }).then(() =>
     console.error(`llm-gateway on ${socket}, cap USD ${cfg.usdCap}, models ${cfg.models.join(',')}`),
   );
 }

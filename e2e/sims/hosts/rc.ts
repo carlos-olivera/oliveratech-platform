@@ -3,9 +3,13 @@ import { sendJson } from '../http.js';
 import type { RequestCtx, World } from '../world.js';
 
 /**
- * Reseller provider simulator. Orders are created InActive / WAITING_FOR_ADMIN_DETAILS and become Active
- * only after a successful admin add (provider behaviour for new Workspace orders). Requests that did not
- * arrive through the CONNECT proxy are refused (production is IP allow-listed) and flagged.
+ * Reseller provider simulator, shaped by the calls of src/adapters/reseller-provider/http-client.ts: balance
+ * (GET, query), add order and admin add (POST, form body), order details (GET, query). Orders are created
+ * InActive / WAITING_FOR_ADMIN_DETAILS and become Active only after a successful admin add (provider behaviour
+ * for new Workspace orders); a second admin add for the same order is refused. Faults (keyed by domain or
+ * order id): add order `rejected` / `5xx` / `hang`; admin add `rejected` (permanent), `transient` (503),
+ * `temporary` (200 + "try again later"), `created_then_drop` (admin created, answer lost); details `5xx` /
+ * `error`. Requests that did not arrive through the CONNECT proxy are refused (production is IP allow-listed).
  */
 export interface RcOrder {
   entityid: number;
@@ -152,6 +156,12 @@ export async function handleRc(ctx: RequestCtx, world: World): Promise<void> {
       ctx.log({ route, status: 200, keys, reqOk: false, issues, body });
       return sendJson(res, 200, { status: 'ERROR', message: 'Invalid parameters' });
     }
+    const o = order as RcOrder;
+    // Stateful: an order whose admin already exists refuses a second admin (a blind retry is visible).
+    if (o.adminEmail !== null) {
+      ctx.log({ route, status: 200, keys, reqOk: true, body, issues: ['admin_already_exists'] });
+      return sendJson(res, 200, { status: 'ERROR', message: 'Admin details already added for this order' });
+    }
     if (fault?.kind === 'rejected') {
       ctx.log({ route, status: 200, keys, reqOk: true, body, fault: fault.kind });
       return sendJson(res, 200, { status: 'ERROR', message: 'Admin details rejected' });
@@ -163,10 +173,24 @@ export async function handleRc(ctx: RequestCtx, world: World): Promise<void> {
         message: 'Service temporarily unavailable, try again later',
       });
     }
-    const o = order as RcOrder;
+    if (fault?.kind === 'temporary') {
+      // 200 + ERROR whose message reads as momentary (the adapter classifies it as transient).
+      ctx.log({ route, status: 200, keys, reqOk: true, body, fault: fault.kind });
+      return sendJson(res, 200, {
+        status: 'ERROR',
+        message: 'Temporarily unable to process, try again later',
+      });
+    }
+    o.adminEmail = form['email-address'] ?? null;
     o.currentstatus = 'Active';
     o.orderstatus = [];
-    o.adminEmail = form['email-address'] ?? null;
+    if (fault?.kind === 'created_then_drop') {
+      // The admin IS created, but the answer never arrives (connection dropped): the platform must read the
+      // order details back before any retry instead of adding the admin again.
+      ctx.log({ route, status: 0, keys, reqOk: true, body, fault: fault.kind });
+      ctx.req.socket.destroy();
+      return;
+    }
     ctx.log({ route, status: 200, keys, reqOk: true, body, ...(fault ? { fault: fault.kind } : {}) });
     return sendJson(res, 200, { status: 'success' });
   }
@@ -179,6 +203,15 @@ export async function handleRc(ctx: RequestCtx, world: World): Promise<void> {
     const keys = { rcOrderId: q['order-id'] ?? '', domain: order?.domain ?? '' };
     const route = 'GET /api/gapps/:region/details.json';
     const ok = v.success && credsOk(q) && !!order;
+    const fault = world.faults.take('rc', route, keys);
+    if (ok && fault?.kind === '5xx') {
+      ctx.log({ route, status: 503, keys, reqOk: true, fault: fault.kind });
+      return sendJson(res, 503, { status: 'ERROR', message: 'Service unavailable' });
+    }
+    if (ok && fault?.kind === 'error') {
+      ctx.log({ route, status: 200, keys, reqOk: true, fault: fault.kind });
+      return sendJson(res, 200, { status: 'ERROR', message: 'Unable to fetch order details' });
+    }
     ctx.log({ route, status: 200, keys, reqOk: ok });
     if (!ok || !order) return sendJson(res, 200, { status: 'ERROR', message: 'Order not found' });
     return sendJson(res, 200, {

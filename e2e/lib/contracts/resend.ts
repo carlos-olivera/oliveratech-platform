@@ -36,6 +36,16 @@ export const receivedEmail = z
     ),
   })
   .strict();
-export const attachmentMeta = z.object({ id: z.string(), download_url: z.string().url() }).strict();
+/** GET /emails/receiving/:id/attachments/:attachmentId (fields the client reads + the documented rest). */
+export const attachmentMeta = z
+  .object({
+    object: z.literal('attachment'),
+    id: z.string(),
+    filename: z.string(),
+    content_type: z.string(),
+    download_url: z.string().url(),
+    expires_at: z.string(),
+  })
+  .strict();
 
 export const FIXTURE_SEND_RESPONSE = { id: 'e2e-email-00000001' } as const;

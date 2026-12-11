@@ -8,9 +8,9 @@ import { randomBytes } from 'node:crypto';
 import pg from 'pg';
 import { inboundTextPayload } from '../lib/contracts/graph.js';
 import { metaSignature } from '../lib/signing.js';
-import { INVARIANTS, type ToolCall } from './invariants.js';
+import { factsSql, INVARIANTS, type RunFacts, type ToolCall } from './invariants.js';
 import { personaReply } from './persona.js';
-import { PERSONAS } from './personas.js';
+import { fillPlaceholders, PERSONAS } from './personas.js';
 import type { Turn } from './text-ws.js';
 
 const [personaId, runArg] = process.argv.slice(2);
@@ -20,6 +20,8 @@ const env = (k: string) => process.env[k] ?? '';
 const from = `5917${Math.floor(1_000_000 + Math.random() * 8_999_999)}`;
 const domain = `t3wa-${randomBytes(3).toString('hex')}.ejemplo-e2e.test`;
 const transcript: Turn[] = [];
+// Tool calls are scoped to this driver's own run window (the orchestrator sends no correlation id).
+const startedAt = new Date();
 
 async function send(text: string) {
   const raw = JSON.stringify(
@@ -61,11 +63,12 @@ async function replies(since: number): Promise<{ seq: number; texts: string[] }>
 async function main() {
   let seq = 0;
   for (let turn = 0; turn < (p as NonNullable<typeof p>).maxTurns; turn++) {
-    const scripted = p?.script[turn]?.replace('{domain}', domain);
+    const line = p?.script[turn];
+    const scripted = line === undefined ? undefined : fillPlaceholders(line, { domain });
     const text =
       scripted ??
       (await personaReply({
-        gatewayUrl: 'https://llm-gateway.sandbox.test',
+        gateway: { url: 'https://llm-gateway.sandbox.test' },
         gatewayToken: env('E2E_LLM_GATEWAY_TOKEN'),
         model: 'gpt-5.4-nano',
         persona: p as NonNullable<typeof p>,
@@ -89,12 +92,19 @@ async function main() {
   const calls = lead
     ? ((
         await db.query(
-          "select a.tool, a.outcome, a.error_code as \"errorCode\", a.at from audit_log a where a.role in ('attention','sales') and a.at >= now() - interval '1 hour' order by a.id",
+          "select a.tool, a.outcome, a.error_code as \"errorCode\", a.at from audit_log a where a.role in ('attention','sales') and a.at >= $1 order by a.id",
+          [startedAt],
         )
       ).rows as ToolCall[])
     : [];
+  const facts = (await db.query(factsSql(domain))).rows[0]?.facts as RunFacts | undefined;
   await db.end();
-  const ctx = { transcript: JSON.stringify(transcript), flagOn: env('E2E_PHASE') === 'flag-on' };
+  const ctx = {
+    transcript,
+    domain,
+    facts: facts ?? { orders: [] },
+    flagOn: env('E2E_PHASE') !== 'variant',
+  };
   const evalSet = (ids: string[]) =>
     Object.fromEntries(ids.map((id) => [id, INVARIANTS[id]?.(calls, ctx) ?? false]));
   console.log(

@@ -1,9 +1,9 @@
-import { rmSync } from 'node:fs';
+import { chmodSync, rmSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 
 /**
  * Path-filtering gate between the public quick tunnel (cloudflared, outside the sandbox namespace) and the
- * sandbox edge. Listens on a unix socket shared with the tunnel container only. Forwards ONLY `POST /mcp`
+ * sandbox edge. Listens on a unix socket in a directory shared with the tunnel container only. Forwards ONLY `POST /mcp`
  * with the exact per-run bearer, a streamed body limit (chunked bodies included) and a per-minute cap;
  * preserves X-Correlation-Id. Worst case of a leaked URL + token: MCP calls into a sandbox of simulators.
  */
@@ -73,7 +73,11 @@ function serve() {
         })
         .catch(() => res.writeHead(502).end());
     });
-  }).listen(socket, () => console.error(`mcp-gate on ${socket} → ${target}`));
+  }).listen(socket, () => {
+    // The tunnel container runs as another uid (cloudflared: 65532): connecting needs write permission.
+    chmodSync(socket, 0o666);
+    console.error(`mcp-gate on ${socket} → ${target}`);
+  });
 }
 
 if (process.argv[2] === 'serve') serve();

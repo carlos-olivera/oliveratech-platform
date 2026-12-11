@@ -9,18 +9,23 @@
  * A real run needs, in the OPERATOR's shell only: ELEVENLABS_API_KEY, ELEVENLABS_LIVE_AGENT_ID and
  * OT_OPENAI_API_KEY (passed to the llm-gateway container only), plus a sandbox kept up by
  * `E2E_KEEP=1 pnpm e2e` (E2E_RUN_DIR of that run). It refuses hosting-platform credentials in the shell.
+ * Optional: E2E_COMPOSE_EXTRA (an extra compose file, e.g. host networking for llm-gateway/tunnel on hosts
+ * whose bridges have no route out) and E2E_TUNNEL_URL (public https URL of a named tunnel; skips the quick
+ * tunnel). See docs/testing/e2e-runbook.md.
  */
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { assertSandboxName, buildPlan, ElevenLabsSandbox, SandboxNameError } from './elevenlabs-sandbox.js';
-import { INVARIANTS, type ToolCall } from './invariants.js';
-import { checkRequest, configFromEnv, costOf } from './llm-gateway.js';
+import { bsAmountsMinor, factsSql, INVARIANTS, type RunFacts, type ToolCall } from './invariants.js';
+import { checkRequest, configFromEnv, costOf, startGateway } from './llm-gateway.js';
 import { allowed } from './mcp-gate.js';
-import { personaReply } from './persona.js';
-import { PERSONAS, type Persona } from './personas.js';
+import { type GatewayRoute, personaReply } from './persona.js';
+import { fillPlaceholders, PERSONAS, PLACEHOLDERS, type Persona, placeholdersOf } from './personas.js';
 import { openTextConversation } from './text-ws.js';
 
 const E2E = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -44,6 +49,36 @@ interface Check {
   detail?: unknown;
 }
 
+/** Environment of every docker compose call: only what compose needs (plus a non-default Docker endpoint). */
+function dockerEnv(extra: Record<string, string>): Record<string, string> {
+  return {
+    PATH: process.env.PATH ?? '',
+    HOME: process.env.HOME ?? '',
+    ...(process.env.DOCKER_HOST ? { DOCKER_HOST: process.env.DOCKER_HOST } : {}),
+    ...(process.env.DOCKER_CONFIG ? { DOCKER_CONFIG: process.env.DOCKER_CONFIG } : {}),
+    ...extra,
+  };
+}
+
+/** Host side of the persona: the llm-gateway's unix socket in the run dir, TLS checked against the run CA. */
+function hostGatewayRoute(runDir: string): GatewayRoute {
+  return {
+    socketPath: join(runDir, 'sockets', 'llm', 'llm.sock'),
+    ca: readFileSync(join(runDir, 'pki', 'ca.crt')),
+  };
+}
+
+/** Socket directories: one per pair of services; the parent stays private to the operator. */
+function prepareSockets(runDir: string) {
+  mkdirSync(join(runDir, 'sockets'), { recursive: true });
+  chmodSync(join(runDir, 'sockets'), 0o700);
+  for (const d of ['llm', 'mcp']) {
+    mkdirSync(join(runDir, 'sockets', d), { recursive: true });
+    // Written by uid 1000 in the containers, which need not be the operator's uid.
+    chmodSync(join(runDir, 'sockets', d), 0o777);
+  }
+}
+
 function names(file: string) {
   return readFileSync(file, 'utf8')
     .split('\n')
@@ -54,7 +89,7 @@ function envKeys(file: string) {
   return names(file).map((l) => l.split('=')[0] as string);
 }
 
-function dryRunChecks(): Check[] {
+async function dryRunChecks(): Promise<Check[]> {
   const c: Check[] = [];
   const push = (name: string, ok: boolean, detail?: unknown) =>
     c.push({ name, ok, ...(detail !== undefined ? { detail } : {}) });
@@ -88,6 +123,16 @@ function dryRunChecks(): Check[] {
   // 2. Personas and invariants.
   const unknown = PERSONAS.flatMap((p) => [...p.hard, ...p.soft]).filter((i) => !INVARIANTS[i]);
   push('every persona invariant is implemented', unknown.length === 0, unknown);
+  const unfilled = PERSONAS.flatMap((p) =>
+    placeholdersOf(p)
+      .filter((k) => !(PLACEHOLDERS[p.precondition ?? 'always'] as readonly string[]).includes(k))
+      .map((k) => `${p.id}:{${k}}`),
+  );
+  push(
+    'every persona placeholder is filled by the driver or its precondition',
+    unfilled.length === 0,
+    unfilled,
+  );
   push(
     'selected personas exist',
     selected.every((s) => PERSONAS.some((p) => p.id === s)),
@@ -136,6 +181,13 @@ function dryRunChecks(): Check[] {
     !checkRequest(cfg, 1, 'POST', '/v1/responses', 'Bearer tok', { model: 'gpt-5.4-mini' }).ok,
   );
   push(
+    'gateway: a non-numeric token limit is refused (never forwarded as "no limit")',
+    !checkRequest(cfg, 0, 'POST', '/v1/responses', 'Bearer tok', {
+      model: 'gpt-5.4-mini',
+      max_output_tokens: 'abc',
+    }).ok,
+  );
+  push(
     'gateway: cost from usage',
     Math.abs(costOf(cfg, 'gpt-5.4-mini', '{"usage":{"input_tokens":1000000,"output_tokens":0}}') - 1) < 1e-9,
   );
@@ -147,6 +199,87 @@ function dryRunChecks(): Check[] {
       allowed('GET', '/mcp', 'Bearer t', 't') === 404 &&
       allowed('POST', '/admin/rc/limits', 'Bearer t', 't') === 404 &&
       allowed('POST', '/mcp', 'Bearer x', 't') === 401,
+  );
+
+  // 5a. Quick-tunnel log classification (the 429 line is the one cloudflared printed on a rate-limited box).
+  const limited = tunnelState(
+    'quick tunnel provisioning failed with status 429: [10000] Tunnelstore request failed',
+  );
+  push(
+    'tunnel: a trycloudflare rate limit (HTTP 429) is reported as such, with the fallbacks',
+    !!limited &&
+      'error' in limited &&
+      /429/.test(limited.error) &&
+      /named Cloudflare tunnel/.test(limited.error),
+  );
+  push(
+    'tunnel: the quick tunnel URL is found in the log',
+    JSON.stringify(tunnelState('INF |  https://abc-def.trycloudflare.com  |')) ===
+      '{"url":"https://abc-def.trycloudflare.com"}',
+  );
+
+  // 5b. Invariants never pass on an empty ledger / without database evidence.
+  const noFacts: RunFacts = { orders: [] };
+  const emptyCtx = { transcript: [], domain: 'x.ejemplo-e2e.test', facts: noFacts };
+  const vacuous = Object.entries(INVARIANTS)
+    .filter(([k]) => k !== 'turns_le_16')
+    .filter(([, f]) => f([], emptyCtx))
+    .map(([k]) => k);
+  push('no ledger invariant holds on an empty tool ledger', vacuous.length === 0, vacuous);
+  push(
+    'Bs amounts are parsed in both decimal styles',
+    JSON.stringify(bsAmountsMinor('Bs 1.668,00 o Bs139.50 o Bs. 139')) === '[166800,13950,13900]',
+  );
+  push(
+    'facts query refuses an unexpected domain',
+    (() => {
+      try {
+        factsSql("x' or '1'='1");
+        return false;
+      } catch {
+        return true;
+      }
+    })(),
+  );
+  push(
+    'the T3 precondition script exists (compiled into the runner image with e2e/runner/**)',
+    existsSync(join(E2E, 'runner', 'precondition.ts')),
+  );
+
+  // 5c. ElevenLabs deletes read the remote name back and refuse a non ot-e2e- object (fake API, no network).
+  const calls: string[] = [];
+  const fakeFetch = (async (url: string, init?: { method?: string }) => {
+    calls.push(`${init?.method ?? 'GET'} ${new URL(url).pathname}`);
+    return new Response(JSON.stringify({ name: 'Olivera Tech web', config: { name: 'live mcp' } }), {
+      status: 200,
+    });
+  }) as unknown as typeof fetch;
+  const fakeEl = new ElevenLabsSandbox('dry', 'live-id', fakeFetch);
+  const refusedDeletes = await Promise.all([
+    fakeEl.deleteAgent('agent-x').then(
+      () => false,
+      (e) => e instanceof SandboxNameError,
+    ),
+    fakeEl.deleteMcpServer('mcp-x').then(
+      () => false,
+      (e) => e instanceof SandboxNameError,
+    ),
+  ]);
+  push(
+    'deletes verify the remote ot-e2e- name first (no DELETE on a foreign object)',
+    refusedDeletes.every(Boolean) && !calls.some((c) => c.startsWith('DELETE')),
+    calls,
+  );
+
+  // 5d. Host persona path, end to end offline: per-run PKI → llm-gateway on a unix socket → stub upstream.
+  const pathCheck = await hostPersonaPathCheck().catch((e: unknown) => ({
+    ok: false,
+    detail: String((e as Error).message).slice(0, 300),
+  }));
+  push(
+    'host persona reaches the llm-gateway over its unix socket (TLS: run CA, llm-gateway.sandbox.test), clamped',
+    pathCheck.ok,
+    pathCheck.detail,
   );
 
   // 6. Compose overlay renders (no pull, no run) against an empty placeholder run directory.
@@ -178,20 +311,26 @@ function dryRunChecks(): Check[] {
         'json',
       ],
       {
-        env: {
-          PATH: process.env.PATH ?? '',
-          HOME: process.env.HOME ?? '',
+        env: dockerEnv({
           E2E_RUN_DIR: dryDir,
           OT_OPENAI_API_KEY: 'dry-run-placeholder',
           E2E_LLM_GATEWAY_TOKEN: 'dry',
           E2E_MCP_GATE_TOKEN: 'dry',
-        },
+        }),
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'pipe'],
       },
     );
     const cfgJson = JSON.parse(out) as {
-      services: Record<string, { network_mode?: string; networks?: Record<string, unknown> }>;
+      services: Record<
+        string,
+        {
+          network_mode?: string;
+          networks?: Record<string, unknown>;
+          image?: string;
+          volumes?: Array<{ source?: string; target?: string }>;
+        }
+      >;
     };
     const s = cfgJson.services;
     push('overlay renders', !!s['agents-worker'] && !!s['llm-gateway'] && !!s.tunnel);
@@ -207,6 +346,21 @@ function dryRunChecks(): Check[] {
         .sort()
         .join(',') === 'llm-gateway,tunnel',
     );
+    const socketDirs = (n: string) =>
+      (s[n]?.volumes ?? []).filter((v) => v.target === '/sockets').map((v) => v.source?.split('/').pop());
+    push(
+      'socket dirs split: llm (gateway, bridge) and mcp (gate, tunnel); the tunnel cannot reach the model socket',
+      socketDirs('llm-gateway').join() === 'llm' &&
+        socketDirs('llm-bridge').join() === 'llm' &&
+        socketDirs('mcp-gate').join() === 'mcp' &&
+        socketDirs('tunnel').join() === 'mcp',
+      Object.fromEntries(['llm-gateway', 'llm-bridge', 'mcp-gate', 'tunnel'].map((n) => [n, socketDirs(n)])),
+    );
+    push(
+      'tunnel image pinned by digest',
+      /@sha256:[0-9a-f]{64}$/.test(s.tunnel?.image ?? ''),
+      s.tunnel?.image,
+    );
   } catch (e) {
     push('overlay renders', false, String((e as Error).message).slice(0, 200));
   }
@@ -215,7 +369,69 @@ function dryRunChecks(): Check[] {
     typeof (globalThis as { WebSocket?: unknown }).WebSocket === 'function',
     process.version,
   );
+  rmSync(dryDir, { recursive: true, force: true });
   return c;
+}
+
+/** Offline: the exact host-side call path of the web persona against the real gateway code. */
+async function hostPersonaPathCheck(): Promise<{ ok: boolean; detail: unknown }> {
+  const dir = join(process.env.TMPDIR ?? '/tmp', 'ot-e2e', `dry-gw-${runId}`);
+  execFileSync('bash', [join(E2E, 'pki', 'make-ca.sh'), join(dir, 'pki'), runId], { stdio: 'ignore' });
+  prepareSockets(dir);
+  let seen: { auth?: string; body?: Record<string, unknown> } = {};
+  const upstream = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (c: Buffer) => chunks.push(c));
+    req.on('end', () => {
+      seen = {
+        auth: req.headers.authorization,
+        body: JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>,
+      };
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ choices: [{ message: { content: 'Hola, quiero comprar' } }], usage: {} }));
+    });
+  });
+  await new Promise<void>((r) => upstream.listen(0, '127.0.0.1', r));
+  const cfg = {
+    ...configFromEnv({ E2E_LLM_GATEWAY_TOKEN: 'dry-gw', E2E_LLM_MAX_OUTPUT_TOKENS: '64' }),
+    upstream: `http://127.0.0.1:${(upstream.address() as AddressInfo).port}`,
+  };
+  const gw = await startGateway(cfg, 'dry-upstream-key', {
+    socket: join(dir, 'sockets', 'llm', 'llm.sock'),
+    key: readFileSync(join(dir, 'pki', 'llm-gateway.key')),
+    cert: readFileSync(join(dir, 'pki', 'llm-gateway.crt')),
+  });
+  try {
+    const persona = PERSONAS[0] as Persona;
+    const text = await personaReply({
+      gateway: hostGatewayRoute(dir),
+      gatewayToken: 'dry-gw',
+      model: 'gpt-5.4-nano',
+      persona,
+      transcript: [{ role: 'agent', text: '¿En qué te ayudo?', at: new Date().toISOString() }],
+    });
+    // A certificate from another CA must be refused (the host trusts only the run CA for this call).
+    const wrongCa = await personaReply({
+      gateway: { socketPath: join(dir, 'sockets', 'llm', 'llm.sock'), ca: readFileSync('/dev/null') },
+      gatewayToken: 'dry-gw',
+      model: 'gpt-5.4-nano',
+      persona,
+      transcript: [],
+    }).then(
+      () => 'accepted',
+      (e: unknown) => String((e as { code?: string }).code ?? (e as Error).message),
+    );
+    const ok =
+      text === 'Hola, quiero comprar' &&
+      seen.auth === 'Bearer dry-upstream-key' &&
+      seen.body?.max_completion_tokens === 64 &&
+      wrongCa !== 'accepted';
+    return { ok, detail: { text, clamped: seen.body?.max_completion_tokens, wrongCa } };
+  } finally {
+    gw.close();
+    upstream.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 async function realRun() {
@@ -240,7 +456,7 @@ async function realRun() {
   );
   const gatewayToken = `e2esandbox-${randomBytes(24).toString('hex')}`;
   const webToken = secrets.OT_MCP_TOKEN_WEB_1 as string;
-  mkdirSync(join(runDir, 'sockets'), { recursive: true });
+  prepareSockets(runDir);
   writeFileSync(
     join(runDir, 'secrets', 'agents.secrets.env'),
     [
@@ -257,30 +473,43 @@ async function realRun() {
     join(E2E, 'compose.yaml'),
     '-f',
     join(E2E, 'compose.conversation.yaml'),
+    // Optional host-specific overlay (e.g. hosts whose Docker bridges have no route out): see the runbook.
+    ...(process.env.E2E_COMPOSE_EXTRA ? ['-f', process.env.E2E_COMPOSE_EXTRA] : []),
     '-p',
     'ot-e2e',
   ];
-  const dcEnv = {
-    PATH: process.env.PATH ?? '',
-    HOME: process.env.HOME ?? '',
+  const dcEnv = dockerEnv({
     E2E_RUN_DIR: runDir,
     OT_OPENAI_API_KEY: process.env.OT_OPENAI_API_KEY ?? '',
     E2E_LLM_GATEWAY_TOKEN: gatewayToken,
     E2E_MCP_GATE_TOKEN: webToken,
-  };
+    // Named-tunnel token for an E2E_COMPOSE_EXTRA overlay (runbook); never set by default.
+    ...(process.env.E2E_CF_TUNNEL_TOKEN ? { E2E_CF_TUNNEL_TOKEN: process.env.E2E_CF_TUNNEL_TOKEN } : {}),
+  });
   const el = new ElevenLabsSandbox(elKey, live);
-  const created: { agent?: { id: string; name: string }; mcp?: { id: string; name: string } } = {};
-  const cleanup = async () => {
-    if (created.agent) await el.deleteAgent(created.agent.id, created.agent.name).catch(() => undefined);
-    if (created.mcp) await el.deleteMcpServer(created.mcp.id, created.mcp.name).catch(() => undefined);
-    execFileSync(
-      'docker',
-      [...dc, 'rm', '-sf', 'llm-gateway', 'llm-bridge', 'mcp-gate', 'tunnel', 'agents-worker'],
-      { env: dcEnv, stdio: 'ignore' },
-    );
-  };
-  process.on('SIGINT', () => void cleanup().then(() => process.exit(130)));
-  process.on('SIGTERM', () => void cleanup().then(() => process.exit(143)));
+  const created: { agent?: string; mcp?: string } = {};
+  let cleaning: Promise<void> | null = null;
+  // Idempotent (signal + finally) and never throws: each step is independent.
+  const cleanup = () =>
+    (cleaning ??= (async () => {
+      if (created.agent) await el.deleteAgent(created.agent).catch(() => undefined);
+      if (created.mcp) await el.deleteMcpServer(created.mcp).catch(() => undefined);
+      try {
+        execFileSync(
+          'docker',
+          [...dc, 'rm', '-sf', 'llm-gateway', 'llm-bridge', 'mcp-gate', 'tunnel', 'agents-worker'],
+          { env: dcEnv, stdio: 'ignore' },
+        );
+      } catch {
+        // containers never started
+      }
+    })());
+  const onSignal = (code: number) => () =>
+    void cleanup()
+      .catch(() => undefined)
+      .finally(() => process.exit(code));
+  process.on('SIGINT', onSignal(130));
+  process.on('SIGTERM', onSignal(143));
   const results: Array<{
     persona: string;
     run: number;
@@ -290,8 +519,8 @@ async function realRun() {
   }> = [];
   try {
     // Orphans of an aborted earlier run (only ot-e2e- names are ever touched).
-    for (const a of await el.listSandboxAgents())
-      await el.deleteAgent(a.agent_id, a.name).catch(() => undefined);
+    for (const a of await el.listSandboxAgents()) await el.deleteAgent(a.agent_id).catch(() => undefined);
+    for (const m of await el.listSandboxMcpServers()) await el.deleteMcpServer(m.id).catch(() => undefined);
     const credits = await el.creditsLeft();
     const minCredits = Number(process.env.E2E_EL_MIN_CREDITS ?? '20000');
     if (credits < minCredits)
@@ -304,17 +533,26 @@ async function realRun() {
     const tunnelUrl = await waitForTunnel(dc, dcEnv);
     const liveSnap = await el.readLive();
     const plan = buildPlan({ runId, mcpUrl: `${tunnelUrl}/mcp`, live: liveSnap });
-    created.mcp = { id: await el.createMcpServer(plan, webToken), name: plan.mcpServerName };
-    created.agent = { id: await el.createAgent(plan, liveSnap, created.mcp.id), name: plan.agentName };
+    created.mcp = await el.createMcpServer(plan, webToken);
+    created.agent = await el.createAgent(plan, liveSnap, created.mcp);
+    const gateway = hostGatewayRoute(runDir);
     for (const p of PERSONAS.filter((x) => selected.includes(x.id))) {
-      for (let i = 0; i < runs; i++)
-        results.push(
-          p.channel === 'web'
-            ? await runWebPersona(el, created.agent.id, p, i, gatewayToken, (cid) =>
-                toolCalls(dc, dcEnv, cid),
-              )
-            : runWhatsAppPersona(dc, dcEnv, p, i, gatewayToken),
-        );
+      for (let i = 0; i < runs; i++) {
+        try {
+          results.push(
+            p.channel === 'web'
+              ? await runWebPersona(el, created.agent, p, i, gatewayToken, gateway, {
+                  ledger: (cid) => toolCalls(dc, dcEnv, cid),
+                  facts: (domain) => runFacts(dc, dcEnv, domain),
+                  precondition: (kind) => precondition(dc, dcEnv, kind),
+                })
+              : runWhatsAppPersona(dc, dcEnv, p, i, gatewayToken),
+          );
+        } finally {
+          // An armed fault the persona never consumed must not leak into the next run.
+          if (p.precondition === 'charge_fault_once') precondition(dc, dcEnv, 'clear_faults');
+        }
+      }
     }
     writeFileSync(
       join(ROOT, 'e2e', 'out', `conversation-${runId}.json`),
@@ -325,18 +563,70 @@ async function realRun() {
   }
 }
 
+const TUNNEL_FALLBACK =
+  'fallbacks: wait and retry later, use a named Cloudflare tunnel (E2E_TUNNEL_URL + E2E_COMPOSE_EXTRA, see ' +
+  'docs/testing/e2e-runbook.md), or run T3 from a regular Docker host / CI runner';
+
+/** Classifies the tunnel container's log (pure; checked in the dry run). */
+function tunnelState(logs: string): { url: string } | { error: string } | null {
+  const m = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/.exec(logs);
+  if (m) return { url: m[0] };
+  if (/status[ =:]*429|429 Too Many Requests|Too Many Requests/i.test(logs))
+    return { error: `quick tunnel refused: trycloudflare.com rate limit (HTTP 429). ${TUNNEL_FALLBACK}` };
+  if (/quick tunnel provisioning failed|failed to (request|unmarshal) quick tunnel/i.test(logs))
+    return { error: `quick tunnel provisioning failed (${TUNNEL_FALLBACK})` };
+  return null;
+}
+
 async function waitForTunnel(dc: string[], env: Record<string, string>): Promise<string> {
+  const named = process.env.E2E_TUNNEL_URL;
+  if (named) {
+    // A named tunnel (operator-owned hostname) routed to unix:/sockets/mcp.sock by its own configuration.
+    if (!/^https:\/\/[a-z0-9.-]+$/i.test(named)) throw new Error('E2E_TUNNEL_URL must be https://<host>');
+    return named;
+  }
+  let logs = '';
   for (let i = 0; i < 60; i++) {
-    const logs = execFileSync('docker', [...dc, 'logs', 'tunnel'], {
-      env,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    const m = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/.exec(logs);
-    if (m) return m[0];
+    try {
+      logs = execFileSync('docker', [...dc, 'logs', 'tunnel'], {
+        env,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (e) {
+      logs = String((e as { stdout?: string }).stdout ?? '');
+    }
+    const st = tunnelState(logs);
+    if (st && 'url' in st) return st.url;
+    if (st) throw new Error(st.error);
     await new Promise((r) => setTimeout(r, 1000));
   }
-  throw new Error('quick tunnel URL not found');
+  throw new Error(
+    `quick tunnel URL not found after 60 s (last log line: ${logs.trim().split('\n').pop() ?? ''}); ${TUNNEL_FALLBACK}`,
+  );
+}
+
+/** Database facts (orders, confirmation, billing identity, quote amounts) of a persona run's own domain. */
+function runFacts(dc: string[], env: Record<string, string>, domain: string): RunFacts {
+  const out = execFileSync(
+    'docker',
+    [
+      ...dc,
+      'exec',
+      '-T',
+      'postgres',
+      'psql',
+      '-At',
+      '-U',
+      'postgres',
+      '-d',
+      'railway',
+      '-c',
+      factsSql(domain),
+    ],
+    { env, encoding: 'utf8' },
+  );
+  return (JSON.parse(out.trim() || '{"orders":[]}') as RunFacts | null) ?? { orders: [] };
 }
 
 /** audit_log rows of one conversation (correlation id = `<conversation id>:<n>`), read inside the sandbox. */
@@ -384,27 +674,53 @@ function runWhatsAppPersona(
   };
 }
 
+/** Persona precondition (a paid order made over MCP inside the sandbox); returns its placeholder values. */
+function precondition(
+  dc: string[],
+  env: Record<string, string>,
+  kind: 'paid_order' | 'charge_fault_once' | 'clear_faults',
+): Record<string, string | null> {
+  const out = execFileSync(
+    'docker',
+    [...dc, 'run', '--rm', '--no-deps', 'runner', 'node', 'e2e-dist/runner/precondition.js', kind],
+    { env, encoding: 'utf8' },
+  );
+  return JSON.parse(out.trim().split('\n').pop() ?? '{}') as Record<string, string | null>;
+}
+
 async function runWebPersona(
   el: ElevenLabsSandbox,
   agentId: string,
   p: Persona,
   run: number,
   gatewayToken: string,
-  ledger: (cid: string | null) => ToolCall[],
+  gateway: GatewayRoute,
+  db: {
+    ledger: (cid: string | null) => ToolCall[];
+    facts: (domain: string) => RunFacts;
+    precondition: (
+      kind: 'paid_order' | 'charge_fault_once' | 'clear_faults',
+    ) => Record<string, string | null>;
+  },
 ) {
   const sid = `sid_${randomBytes(12).toString('hex')}`;
+  const vars: Record<string, string | null> = {
+    domain: `${p.domainPrefix ?? ''}t3-${randomBytes(3).toString('hex')}.ejemplo-e2e.test`,
+    ...(p.precondition ? db.precondition(p.precondition) : {}),
+  };
   const conv = await openTextConversation(await el.signedUrl(agentId), { ot_mode: 'chat', ot_sid: sid });
-  const domain = `t3-${randomBytes(3).toString('hex')}.ejemplo-e2e.test`;
+  const persona = { ...p, persona: fillPlaceholders(p.persona, vars) };
   await conv.nextAgentMessage();
   for (let turn = 0; turn < p.maxTurns; turn++) {
-    const scripted = p.script[turn]?.replace('{domain}', domain);
+    const scripted =
+      p.script[turn] !== undefined ? fillPlaceholders(p.script[turn] as string, vars) : undefined;
     const text =
       scripted ??
       (await personaReply({
-        gatewayUrl: 'https://127.0.0.25',
+        gateway,
         gatewayToken,
         model: 'gpt-5.4-nano',
-        persona: p,
+        persona,
         transcript: conv.transcript,
       }));
     conv.send(text);
@@ -412,16 +728,17 @@ async function runWebPersona(
   }
   conv.close();
   // Tool ledger of this conversation: audit_log rows correlated by the conversation id (X-Correlation-Id).
-  const calls = ledger(conv.conversationId);
-  const transcript = JSON.stringify(conv.transcript);
+  const calls = db.ledger(conv.conversationId);
+  const domain = vars.domain as string;
+  const ctx = { transcript: conv.transcript, domain, facts: db.facts(domain) };
   const evalSet = (ids: string[]) =>
-    Object.fromEntries(ids.map((id) => [id, INVARIANTS[id]?.(calls, { transcript }) ?? false]));
+    Object.fromEntries(ids.map((id) => [id, INVARIANTS[id]?.(calls, ctx) ?? false]));
   return { persona: p.id, run, hard: evalSet(p.hard), soft: evalSet(p.soft), turns: conv.transcript.length };
 }
 
 async function main() {
   if (dryRun) {
-    const checks = dryRunChecks();
+    const checks = await dryRunChecks();
     const out = { runId, mode: 'dry-run', personas: selected, runs, checks, ok: checks.every((c) => c.ok) };
     mkdirSync(join(ROOT, 'e2e', 'out'), { recursive: true });
     writeFileSync(join(ROOT, 'e2e', 'out', 'conversation-dry-run.json'), JSON.stringify(out, null, 2));

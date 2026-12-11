@@ -63,7 +63,7 @@ export class RunState {
     readonly runId: string,
     readonly phase: string,
   ) {
-    this.runSuffix = `${phase === 'default' ? 'd' : 'f'}${randomBytes(2).toString('hex')}`;
+    this.runSuffix = `${phase === 'default' ? 'd' : 'v'}${randomBytes(2).toString('hex')}`;
   }
 
   /** Keeps each MCP token under the platform's per-agent rate limit (production value, not raised). */

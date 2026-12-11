@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # E2E production-like sandbox — entry point of `pnpm e2e` (T1 + T2) and `pnpm e2e:conversation` (T3).
 #   bash e2e/run.sh stack          build, preflight, bring the sandbox up, run T2 (both flag phases), report, down
-#   bash e2e/run.sh conversation   T3 drivers (see e2e/conversation/README.md); --dry-run works without keys
+#   bash e2e/run.sh conversation   T3 drivers (see docs/testing/e2e-runbook.md); --dry-run works without keys
 #   bash e2e/run.sh down           remove the sandbox (containers, network, volumes)
 # Environment: E2E_SKIP_BUILD=1 (reuse images), E2E_KEEP=1 (leave the stack up), E2E_STRICT=1 (an unexpected
 # pass of an expected-fail scenario fails the run), E2E_SCENARIOS=<comma list of ids or prefixes>,
@@ -11,17 +11,28 @@ set -euo pipefail
 
 # Layer C: the whole run (builds included) happens in a scrubbed environment, so a credential exported in the
 # operator's shell can never reach a build, a container or a log. Only E2E_* settings and tool paths survive.
-if [[ "${E2E_SCRUBBED:-0}" != "1" ]]; then
-  keep=(PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" TERM="${TERM:-dumb}" E2E_SCRUBBED=1)
+# The re-exec is marked by an internal first argument (an inherited variable could otherwise skip the scrub).
+# Only the NAMES of the shell's variables are passed on (E2E_HOST_ENV_NAMES): preflight refuses a T2 run when
+# one of them is a production credential name. T3 refuses hosting-platform credentials right here.
+if [[ "${1:-}" != "--scrubbed" ]]; then
+  host_names=$(compgen -e | paste -sd, -)
+  keep=(PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" TERM="${TERM:-dumb}" E2E_HOST_ENV_NAMES="$host_names")
   for v in $(compgen -e); do
     case "$v" in
+      E2E_HOST_ENV_NAMES) ;;
       E2E_* | CI | GITHUB_ACTIONS | RUNNER_TEMP | DOCKER_HOST | DOCKER_CONFIG | COREPACK_HOME | PNPM_HOME | XDG_CACHE_HOME) keep+=("$v=${!v}") ;;
       # T3 only: the operator's ElevenLabs key stays in this process; the model key goes to the llm-gateway only.
       ELEVENLABS_API_KEY | ELEVENLABS_LIVE_AGENT_ID | OT_OPENAI_API_KEY) [[ "${1:-}" == "conversation" ]] && keep+=("$v=${!v}") ;;
     esac
   done
-  exec env -i "${keep[@]}" bash "${BASH_SOURCE[0]}" "$@"
+  if [[ "${1:-}" == "conversation" ]]; then
+    for v in RAILWAY_TOKEN RAILWAY_API_TOKEN; do
+      [[ -z "${!v:-}" ]] || { echo "refusing to run T3 with $v in the shell" >&2; exit 2; }
+    done
+  fi
+  exec env -i "${keep[@]}" bash "${BASH_SOURCE[0]}" --scrubbed "$@"
 fi
+shift
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
@@ -36,7 +47,11 @@ RUN_ID="${E2E_RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)-$RANDOM}"
 export E2E_RUN_DIR="${E2E_RUN_DIR:-${TMPDIR:-/tmp}/ot-e2e/$RUN_ID}"
 TSX="$ROOT/node_modules/.bin/tsx"
 PRE="$ROOT/e2e/scripts/preflight.ts"
-DC=(env -i "PATH=$PATH" "HOME=$HOME" "E2E_RUN_DIR=$E2E_RUN_DIR" docker compose -f "$ROOT/e2e/compose.yaml" -p ot-e2e)
+# Compose runs with only what it needs (plus a non-default Docker endpoint, e.g. rootless Docker or Colima).
+DC_ENV=("PATH=$PATH" "HOME=$HOME" "E2E_RUN_DIR=$E2E_RUN_DIR")
+[[ -z "${DOCKER_HOST:-}" ]] || DC_ENV+=("DOCKER_HOST=$DOCKER_HOST")
+[[ -z "${DOCKER_CONFIG:-}" ]] || DC_ENV+=("DOCKER_CONFIG=$DOCKER_CONFIG")
+DC=(env -i "${DC_ENV[@]}" docker compose -f "$ROOT/e2e/compose.yaml" -p ot-e2e)
 OUT="$E2E_RUN_DIR/out"
 REPORT_DIR="$ROOT/e2e/out/$RUN_ID"
 T0=$(date +%s)
@@ -200,16 +215,23 @@ R1=0
 "${DC[@]}" run --rm --no-deps runner > "$OUT/logs/runner-default.log" 2>&1 || R1=$?
 step_end runner_default
 
-# ---------------------------------------------------------------- phase 2: owner decision D1 flag ON
-step_start "T2 runner: phase flag-on (WhatsApp contact e-mail required)"
-{ cat "$E2E_RUN_DIR/env/phase.env"; echo "WHATSAPP_REQUIRE_CONTACT_EMAIL=true"; } > "$E2E_RUN_DIR/env/phase.env.new"
+# ---------------------------------------------------------------- phase 2: variant (non-production values)
+# D1 with the flag OFF (production leaves OT_WA_REQUIRE_CONTACT_EMAIL unset = true, covered by phase default)
+# and the existing-tenant detection ON (the suffix of the DNS simulator's suite MX), so that the transfer
+# block of main (transfer_not_available) is exercised; production leaves the suffix list empty (finding F5).
+step_start "T2 runner: phase variant (WhatsApp contact e-mail optional, transfer detection on)"
+{
+  cat "$E2E_RUN_DIR/env/phase.env"
+  echo "OT_WA_REQUIRE_CONTACT_EMAIL=false"
+  echo "WORKSPACE_EXISTING_TENANT_MX_SUFFIXES=aspmx.l.google.com"
+} > "$E2E_RUN_DIR/env/phase.env.new"
 mv "$E2E_RUN_DIR/env/phase.env.new" "$E2E_RUN_DIR/env/phase.env"
 "${DC[@]}" logs --no-color platform > "$OUT/logs/platform-phase-default.log" 2>&1 || true
 start_platform
-write_runner_env flag-on
+write_runner_env variant
 R2=0
-"${DC[@]}" run --rm --no-deps runner > "$OUT/logs/runner-flag-on.log" 2>&1 || R2=$?
-step_end runner_flag_on
+"${DC[@]}" run --rm --no-deps runner > "$OUT/logs/runner-variant.log" 2>&1 || R2=$?
+step_end runner_variant
 
 # ---------------------------------------------------------------- S-BOOT-01 negative variants (one-shot)
 step_start "boot variants (one required variable removed)"

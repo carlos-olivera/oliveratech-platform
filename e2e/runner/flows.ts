@@ -2,8 +2,8 @@ import type { Json, Role, TestCtx } from './context.js';
 
 /**
  * Purchase steps as the agents perform them over MCP (approved order: eligibility → quote → conditions →
- * admin e-mail → invoice → contact → QR). Each helper is a precondition: it throws when a step fails, so
- * scenarios assert only what they are about.
+ * admin e-mail + admin name → invoice → contact (set_contact_details) → QR). Each helper is a precondition: it
+ * throws when a step fails, so scenarios assert only what they are about.
  */
 export interface Purchase {
   role: Role;
@@ -11,6 +11,7 @@ export interface Purchase {
   domain: string;
   adminEmail: string;
   contactEmail: string | null;
+  waNumber: string | null;
   leadId: string;
   orderId: string;
   quoteId: string;
@@ -19,11 +20,20 @@ export interface Purchase {
   quote: Json;
 }
 
+/** Admin name confirmed with the admin e-mail (required while OT_RC_ADMIN_SETUP_ENABLED=true). */
+export const ADMIN_FIRST_NAME = 'Ana';
+export const ADMIN_LAST_NAME = 'Pérez Prueba';
+
 export interface PurchaseOptions {
   role?: Role;
   domain?: string;
-  /** Contact e-mail recorded as the lead's handle (the only contact field main has). null = none. */
+  /**
+   * Contact e-mail of the purchase: the lead's handle (web) and the e-mail recorded with set_contact_details.
+   * null = none (web: issue_charge must refuse; WhatsApp: only the number is confirmed).
+   */
   contactEmail?: string | null;
+  /** Web lead without any e-mail handle (anonymous chat); the contact e-mail is still given in the contact step. */
+  anonymousLead?: boolean;
   /** WhatsApp number (lead handle on the WhatsApp channel). */
   waNumber?: string;
   sku?: string;
@@ -46,7 +56,7 @@ export async function startPurchase(t: TestCtx, o: PurchaseOptions = {}): Promis
       'upsert_lead',
       o.waNumber
         ? { channel: 'whatsapp', handle: o.waNumber, display_name: 'Cliente E2E', locale: 'es' }
-        : contactEmail
+        : contactEmail && !o.anonymousLead
           ? { channel: 'email', handle: contactEmail, display_name: 'Cliente E2E', locale: 'es' }
           : { channel: 'web_chat', display_name: 'Cliente E2E', locale: 'es' },
       { cid },
@@ -79,6 +89,7 @@ export async function startPurchase(t: TestCtx, o: PurchaseOptions = {}): Promis
     domain,
     adminEmail: `${o.adminLocal ?? 'admin'}@${domain}`,
     contactEmail,
+    waNumber: o.waNumber ?? null,
     leadId,
     orderId: q.order_id,
     quoteId: q.quote.quote_id,
@@ -98,7 +109,12 @@ export async function acceptTerms(t: TestCtx, p: Purchase) {
 }
 
 export async function confirmAdmin(t: TestCtx, p: Purchase) {
-  const values = { domain: p.domain, adminEmail: p.adminEmail };
+  const values = {
+    domain: p.domain,
+    adminEmail: p.adminEmail,
+    adminFirstName: ADMIN_FIRST_NAME,
+    adminLastName: ADMIN_LAST_NAME,
+  };
   return t.must(
     p.role,
     'confirm_provisioning_data',
@@ -129,6 +145,26 @@ export async function setBilling(t: TestCtx, p: Purchase, kind: 'ci' | 'sin_fact
   return r;
 }
 
+/**
+ * Contact step (set_contact_details, after the invoice choice): web = the contact e-mail; WhatsApp = the
+ * WhatsApp number (use_whatsapp_number) plus the e-mail when there is one. Skipped when there is nothing to
+ * record (web without e-mail: issue_charge must then refuse).
+ */
+export async function setContact(t: TestCtx, p: Purchase, email: string | null = p.contactEmail) {
+  if (!email && !p.waNumber) return null;
+  return t.must(
+    p.role,
+    'set_contact_details',
+    {
+      order_id: p.orderId,
+      ...(email ? { contact_email: email } : {}),
+      ...(p.waNumber ? { use_whatsapp_number: true } : {}),
+      customer_confirmed: true,
+    },
+    { cid: p.cid },
+  );
+}
+
 /** Everything before the QR, in the approved order. */
 export async function readyForCharge(
   t: TestCtx,
@@ -139,6 +175,7 @@ export async function readyForCharge(
   await acceptTerms(t, p);
   await confirmAdmin(t, p);
   await setBilling(t, p, billing);
+  await setContact(t, p);
   return p;
 }
 
@@ -183,6 +220,28 @@ export async function purchaseToActive(t: TestCtx, o: PurchaseOptions = {}) {
     30_000,
   );
   return { p, charge: c.data, final };
+}
+
+/** Workspace admin setup row of an order (OT_RC_ADMIN_SETUP_ENABLED), null when there is none. */
+export async function setupRow(t: TestCtx, orderId: string) {
+  return t.one<Json>('select * from workspace_setups where order_id = $1', [orderId]);
+}
+
+/** Waits until the admin setup of the order leaves admin_pending without a scheduled retry (or settles). */
+export async function waitSetup(t: TestCtx, orderId: string, statuses: string[], timeoutMs = 15_000) {
+  return t.waitFor(
+    `workspace setup ${orderId} in ${statuses.join('|')}`,
+    async () => {
+      const s = await setupRow(t, orderId);
+      return s && statuses.includes(s.status) ? s : null;
+    },
+    timeoutMs,
+  );
+}
+
+/** Reseller simulator view of the orders of a domain (status as the details API reports it). */
+export async function rcOrders(t: TestCtx, domain: string): Promise<Json[]> {
+  return ((await t.control('GET', `/control/rc/orders?domain=${domain}`)) as Json).orders ?? [];
 }
 
 export const pick = (o: Json, path: string): Json =>
