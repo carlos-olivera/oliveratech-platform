@@ -16,14 +16,25 @@ tu propio dominio), tarjetas virtuales prepago, recargas de saldo móvil y suscr
 
 ## ¿Cómo compro?
 
-1. Cuéntanos qué necesitas; un agente verifica si el producto es elegible para ti (por ejemplo, que
-   tu dominio exista).
-2. Recibes una cotización con el total y su vigencia, junto con las condiciones aplicables.
-3. Aceptas las condiciones, nos indicas a nombre de quién emitimos la factura (NIT o CI y razón social) y
-   recibes un código QR para pagar desde tu banco.
-4. Cuando el proveedor de pagos confirma el pago, te avisamos y confirmamos contigo los datos de activación
-   antes de activar. La factura (PDF) te llega por correo cuando nuestro proveedor de facturación la emite,
-   y también queda en Mi cuenta.
+1. Nos escribes por el chat web o por WhatsApp y nos cuentas qué necesitas.
+2. Revisamos tu dominio (que exista y que se pueda activar) y te enviamos una cotización con el total y
+   su vigencia.
+3. Aceptas las condiciones aplicables.
+4. Confirmamos tus datos: el correo del administrador, los datos de factura y tu contacto.
+5. Pagas con un código QR desde la aplicación de tu banco.
+6. Activamos tu servicio y te avisamos por correo cuando se confirme el pago y cuando la licencia quede
+   activa. La factura (PDF) te llega por correo el mismo día del pago y también queda en Mi cuenta.
+
+## ¿Qué datos me piden y para qué?
+
+- **Dominio**: para verificar que el producto se puede activar.
+- **Correo del administrador**: antes de pagar. Debe terminar en tu dominio; esa cuenta se crea con la
+  compra y será la que administre la suite. Un Gmail u otro correo externo no sirve.
+- **Factura**: NIT o CI y razón social. Si no nos los das, queda en blanco: la compra va sin factura.
+- **Contacto**: en el chat web, un correo (obligatorio) y, si quieres, un celular; en WhatsApp, tu número
+  es el contacto y el correo es opcional. Solo los usamos para avisarte del pago y de la activación.
+
+Si hablas con nosotros por voz, te pediremos que escribas estos datos en el chat en lugar de dictarlos.
 
 ## ¿Puedo comprar sin factura?
 

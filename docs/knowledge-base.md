@@ -48,6 +48,24 @@ Every quote has a limited validity computed by the system and shown in the quote
 
 Files starting with `_` and `README.md` are ignored. Examples (fictitious): `kb/examples/`.
 
+## Example order sequence
+
+The examples in `kb/examples/` are fictitious templates ("Example Reseller"); figures and states always
+come from the tools, never from the KB. They describe the same order sequence for web chat and WhatsApp:
+
+1. Eligibility (product, quantity, domain).
+2. Quote (total and validity from the system).
+3. Explicit acceptance of the terms.
+4. Administrator e-mail on the customer's domain, asked on its own, before payment.
+5. Invoice details (tax ID and business name); left blank means no invoice and never blocks the purchase.
+6. Contact (web: e-mail required, mobile optional; WhatsApp: the number is the contact, e-mail optional),
+   read back and confirmed. Over voice, details are typed in the chat, not dictated.
+7. QR. If it fails: no charge, one retry with the same quote, then a person or later.
+8. E-mail notices of confirmed payment and active licence (no WhatsApp notices are promised until enabled).
+9. Administrator account creation, domain verification (TXT) and MX records in the customer's DNS.
+
+The QR is never issued without a confirmed contact.
+
 ## Versioning and validity
 
 - Publishing is **idempotent by content hash**: sha256 over the normalized content and every

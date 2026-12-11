@@ -27,9 +27,12 @@ usuarios y del plazo; el agente lo consulta en el sistema.
 
 ## Cómo empezar
 
-Necesitamos tu dominio para verificar la elegibilidad y, al activar, el correo del administrador.
+Necesitamos tu dominio para verificar la elegibilidad y, antes del pago, el correo del administrador:
+debe terminar en tu dominio, se crea con la compra y será la cuenta que administre la suite. Después
+verificas el dominio (registro TXT) y configuras los registros MX en el DNS
+de tu dominio.
 
 ## Factura
 
-La factura (PDF) se emite a nombre del NIT o CI y la razón social que nos indiques antes del pago. Si no
-nos das NIT y razón social, queda en blanco (sin factura).
+La factura (PDF) se emite a nombre del NIT o CI y la razón social que nos indiques antes del pago y llega
+por correo al correo de contacto. Si no nos das NIT y razón social, queda en blanco (sin factura).

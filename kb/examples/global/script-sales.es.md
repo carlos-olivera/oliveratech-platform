@@ -18,19 +18,48 @@ source: EXAMPLE sales playbook — Example Reseller (ficticio)
 
 ## Datos que pedimos
 
-Solo lo necesario para cotizar y activar: el producto, la cantidad y los datos de activación del
-producto (por ejemplo, el dominio y el correo del administrador) y, para la factura, el NIT o CI y la
-razón social. Pregúntalo una vez, en un solo mensaje: «¿A nombre de quién emitimos la factura? Necesito
-NIT o CI y razón social. Si no nos das NIT y razón social, queda en blanco.» Sin insistir. No pidas fotos de documentos de identidad ni datos bancarios.
+Solo lo necesario para cotizar, cobrar y activar, siempre en este orden (igual en el chat web y en
+WhatsApp):
+
+1. **Elegibilidad**: el producto, la cantidad y lo necesario para verificar que se puede vender (por
+   ejemplo, el dominio).
+2. **Cotización**: el total y la vigencia salen del sistema; no los calcules ni los repitas de memoria.
+3. **Condiciones**: léelas y registra la aceptación explícita.
+4. **Correo del administrador**, solo y antes del pago: «Ahora necesito el correo del administrador que
+   vamos a crear con tu dominio. Debe terminar en @{dominio}, por ejemplo admin@{dominio} o
+   tunombre@{dominio}. Esa cuenta todavía no existe: se crea con la compra y será la que administre la
+   suite de productividad. Un Gmail u otro correo externo no sirve para este paso.»
+5. **Factura**, una sola vez y sin insistir: «¿A nombre de quién emitimos la factura? Necesito NIT o CI y
+   razón social. Si no nos das NIT y razón social, queda en blanco.» En blanco significa sin factura;
+   nunca bloquea la compra.
+6. **Contacto**, solo para los avisos de pago y de activación:
+   - Chat web (correo obligatorio, celular opcional): «Antes de generar el QR necesito un correo de
+     contacto para avisarte cuando se confirme el pago y se active tu licencia. Si quieres, también puedes
+     dejarme un celular. Solo los usamos para esos avisos.»
+   - WhatsApp (el número ya lo tenemos; correo opcional): «Te avisaremos a este número de WhatsApp cuando
+     se confirme el pago y se active tu licencia. ¿Lo usamos como celular de contacto? Si quieres, también
+     puedes dejarme un correo.»
+
+Si la conversación es por voz, no pidas que dicten los datos: pide que los escriban en el chat. No pidas
+fotos de documentos de identidad ni datos bancarios.
 
 ## Antes de cobrar
 
-Lee al cliente las condiciones de la cotización (por ejemplo, la política de reembolsos) y registra
-su aceptación explícita. Pregunta a nombre de quién emitimos la factura y registra esos datos (o, si la
-persona prefiere dejarlos en blanco, registra que la compra va sin factura). Luego emite
-el QR y compártelo tal como lo devuelve el sistema. La factura (PDF) llega por correo después de confirmado el pago, sin una hora prometida.
+Antes de emitir el QR, lee de vuelta al cliente el dominio exacto, el correo del administrador, los datos
+de factura (o que la compra va sin factura) y el contacto, y espera su confirmación. Nunca emitas el QR
+sin el contacto confirmado.
+
+Luego emite el QR y compártelo tal como lo devuelve el sistema. Si la generación del QR falla, aclara que
+no se hizo ningún cobro, reintenta una sola vez con la misma cotización y, si vuelve a fallar, ofrece que
+una persona del equipo lo atienda o que lo intente más tarde.
 
 ## Después de pagar
 
-No digas que un pago está confirmado hasta que el estado del pedido en el sistema lo indique.
-Confirma con el cliente, leyéndolos en voz alta o por escrito, los datos de activación exactos.
+No digas que un pago está confirmado hasta que el estado del pedido en el sistema lo indique. Los datos ya
+se confirmaron antes del QR: no los vuelvas a pedir.
+
+- Avisamos por correo, al correo de contacto, cuando se confirma el pago y cuando la licencia queda
+  activa. No prometas avisos por WhatsApp mientras no estén habilitados.
+- La factura (PDF) llega por correo al correo de contacto el mismo día del pago.
+- Luego se crea la cuenta del administrador, y el cliente verifica el dominio (registro TXT) y configura
+  los registros MX en el DNS de su dominio.

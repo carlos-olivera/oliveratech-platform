@@ -20,9 +20,11 @@ facts:
 
 ## Activación
 
-La activación se realiza después de la confirmación verificada del pago y de la doble confirmación
-de los datos (dominio exacto y correo del administrador). Si el dominio ya tiene una cuenta de la
-misma suite, se requiere un proceso de transferencia que gestiona una persona del equipo.
+Antes del pago se confirman los datos: la doble confirmación del dominio exacto y del correo del
+administrador, los datos de factura (o que la compra va sin factura) y el contacto. La activación se
+realiza después de la confirmación verificada del pago. Los avisos de pago confirmado y de licencia
+activa se envían por correo al correo de contacto. Si el dominio ya tiene una cuenta de la misma suite,
+se requiere un proceso de transferencia que gestiona una persona del equipo.
 
 ## Cambios y cancelaciones
 
