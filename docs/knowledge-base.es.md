@@ -49,6 +49,27 @@ Every quote has a limited validity computed by the system and shown in the quote
 
 Los archivos que empiezan con `_` y `README.md` se ignoran. Ejemplos (ficticios): `kb/examples/`.
 
+## Secuencia de compra de los ejemplos
+
+Los ejemplos de `kb/examples/` son plantillas ficticias («Example Reseller»); las cifras y los estados
+salen siempre de las herramientas, nunca de la KB. Describen la misma secuencia de compra para el chat web
+y WhatsApp:
+
+1. Elegibilidad (producto, cantidad, dominio).
+2. Cotización (total y vigencia, del sistema).
+3. Aceptación explícita de las condiciones.
+4. Correo del administrador en el dominio del cliente, pedido solo y antes del pago.
+5. Datos de factura (NIT o CI y razón social); en blanco significa sin factura y nunca bloquea la compra.
+6. Contacto (web: correo obligatorio, celular opcional; WhatsApp: el número es el contacto, correo
+   opcional), leído de vuelta y confirmado. Por voz, los datos se escriben en el chat, no se dictan.
+7. QR. Si falla: sin cobro, un reintento con la misma cotización y luego una persona o más tarde.
+8. Avisos por correo de pago confirmado y de licencia activa (no se prometen avisos por WhatsApp hasta que
+   estén habilitados).
+9. Creación de la cuenta del administrador, verificación del dominio (TXT) y registros MX en el DNS del
+   cliente.
+
+Nunca se emite el QR sin un contacto confirmado.
+
 ## Versionado y vigencia
 
 - La publicación es **idempotente por hash de contenido**: sha256 sobre el contenido normalizado y cada campo
