@@ -217,6 +217,60 @@ describe('limits parser (undocumented shape → tolerant, fail closed)', () => {
     expect(() => parseKaiaPayLimits(data)).toThrow();
   });
 
+  // Documented shape of the provider's GET /v1/limits (flat fields + a `cents` object). Generic figures.
+  it.each([
+    [
+      {
+        currency: 'BOB',
+        perTx: '1000.00',
+        weeklyLimit: '2000.00',
+        weeklyUsed: '150.50',
+        weeklyRemaining: '1849.50',
+        cents: {
+          perTxCents: 100000,
+          weeklyLimitCents: 200000,
+          weeklyUsedCents: 15050,
+          weeklyRemainingCents: 184950,
+        },
+        windowDays: 7,
+        demoEndsAt: null,
+        status: 'active',
+      },
+      100000,
+      184950,
+    ],
+    // Same shape without the `cents` object: decimal strings.
+    [
+      {
+        currency: 'BOB',
+        perTx: '1000.00',
+        weeklyLimit: '2000.00',
+        weeklyUsed: '150.50',
+        weeklyRemaining: '1849.50',
+      },
+      100000,
+      184950,
+    ],
+    // Without `weeklyRemaining`: weeklyLimit − weeklyUsed (never below 0).
+    [{ perTx: '1000.00', weeklyLimit: '2000.00', weeklyUsed: '150.50' }, 100000, 184950],
+    [{ perTx: '1000.00', weeklyLimit: '2000.00', weeklyUsed: '2500.00' }, 100000, 0],
+    // Only the `cents` object.
+    [{ cents: { perTxCents: 100000, weeklyRemainingCents: 184950 } }, 100000, 184950],
+  ])('parses the documented flat shape %j', (data, per, remaining) => {
+    const l = parseKaiaPayLimits(data);
+    expect(l.perChargeMaxMinor).toBe(per);
+    expect(l.windowRemainingMinor).toBe(remaining);
+  });
+
+  it.each([
+    { perTx: '1000.00' },
+    { weeklyRemaining: '10.00' },
+    { perTx: 'abc', weeklyRemaining: '10.00' },
+    { cents: { perTxCents: 100000 } },
+  ])('still fails closed on the flat shape %j when a limit is missing or invalid', (data) => {
+    expect(() => parseKaiaPayLimits(data)).toThrow();
+  });
+
   it('provider getLimits propagates parse failures', async () => {
     const p = new KaiaPayRestProvider({
       baseUrl: BASE,

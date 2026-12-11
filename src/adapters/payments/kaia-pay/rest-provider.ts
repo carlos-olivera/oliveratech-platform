@@ -75,10 +75,20 @@ const statusData = z
  * and the remaining amount in the rolling window. Amount keys ending in `Cents` are integers in
  * minor units; other amount keys are BOB decimals.
  */
-const PER_CHARGE_KEYS = ['perChargeMax', 'maxPerCharge', 'perChargeLimit', 'perCharge', 'maxAmountPerCharge'];
+const PER_CHARGE_KEYS = [
+  'perChargeMax',
+  'maxPerCharge',
+  'perChargeLimit',
+  'perCharge',
+  'maxAmountPerCharge',
+  'perTx',
+];
 const WINDOW_CONTAINER_KEYS = ['rolling7d', 'rolling7Days', 'rollingWindow', 'window', 'weekly'];
 const REMAINING_KEYS = ['remaining', 'windowRemaining', 'remainingAmount', 'available'];
-const WINDOW_MAX_KEYS = ['max', 'limit', 'windowMax', 'maxAmount'];
+const WINDOW_MAX_KEYS = ['max', 'limit', 'windowMax', 'maxAmount', 'weeklyLimit'];
+/** Flat window fields of the documented shape (`weeklyRemaining`, `weeklyLimit`, `weeklyUsed`). */
+const FLAT_REMAINING_KEYS = ['weeklyRemaining'];
+const FLAT_USED_KEYS = ['weeklyUsed'];
 const USED_KEYS = ['used', 'windowUsed', 'usedAmount', 'consumed'];
 
 function readAmount(o: Record<string, unknown>, key: string): number | null {
@@ -127,6 +137,25 @@ export function parseKaiaPayLimits(data: unknown): ProviderLimits {
     }
   }
   let remaining: { value: number; key: string } | null = null;
+  const centsObj =
+    scope.cents && typeof scope.cents === 'object' && !Array.isArray(scope.cents)
+      ? (scope.cents as Record<string, unknown>)
+      : null;
+  if (!windowObj) {
+    // Documented flat shape: `weeklyRemaining` (or `weeklyLimit` − `weeklyUsed`), read from `cents` first
+    // (integer minor units) and then from the decimal amount strings.
+    remaining =
+      (centsObj ? firstAmount(centsObj, FLAT_REMAINING_KEYS) : null) ??
+      firstAmount(scope, FLAT_REMAINING_KEYS);
+    if (!remaining) {
+      const max =
+        (centsObj ? firstAmount(centsObj, ['weeklyLimit']) : null) ?? firstAmount(scope, ['weeklyLimit']);
+      const used =
+        (centsObj ? firstAmount(centsObj, FLAT_USED_KEYS) : null) ?? firstAmount(scope, FLAT_USED_KEYS);
+      if (max && used)
+        remaining = { value: Math.max(0, max.value - used.value), key: `${max.key}-${used.key}` };
+    }
+  }
   if (windowObj) {
     remaining = firstAmount(windowObj, REMAINING_KEYS);
     if (!remaining) {
@@ -136,11 +165,12 @@ export function parseKaiaPayLimits(data: unknown): ProviderLimits {
         remaining = { value: Math.max(0, max.value - used.value), key: `${max.key}-${used.key}` };
     }
   }
-  if (!per || !remaining) throw new Error('limits: could not determine per-charge and window limits');
+  const perFinal = per ?? (centsObj ? firstAmount(centsObj, ['perTx']) : null);
+  if (!perFinal || !remaining) throw new Error('limits: could not determine per-charge and window limits');
   return {
-    perChargeMaxMinor: per.value,
+    perChargeMaxMinor: perFinal.value,
     windowRemainingMinor: remaining.value,
-    source: `${per.key};${windowKey}.${remaining.key}`,
+    source: `${perFinal.key};${windowKey ? `${windowKey}.` : ''}${remaining.key}`,
   };
 }
 
