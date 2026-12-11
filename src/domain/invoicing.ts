@@ -81,7 +81,7 @@ export const isSinFactura = (b: Pick<BillingIdentity, 'invoiceRequested'> | null
 /** Customer-facing label of an order without an invoice (Mi cuenta). */
 export const SIN_FACTURA_LABEL_ES = 'Sin factura (no se proporcionó NIT ni razón social)';
 /** The plain statement of the owner rule (agents and the portal say it once, without pressure). */
-export const SIN_FACTURA_NOTICE_ES = 'Si no nos das NIT y razón social, no emitimos factura.';
+export const SIN_FACTURA_NOTICE_ES = 'Si no nos das NIT y razón social, queda en blanco.';
 
 /**
  * Snapshot for `invoices.legal_name` / `invoices.nit` (migration 006). The NIT column only accepts

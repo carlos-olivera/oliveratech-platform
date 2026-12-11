@@ -139,7 +139,7 @@ guarda y se envía por correo al cliente ([siat-invoicing.es.md](siat-invoicing.
 espera la aprobación del directorio con el valor por defecto del código `INVOICE_EMAIL_DIRECT_SEND=false` y es
 automático con `true`, el valor de producción (decisión del propietario). El formulario de aceptación de la
 renovación en Mi cuenta pide los datos de facturación (NIT o CI y razón social, precargados del registro del
-cliente) antes del QR; ambos pueden quedar en blanco — "Si no nos das NIT y razón social, no emitimos factura." —
+cliente) antes del QR; ambos pueden quedar en blanco — "Si no nos das NIT y razón social, queda en blanco." —
 y entonces el pedido queda "sin factura" (no se solicita factura; Mi cuenta muestra "Sin factura (no se
 proporcionó NIT ni razón social)" en su comprobante y en la suscripción; consulta
 [siat-invoicing.es.md §17](siat-invoicing.es.md)). Mi cuenta lista las facturas automáticas con la descarga del

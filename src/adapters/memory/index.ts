@@ -566,6 +566,12 @@ export function createMemoryRepos(): MemoryRepos {
       getByProviderReference: async (p, r) =>
         charges.all().find((c) => c.provider === p && c.providerReference === r) ?? null,
       update: async (id, p) => charges.patch(id, p),
+      reopenFailed: async (id, expectedKey, nextKey, at) => {
+        const c = charges.get(id);
+        if (!c || c.status !== 'failed' || c.idempotencyKey !== expectedKey) return false;
+        charges.patch(id, { status: 'creating', idempotencyKey: nextKey, updatedAt: at });
+        return true;
+      },
     },
     paymentEvents: {
       insertIfNew: async (e) => {

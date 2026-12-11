@@ -7,6 +7,27 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+### Fixed: QR never shown when the payment gateway returns qr.payload=null (image only); retry-first on QR failures enforced by issue_charge error details; billing question copy
+
+- **Payment gateway adapter**: `POST /v1/charges` may answer `201` with `qr.payload: null` (QR delivered as an image
+  and as `qr_image_url` / `qr_page_url`). Every QR field is now nullable and an empty/invalid link is read as `null`, so
+  a payable QR is no longer rejected as `INVALID_RESPONSE`. Malformed payloads carry only the failing schema
+  paths/codes (no values) for the warn log. Regression fixture: the real (redacted) `201` body.
+- **Unreadable `2xx`** (or `qr_issued` with no usable QR) is outcome-unknown, not a rejection: the charge stays
+  `creating`, the order stays `quoted`, no task; `charge_in_progress` and the same-key retry returns the charge.
+- **Retry-first on definitive rejections** (4xx): up to 3 provider attempts per quote on the same charge row, each new
+  attempt with a new idempotency key (attempt 1 keeps the previous key). Attempts 1–2 keep the order `quoted` (attempt
+  2 opens one `payment_review` task for ops); attempt 3 holds the order (`awaiting_human`). Unreadable limits are also
+  retryable. Expired, cancelled, mismatched or paid charges are still never reopened.
+- **`issue_charge` error details**: every customer-retryable failure returns `retryable`, `attempts_left`,
+  `charged: false`, `quote_valid_until` (+ `quote_valid_until_bo`, Bolivia time), the exact `customer_message` and a
+  `next_step`; the tool description and agent docs require saying it word for word and never escalating on a
+  provider error unless the customer chooses a person after the second failure.
+- **Billing question** (approved copy, one message): «¿A nombre de quién emitimos la factura? Necesito NIT o CI y razón
+  social. Si no nos das NIT y razón social, queda en blanco.» replaces «…, o dejarlo en blanco.» and the separate
+  «Si no nos das NIT y razón social, no emitimos factura.» (tools, portal, agent docs, invoicing docs, KB examples).
+  Meaning unchanged: blank = sin factura = no invoice.
+
 ### Fixed (web agent never called `confirm_provisioning_data`)
 
 - **`confirm_provisioning_data` description** now names the two required keys (`domain`, `adminEmail`), the read-back

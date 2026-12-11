@@ -135,7 +135,7 @@ invoice is requested from the invoicing provider by e-mail, and its PDF reply is
 the customer ([siat-invoicing.md](siat-invoicing.md)); that delivery e-mail waits for board approval with the code
 default `INVOICE_EMAIL_DIRECT_SEND=false` and is automatic with `true`, the production setting (owner decision). The renewal acceptance form in Mi cuenta asks for the
 billing data (NIT or CI and razón social, prefilled from the customer record) before the QR; both may be left
-blank — "Si no nos das NIT y razón social, no emitimos factura." — and the order is then "sin factura" (no invoice
+blank — "Si no nos das NIT y razón social, queda en blanco." — and the order is then "sin factura" (no invoice
 is requested; Mi cuenta shows "Sin factura (no se proporcionó NIT ni razón social)" on its receipt and
 subscription; see [siat-invoicing.md §17](siat-invoicing.md)). Mi cuenta lists
 automatic invoices with the PDF download (`/cuenta/documentos/<inv>`, owner only; the number is shown when the

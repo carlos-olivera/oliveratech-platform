@@ -150,6 +150,96 @@ describe('KaiaPayRestProvider.createCharge', () => {
     await expect(q.createCharge(req)).rejects.toMatchObject({ providerCode: 'INVALID_RESPONSE' });
   });
 
+  it('parses the real 201 payload where the QR comes as an image only (qr.payload null)', async () => {
+    // Redacted production answer of POST /v1/charges (base64 PNG shortened).
+    const real = {
+      ok: true,
+      data: {
+        chargeId: 'ch_fabb6d2a0be04b4a9b6257633cc20322',
+        reference: 'KPY-6bac29b9a83e9c46',
+        status: 'qr_issued',
+        amount: '139.00',
+        amountCents: 13900,
+        currency: 'BOB',
+        description: 'Pedido fc05f3ede595',
+        externalReference: 'quo_d2d3bd7c-d273-45d8-8700-a6460bc4fcc9',
+        metadata: {
+          orderId: 'ord_583c31bc-cf5e-4ef1-9edd-fc05f3ede595',
+          quoteId: 'quo_d2d3bd7c-d273-45d8-8700-a6460bc4fcc9',
+        },
+        provider: 'gateway',
+        providerPaymentId: '26121127002003960277',
+        qr: { payload: null, imagePngBase64: 'iVBORw0KGgoFAKE', expiresAt: '2026-12-11T14:33:13.967Z' },
+        expiresAt: '2026-12-11T14:33:13.967Z',
+        qrParams: {
+          fechaVencimiento: '2026-12-11',
+          tiempoDuracion: 15,
+          pos: 'KAIA-Pay',
+          cajero: 'Agentic',
+          canal: 'WEB',
+          nombreComercio: null,
+          usoUnico: true,
+          rule: 'today_default_duration',
+          requested: { usoUnico: true },
+        },
+        paidAt: null,
+        payer: null,
+        amountMismatch: null,
+        failureReason: null,
+        cancelledAt: null,
+        createdAt: '2026-12-11T14:18:13.967Z',
+        serverDate: { today: '2026-12-11', timezone: 'America/La_Paz' },
+        qrPayable: true,
+        qr_image_url: 'https://api.pay.kaialatam.com/q/7MVPw6eSEP8n.png',
+        qr_page_url: 'https://api.pay.kaialatam.com/q/7MVPw6eSEP8n',
+        qr_link_expires_at: '2026-12-11T14:33:13.967Z',
+      },
+    };
+    const p = new KaiaPayRestProvider({
+      baseUrl: BASE,
+      apiKey: API_KEY,
+      fetchImpl: mockFetch(201, real, []),
+    });
+    const c = await p.createCharge({ ...req, amountMinor: 13900 });
+    expect(c).toMatchObject({
+      providerChargeId: 'ch_fabb6d2a0be04b4a9b6257633cc20322',
+      reference: 'KPY-6bac29b9a83e9c46',
+      status: 'qr_issued',
+      amountMinor: 13900,
+      amountCents: 13900,
+      currency: 'BOB',
+      qr: {
+        payload: null,
+        imagePngBase64: 'iVBORw0KGgoFAKE',
+        imageUrl: 'https://api.pay.kaialatam.com/q/7MVPw6eSEP8n.png',
+        pageUrl: 'https://api.pay.kaialatam.com/q/7MVPw6eSEP8n',
+      },
+    });
+  });
+
+  it('tolerates a null qr object and unusable QR links (mapped to null)', async () => {
+    const p = new KaiaPayRestProvider({
+      baseUrl: BASE,
+      apiKey: API_KEY,
+      fetchImpl: mockFetch(201, chargeResponse({ qr: null, qr_image_url: '', qr_page_url: 'not a url' }), []),
+    });
+    const c = await p.createCharge(req);
+    expect(c.qr).toEqual({ payload: null, imagePngBase64: null, imageUrl: null, pageUrl: null });
+  });
+
+  it('a malformed 2xx payload carries only the failing schema paths (no values)', async () => {
+    const p = new KaiaPayRestProvider({
+      baseUrl: BASE,
+      apiKey: API_KEY,
+      fetchImpl: mockFetch(201, chargeResponse({ amountCents: 'x' }), []),
+    });
+    const e = (await p.createCharge(req).catch((x: unknown) => x)) as ProviderError;
+    expect(e.providerCode).toBe('INVALID_RESPONSE');
+    expect(e.httpStatus).toBe(201);
+    expect(e.details?.issues).toEqual([{ path: 'amountCents', code: 'invalid_type' }]);
+    expect(JSON.stringify(e.details)).not.toContain('QR-PAYLOAD-FIXTURE');
+  });
+
   it('never includes the API key in error messages', async () => {
     const failing = (async () => {
       throw new Error(`connect ECONNREFUSED with ${API_KEY}`);

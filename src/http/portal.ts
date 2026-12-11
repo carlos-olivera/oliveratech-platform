@@ -97,12 +97,12 @@ function friendly(code: string): { status: number; text: string } {
     case 'datos_facturacion_faltantes':
       return {
         status: 400,
-        text: 'Completa los datos de facturación: NIT o CI y razón social (o déjalos ambos en blanco: entonces no emitimos factura).',
+        text: 'Completa los datos de facturación: NIT o CI y razón social. Si no nos das NIT y razón social, queda en blanco.',
       };
     case 'datos_facturacion_incompletos':
       return {
         status: 400,
-        text: 'Indica NIT o CI y también la razón social, o deja ambos en blanco. Si no nos das NIT y razón social, no emitimos factura.',
+        text: 'Indica NIT o CI y también la razón social. Si no nos das NIT y razón social, queda en blanco.',
       };
     case 'datos_facturacion_invalidos':
       return {

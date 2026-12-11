@@ -32,4 +32,4 @@ Necesitamos tu dominio para verificar la elegibilidad y, al activar, el correo d
 ## Factura
 
 La factura (PDF) se emite a nombre del NIT o CI y la razón social que nos indiques antes del pago. Si no
-nos das NIT y razón social, no emitimos factura.
+nos das NIT y razón social, queda en blanco (sin factura).

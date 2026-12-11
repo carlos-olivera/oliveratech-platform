@@ -7,7 +7,7 @@ import { describe, expect, it } from 'vitest';
 import { HashingEmbedder } from '../../src/adapters/embeddings/index.js';
 import { MemoryLedger } from '../../src/adapters/memory/index.js';
 import { KaiaPayRestProvider } from '../../src/adapters/payments/kaia-pay/rest-provider.js';
-import { isTransientProviderError } from '../../src/application/charge-service.js';
+import { isTransientProviderError, isUnreadableSuccess } from '../../src/application/charge-service.js';
 import { KbService } from '../../src/application/kb-service.js';
 import { sameRefs } from '../../src/application/quote-service.js';
 import { parseBoolEnv } from '../../src/config/env.js';
@@ -239,15 +239,21 @@ describe('M1 transient provider errors keep the charge retryable with the same k
     },
   );
 
-  it('M1: definitive 4xx → failed + awaiting_human + escalation', async () => {
+  it('M1: definitive 4xx → failed, retry-first; awaiting_human + escalation after the last attempt', async () => {
     const h = await createHarness();
-    h.provider.nextErrors.push(new ProviderError('MERCHANT_INACTIVE', 'inactive', 403));
-    const { charge, orderId } = await quoteAndCharge(h);
+    for (let i = 0; i < 3; i++)
+      h.provider.nextErrors.push(new ProviderError('MERCHANT_INACTIVE', 'inactive', 403));
+    const { charge, orderId, quoteId } = await quoteAndCharge(h);
     expect(charge.error.code).toBe('provider_error');
+    expect((await h.repos.orders.get(orderId))?.state).toBe('quoted');
+    await h.call('sales', 'issue_charge', { quote_id: quoteId });
+    const last = await h.call('sales', 'issue_charge', { quote_id: quoteId });
+    expect(last.error.code).toBe('provider_error');
+    expect(last.error.details.retryable).toBe(false);
     expect((await h.repos.orders.get(orderId))?.state).toBe('awaiting_human');
   });
 
-  it('M1: REST adapter — proxy 502 HTML is transient; malformed 201 payload is definitive', async () => {
+  it('M1: REST adapter — proxy 502 HTML is transient; malformed 201 payload is an unreadable success', async () => {
     const make = (status: number, body: string) =>
       new KaiaPayRestProvider({
         baseUrl: 'https://sandbox.pay.kaialatam.com',
@@ -271,10 +277,14 @@ describe('M1 transient provider errors keep the charge retryable with the same k
       .catch((e: unknown) => e)) as ProviderError;
     expect(e201.httpStatus).toBe(201);
     expect(isTransientProviderError(e201)).toBe(false);
+    expect(isUnreadableSuccess(e201)).toBe(true);
+    // Only schema paths/codes travel with the error (no payload values).
+    expect(e201.details?.issues?.some((i) => i.path === 'chargeId')).toBe(true);
     const local = (await make(201, '{}')
       .createCharge({ ...req, currency: 'USD' })
       .catch((e: unknown) => e)) as ProviderError;
     expect(isTransientProviderError(local)).toBe(false);
+    expect(isUnreadableSuccess(local)).toBe(false);
   });
 });
 

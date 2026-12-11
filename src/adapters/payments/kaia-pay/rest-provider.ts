@@ -34,11 +34,16 @@ const envelope = z.union([
     ok: z.literal(false),
     error: z.object({
       code: z.string().max(100),
-      message: z.string().max(500).optional(),
+      message: z.string().max(500).nullish(),
       details: z.unknown().optional(),
     }),
   }),
 ]);
+
+/** Absent, null, empty or not a URL → null. */
+const lenientUrl = z
+  .unknown()
+  .transform((v) => (typeof v === 'string' && z.string().url().safeParse(v).success ? v : null));
 
 const chargeData = z
   .object({
@@ -49,22 +54,29 @@ const chargeData = z
     amountCents: z.number().int(),
     currency: z.string(),
     expiresAt: z.string(),
+    // The provider sends `qr.payload: null` when the QR is delivered as an image only: every QR field is
+    // nullable, and an unusable link is dropped (null) instead of failing the whole (payable) charge.
     qr: z
-      .object({ payload: z.string().optional(), imagePngBase64: z.string().optional() })
+      .object({ payload: z.string().nullish(), imagePngBase64: z.string().nullish() })
       .passthrough()
-      .optional(),
-    qr_image_url: z.string().url().optional(),
-    qr_page_url: z.string().url().optional(),
+      .nullish(),
+    qr_image_url: lenientUrl,
+    qr_page_url: lenientUrl,
   })
   .passthrough();
+
+/** Schema issue paths/codes only (never values): safe to log. */
+function safeIssues(err: z.ZodError): Array<{ path: string; code: string }> {
+  return err.issues.slice(0, 10).map((i) => ({ path: i.path.join('.').slice(0, 100), code: i.code }));
+}
 
 const statusData = z
   .object({
     status: z.string(),
-    paid: z.boolean().optional(),
-    paidAt: z.string().nullable().optional(),
-    amountCents: z.number().int().nullable().optional(),
-    currency: z.string().nullable().optional(),
+    paid: z.boolean().nullish(),
+    paidAt: z.string().nullish(),
+    amountCents: z.number().int().nullish(),
+    currency: z.string().nullish(),
   })
   .passthrough();
 
@@ -243,9 +255,13 @@ export class KaiaPayRestProvider implements PaymentProvider {
       body,
       idempotencyKey: req.idempotencyKey,
     });
-    // A malformed success payload is a definitive (non-retryable) answer: fail closed and escalate.
+    // A malformed 2xx payload means the provider did create/know the charge: the caller treats it as
+    // outcome-unknown (same idempotency key on retry). Only the failing schema paths travel with it.
     const parsed = chargeData.safeParse(data);
-    if (!parsed.success) throw new ProviderError('INVALID_RESPONSE', 'Unexpected charge payload', status);
+    if (!parsed.success)
+      throw new ProviderError('INVALID_RESPONSE', 'Unexpected charge payload', status, {
+        issues: safeIssues(parsed.error),
+      });
     const d = parsed.data;
     let amountMinor: number;
     try {
@@ -265,8 +281,8 @@ export class KaiaPayRestProvider implements PaymentProvider {
       currency: d.currency,
       expiresAt,
       qr: {
-        payload: d.qr?.payload ?? null,
-        imagePngBase64: d.qr?.imagePngBase64 ?? null,
+        payload: d.qr?.payload || null,
+        imagePngBase64: d.qr?.imagePngBase64 || null,
         imageUrl: d.qr_image_url ?? null,
         pageUrl: d.qr_page_url ?? null,
       },

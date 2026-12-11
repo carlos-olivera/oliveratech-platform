@@ -139,7 +139,7 @@ describe('Mi cuenta: invoice PDF downloads (IDOR)', () => {
     const page = await br.get(loc);
     expect(page.body).toContain('Datos para la factura');
     const csrf = csrfOf(page.body);
-    expect(page.body).toContain('Si no nos das NIT y razón social, no emitimos factura.');
+    expect(page.body).toContain('Si no nos das NIT y razón social, queda en blanco.');
     expect(page.body).toContain('name="billing_form" value="1"');
     // Without the billing fieldset nothing is recorded → refused (no QR).
     const bad = await br.post(`${loc}/aceptar`, { csrf, accept: 'yes' });
@@ -154,7 +154,9 @@ describe('Mi cuenta: invoice PDF downloads (IDOR)', () => {
       doc_number: '1000000010',
     });
     expect(half.res.status).toBe(400);
-    expect(half.body).toContain('o deja ambos en blanco');
+    expect(half.body).toContain(
+      'Indica NIT o CI y también la razón social. Si no nos das NIT y razón social, queda en blanco.',
+    );
     const ok = await br.post(`${loc}/aceptar`, {
       csrf,
       accept: 'yes',

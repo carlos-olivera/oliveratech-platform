@@ -27,8 +27,8 @@ tu propio dominio), tarjetas virtuales prepago, recargas de saldo móvil y suscr
 
 ## ¿Puedo comprar sin factura?
 
-Sí. Si no nos das NIT y razón social, no emitimos factura. Puedes dejarlos en blanco: la compra sigue
-igual y en Mi cuenta el pedido figura "Sin factura".
+Sí. Si no nos das NIT y razón social, queda en blanco: la compra sigue igual, no se emite factura y
+en Mi cuenta el pedido figura "Sin factura".
 
 ## ¿Cuánto cuesta?
 

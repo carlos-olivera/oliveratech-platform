@@ -33,6 +33,18 @@ export function formatBoliviaDateTime(at: Date): string {
   return `${day} ${month} ${year}, ${hh}:${mm} (hora de Bolivia)`;
 }
 
+/** `2026-12-11T14:33:13Z` → `11/12/2026 10:33` (DD/MM/AAAA HH:mm, America/La_Paz). */
+export function formatBoliviaNumericDateTime(at: Date): string {
+  const t = at.getTime();
+  if (!Number.isFinite(t)) throw new RangeError('Invalid date');
+  const local = new Date(t + BOLIVIA_UTC_OFFSET_MINUTES * 60_000);
+  const p2 = (n: number) => String(n).padStart(2, '0');
+  return (
+    `${p2(local.getUTCDate())}/${p2(local.getUTCMonth() + 1)}/${local.getUTCFullYear()} ` +
+    `${p2(local.getUTCHours())}:${p2(local.getUTCMinutes())}`
+  );
+}
+
 // ---------------------------------------------------------------- America/La_Paz calendar helpers
 // Same fixed offset as above: calendar days and months "in Bolivia" are UTC shifted by −4 h.
 
