@@ -71,7 +71,10 @@ awaiting_human | cancelled`. Cuenta como pagado (`PAID_OR_LATER`, `isOrderPaid`)
 
 - **Unidad de la tabla de costos**: `OT_RC_COST_TABLE_JSON` es SKU → unidades menores de la moneda de la cuenta
   (BOB) **por puesto por mes**, ya sea un número (ambas operaciones) o `{ "new": n, "renewal": n }` (la
-  `operation` del pedido elige uno); costo = entrada × puestos × meses. Las claves pueden incluir SKU que el
+  `operation` del pedido elige uno); costo = entrada × puestos × meses. La forma de objeto puede agregar
+  `"monthly": n` — el costo por puesto de un **plazo de 1 mes** (plan mensual de workspace): un pedido de 1 mes
+  cuesta `monthly × puestos`; sin `monthly` recurre al monto de la cotización (`fallback_quote`, conservador) —
+  nunca a la cifra mensual del plan anual, que subestima un plazo de 1 mes. Las claves pueden incluir SKU que el
   plugin todavía no vende (`ws-plus`, `ws-enterprise`): no hacen daño. Un SKU sin entrada recurre al monto de la
   cotización en la moneda de la cuenta (el monto cobrado cuando se cobra en BOB; un monto en USD × el tipo de
   cambio guardado, redondeado hacia arriba), registrado como `cost_source=fallback_quote`. Si no existe ninguno,
@@ -79,9 +82,11 @@ awaiting_human | cancelled`. Cuenta como pagado (`PAID_OR_LATER`, `isOrderPaid`)
   despliegue (archivo del propietario), nunca en el repositorio.
 - **Margen**: `required = ceil(cost × (1 + OT_RC_BALANCE_MARGIN_PCT/100))` al centavo. Los topes comparan
   `required`, no el costo.
-- **Plazo**: `workspace` se vende **solo a 12 meses** (`termsMonths: [12]`; cualquier otro plazo →
-  `term_not_supported` en `create_quote`). Un plazo de 1 mes se cotizaba al precio mensual del plan anual, por
-  debajo del costo mensual del proveedor; vuelve solo con precios mensuales reales.
+- **Plazo**: `workspace` se vende **a 12 meses** (`termsMonths: [12]`; cualquier otro plazo →
+  `term_not_supported` en `create_quote`). Con `WORKSPACE_MONTHLY_ENABLED=true` se agrega el plazo de 1 mes
+  (`[12, 1]`, etapa 1 del plan mensual, [products.es.md](products.es.md)): se cotiza solo con entradas de precio
+  explícitas `termMonths: 1` (nunca el precio mensual del plan anual) y se costea con la cifra `monthly` de la
+  tabla de costos (si no, `fallback_quote`).
 - **Saldo ilegible al cotizar → pending_balance** (registrado como `rc_balance_unavailable`): al cliente se le
   informa el plazo diferido en lugar de rechazarlo; no se compra nada hasta que una lectura real posterior lo
   cubra. Al activar, un saldo ilegible también significa `awaiting_balance`. La ejecución de liberación con un
@@ -354,7 +359,7 @@ tipo de cambio, auditoría — §13) sigue a la 008.
 | `OT_RC_REGION`                                            | `gbl`                        | segmento de ruta de `/api/gapps/{region}/add.json`                                                                                                         |
 | `OT_RC_CUSTOMER_ID`                                       | —                            | Cliente del proveedor reseller bajo el que se hacen los pedidos; obligatorio en producción                                                                 |
 | `OT_RC_PLAN_MAP_JSON`                                     | —                            | SKU → id de plan del proveedor reseller, p. ej. `{"ws-starter":"<rc-plan-id>"}` (ids del catálogo del proveedor para su región); obligatorio en producción |
-| `OT_RC_COST_TABLE_JSON`                                   | `{}`                         | centavos de BOB por puesto-mes, `n` o `{new,renewal}`; nunca se sube al repositorio                                                                        |
+| `OT_RC_COST_TABLE_JSON`                                   | `{}`                         | centavos de BOB por puesto-mes, `n` o `{new,renewal[,monthly]}`; nunca se sube al repositorio                                                              |
 | `OT_RC_BALANCE_MARGIN_PCT`                                | obligatorio en prod. (abajo) | margen de seguridad sobre el costo (§2)                                                                                                                    |
 | `OT_RC_MAX_ORDER_USD`, `OT_RC_MAX_DAY_USD`                | obligatorio en prod. (abajo) | USD; valores por defecto mientras no haya fila en la base de datos (§13); pedido ≤ día ≤ techos; definir por despliegue                                    |
 | `OT_RC_LIMITS_CEILING_ORDER_USD`, `…_DAY_USD`             | obligatorio en prod. (abajo) | techos duros en USD de los cambios en tiempo de ejecución; definir por despliegue                                                                          |

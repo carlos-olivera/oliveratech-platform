@@ -7,6 +7,7 @@ import {
   priceTableSchema,
   priceTableTermWarnings,
 } from '../../src/domain/pricing/price-table.js';
+import { wholesaleCost } from '../../src/domain/rc-balance.js';
 import {
   createWorkspacePlugin,
   StaticDnsResolver,
@@ -225,5 +226,53 @@ describe('get_prices with the monthly term', () => {
     expect(dq).toMatchObject({ termMonths: 12, billableUnits: 24, listUnitPriceMinor: 111 });
     const plus = await h.call('sales', 'create_quote', { ...base, sku: 'ws-plus', term_months: 1 });
     expect(plus.error.code).toBe('price_not_configured');
+  });
+});
+
+describe('wholesale cost of a 1-month order (balance gate)', () => {
+  const o = { sku: 'ws-starter', quantity: 3, termMonths: 1, operation: 'new' as const };
+
+  it('uses the entry monthly cost per seat when present', () => {
+    const table = { 'ws-starter': { new: 100, renewal: 90, monthly: 150 } };
+    expect(wholesaleCost(table, o, 9999)).toEqual({ costMinor: 450, costSource: 'cost_table' });
+    expect(wholesaleCost(table, { ...o, operation: 'renewal' }, 9999)).toEqual({
+      costMinor: 450,
+      costSource: 'cost_table',
+    });
+    // 12 months is unchanged: per seat-month × seats × 12.
+    expect(wholesaleCost(table, { ...o, termMonths: 12 }, 9999)).toEqual({
+      costMinor: 3600,
+      costSource: 'cost_table',
+    });
+  });
+
+  it('without monthly, falls back to the quote amount — never the annual per-month cost', () => {
+    expect(wholesaleCost({ 'ws-starter': 100 }, o, 777)).toEqual({
+      costMinor: 777,
+      costSource: 'fallback_quote',
+    });
+    expect(wholesaleCost({ 'ws-starter': { new: 100, renewal: 90 } }, o, 777)).toEqual({
+      costMinor: 777,
+      costSource: 'fallback_quote',
+    });
+    // Nothing derivable → null (the quote is held as rc_cost_unknown).
+    expect(wholesaleCost({ 'ws-starter': 100 }, o, null)).toBeNull();
+  });
+
+  it('OT_RC_COST_TABLE_JSON accepts an optional integer monthly in the object form', () => {
+    const ok = loadConfig({
+      OT_RC_COST_TABLE_JSON: '{"ws-starter":{"new":100,"renewal":90,"monthly":150},"ws-standard":200}',
+    });
+    expect(ok.OT_RC_COST_TABLE_JSON).toEqual({
+      'ws-starter': { new: 100, renewal: 90, monthly: 150 },
+      'ws-standard': 200,
+    });
+    for (const bad of [
+      '{"ws-starter":{"new":100,"renewal":90,"monthly":1.5}}',
+      '{"ws-starter":{"new":100,"renewal":90,"monthly":-1}}',
+      '{"ws-starter":{"monthly":150}}',
+      '{"ws-starter":{"new":100,"renewal":90,"yearly":1}}',
+    ])
+      expect(() => loadConfig({ OT_RC_COST_TABLE_JSON: bad })).toThrow();
   });
 });

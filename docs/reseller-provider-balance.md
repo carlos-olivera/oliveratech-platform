@@ -69,16 +69,20 @@ activación". Provisioning data can still be confirmed while waiting.
 
 - **Cost table unit**: `OT_RC_COST_TABLE_JSON` is SKU → account-currency (BOB) minor units **per seat per
   month**, either one number (both operations) or `{ "new": n, "renewal": n }` (the order's `operation` picks
-  one); cost = entry × seats × months. Keys may include SKUs the plugin does not sell yet (`ws-plus`,
+  one); cost = entry × seats × months. The object form may add `"monthly": n` — the cost per seat of a
+  **1-month tenure** (monthly workspace plan): a 1-month order costs `monthly × seats`; without `monthly` it
+  falls back to the quote amount (`fallback_quote`, conservative) — never the annual per-month figure, which
+  understates a 1-month tenure. Keys may include SKUs the plugin does not sell yet (`ws-plus`,
   `ws-enterprise`): harmless. A SKU without an entry falls back to the quote amount in the account currency
   (the charged amount when charged in BOB; a USD amount × the stored rate, rounded up), recorded as
   `cost_source=fallback_quote`. If neither exists the quote is held (`rc_cost_unknown`). Real costs live only in
   the deployment configuration (owner's file), never in the repository.
 - **Margin**: `required = ceil(cost × (1 + OT_RC_BALANCE_MARGIN_PCT/100))` to the centavo. Caps compare
   `required`, not cost.
-- **Term**: `workspace` is sold for **12 months only** (`termsMonths: [12]`; any other term →
-  `term_not_supported` at `create_quote`). A 1-month term was priced at the annual per-month price, below the provider's
-  monthly cost; it comes back only with real monthly pricing.
+- **Term**: `workspace` is sold for **12 months** (`termsMonths: [12]`; any other term → `term_not_supported`
+  at `create_quote`). With `WORKSPACE_MONTHLY_ENABLED=true` the 1-month term is added (`[12, 1]`, stage 1 of the
+  monthly plan, [products.md](products.md)): it is priced only by explicit `termMonths: 1` price entries (never
+  the annual per-month price) and costed with the cost table's `monthly` figure (else `fallback_quote`).
 - **Balance unreadable at quote time → pending_balance** (logged `rc_balance_unavailable`): the customer is
   told the delayed ETA instead of being refused; nothing is bought until a later real read covers it. At
   activation time an unreadable balance also means `awaiting_balance`. The release run with an unreadable
@@ -338,7 +342,7 @@ and increase. 008 does not depend on 007. `009_rc_limits.sql` (caps, FX, audit �
 | `OT_RC_REGION`                                            | `gbl`                        | path segment of `/api/gapps/{region}/add.json`                                                                                                    |
 | `OT_RC_CUSTOMER_ID`                                       | —                            | Reseller provider customer the orders are placed under; required in production                                                                    |
 | `OT_RC_PLAN_MAP_JSON`                                     | —                            | SKU → reseller provider plan id, e.g. `{"ws-starter":"<rc-plan-id>"}` (ids from the provider's catalogue for your region); required in production |
-| `OT_RC_COST_TABLE_JSON`                                   | `{}`                         | BOB centavos per seat-month, `n` or `{new,renewal}`; never committed                                                                              |
+| `OT_RC_COST_TABLE_JSON`                                   | `{}`                         | BOB centavos per seat-month, `n` or `{new,renewal[,monthly]}`; never committed                                                                    |
 | `OT_RC_BALANCE_MARGIN_PCT`                                | required in prod (below)     | safety margin over the cost (§2)                                                                                                                  |
 | `OT_RC_MAX_ORDER_USD`, `OT_RC_MAX_DAY_USD`                | required in prod (below)     | USD; defaults while no DB row (§13); order ≤ day ≤ ceilings; set per deployment                                                                   |
 | `OT_RC_LIMITS_CEILING_ORDER_USD`, `…_DAY_USD`             | required in prod (below)     | USD hard ceilings of runtime changes; set per deployment                                                                                          |

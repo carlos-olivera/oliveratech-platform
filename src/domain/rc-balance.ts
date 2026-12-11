@@ -126,15 +126,23 @@ export function accountToUsdMinorFloor(minor: number, rateMicros: bigint): numbe
 
 /**
  * Account-currency minor units per seat per month, by SKU (OT_RC_COST_TABLE_JSON, taken from the reseller
- * provider's `reseller-price.json`): one number for every operation, or separate `new` / `renewal` prices.
+ * provider's `reseller-price.json`): one number for every operation, or separate `new` / `renewal` prices,
+ * optionally with `monthly` — the cost per seat of a 1-month tenure (the provider's monthly price is higher
+ * than 1/12 of the annual one, so it is never derived from the per-month annual figures).
  */
-export type RcCostEntry = number | { readonly new: number; readonly renewal: number };
+export type RcCostEntry =
+  number | { readonly new: number; readonly renewal: number; readonly monthly?: number };
 export type RcCostTable = Readonly<Record<string, RcCostEntry>>;
 export type RcOperation = 'new' | 'renewal';
 
 /** Per seat-month cost of a cost-table entry for the operation (a plain number applies to both). */
 export function costPerSeatMonth(entry: RcCostEntry, operation: RcOperation): number {
   return typeof entry === 'number' ? entry : entry[operation];
+}
+
+/** Cost per seat of a 1-month tenure, or null when the entry has none. */
+export function monthlyCostPerSeat(entry: RcCostEntry): number | null {
+  return typeof entry === 'number' ? null : (entry.monthly ?? null);
 }
 
 /**
@@ -164,14 +172,20 @@ export function quoteAccountEquivalentMinor(
   return null;
 }
 
-/** Wholesale cost of the order: cost-table entry × seats × months, else the quote amount (fallback). */
+/**
+ * Wholesale cost of the order: cost-table entry × seats × months, else the quote amount (fallback). A
+ * 1-month term uses the entry's `monthly` cost × seats; without it, the quote amount (conservative) — never
+ * the annual per-month cost, which understates a 1-month tenure.
+ */
 export function wholesaleCost(
   table: RcCostTable,
   o: { sku: string; quantity: number; termMonths: number | null; operation: RcOperation },
   fallbackMinor: number | null,
 ): { costMinor: number; costSource: CostSource } | null {
   const entry = Object.hasOwn(table, o.sku) ? table[o.sku] : undefined;
-  if (entry !== undefined) {
+  const monthly = entry !== undefined && o.termMonths === 1 ? monthlyCostPerSeat(entry) : null;
+  if (monthly !== null) return { costMinor: monthly * o.quantity, costSource: 'cost_table' };
+  if (entry !== undefined && o.termMonths !== 1) {
     return {
       costMinor: costPerSeatMonth(entry, o.operation) * o.quantity * (o.termMonths ?? 1),
       costSource: 'cost_table',
