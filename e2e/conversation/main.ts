@@ -20,6 +20,7 @@ import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parse as parseYaml } from 'yaml';
 import { assertSandboxName, buildPlan, ElevenLabsSandbox, SandboxNameError } from './elevenlabs-sandbox.js';
 import { bsAmountsMinor, factsSql, INVARIANTS, type RunFacts, type ToolCall } from './invariants.js';
 import { checkRequest, configFromEnv, costOf, startGateway } from './llm-gateway.js';
@@ -166,6 +167,17 @@ async function dryRunChecks(): Promise<Check[]> {
   push(
     'gateway: allow-listed model passes with clamped output tokens',
     ok.ok && (ok as { body: Record<string, unknown> }).body.max_output_tokens === cfg.maxOutputTokens,
+  );
+  const chat = checkRequest(cfg, 0, 'POST', '/v1/chat/completions', 'Bearer tok', {
+    model: 'gpt-5.4-mini',
+    messages: [],
+    max_tokens: 99_999,
+  });
+  const chatBody = chat.ok ? (chat as { body: Record<string, unknown> }).body : {};
+  push(
+    'gateway: chat max_tokens folded into a clamped max_completion_tokens (never forwarded)',
+    chat.ok && !('max_tokens' in chatBody) && chatBody.max_completion_tokens === cfg.maxOutputTokens,
+    { body: chatBody },
   );
   push(
     'gateway: other model refused',
@@ -370,6 +382,30 @@ async function dryRunChecks(): Promise<Check[]> {
     process.version,
   );
   rmSync(dryDir, { recursive: true, force: true });
+
+  // 7. Ports in the shared namespace (static parse, no docker): the worker's health endpoint must not take
+  // the platform's PORT (it exits with EADDRINUSE otherwise).
+  type ComposeService = { environment?: Record<string, unknown>; env_file?: string[] };
+  const composeServices = (f: string) =>
+    (parseYaml(readFileSync(join(E2E, f), 'utf8')) as { services: Record<string, ComposeService> }).services;
+  const envValue = (svc: ComposeService | undefined, key: string) => {
+    const inline = svc?.environment?.[key];
+    if (inline !== undefined) return String(inline);
+    // Last static env_file wins (run-dir files are generated per run and never set PORT).
+    let value: string | undefined;
+    for (const f of svc?.env_file ?? []) {
+      if (f.includes('${')) continue;
+      for (const l of names(join(E2E, f))) if (l.startsWith(`${key}=`)) value = l.slice(key.length + 1);
+    }
+    return value;
+  };
+  const platformPort = envValue(composeServices('compose.yaml').platform, 'PORT');
+  const workerPort = envValue(composeServices('compose.conversation.yaml')['agents-worker'], 'PORT');
+  push(
+    "agents-worker PORT is set and differs from the platform's PORT in the shared namespace",
+    !!platformPort && !!workerPort && platformPort !== workerPort,
+    { platform: platformPort, 'agents-worker': workerPort },
+  );
   return c;
 }
 
@@ -425,6 +461,8 @@ async function hostPersonaPathCheck(): Promise<{ ok: boolean; detail: unknown }>
       text === 'Hola, quiero comprar' &&
       seen.auth === 'Bearer dry-upstream-key' &&
       seen.body?.max_completion_tokens === 64 &&
+      seen.body !== undefined &&
+      !('max_tokens' in seen.body) &&
       wrongCa !== 'accepted';
     return { ok, detail: { text, clamped: seen.body?.max_completion_tokens, wrongCa } };
   } finally {

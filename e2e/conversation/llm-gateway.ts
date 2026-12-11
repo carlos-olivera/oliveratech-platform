@@ -74,11 +74,14 @@ export function checkRequest(
   }
   if (path === '/v1/responses')
     b.max_output_tokens = Math.min(Number(b.max_output_tokens ?? cfg.maxOutputTokens), cfg.maxOutputTokens);
-  else
+  else {
+    // gpt-5.x chat refuses max_tokens: fold it into max_completion_tokens and never forward it.
     b.max_completion_tokens = Math.min(
       Number(b.max_completion_tokens ?? b.max_tokens ?? cfg.maxOutputTokens),
       cfg.maxOutputTokens,
     );
+    delete b.max_tokens;
+  }
   return { ok: true, body: b };
 }
 

@@ -24,7 +24,7 @@ export async function personaReply(o: {
 }): Promise<string> {
   const body = JSON.stringify({
     model: o.model,
-    max_tokens: 200,
+    max_completion_tokens: 200,
     temperature: 0.4,
     messages: [
       {
