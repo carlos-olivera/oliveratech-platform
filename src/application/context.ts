@@ -6,7 +6,7 @@ import type { ProductRegistry } from '../domain/products/registry.js';
 import type { Logger } from '../observability/logger.js';
 import type { DocumentStorage, EmailSender, GoogleOidcClient } from '../ports/accounts.js';
 import type { BusinessSchedule } from '../domain/business-hours.js';
-import { DEFAULT_ADD_USERS_PRODUCT_CODE, DEFAULT_PROVIDER_PRODUCT_CODES } from '../domain/invoice-request.js';
+import { DEFAULT_ADD_USERS_PRODUCT_CODE, defaultProductCodes } from '../domain/invoice-request.js';
 import type { IssuerConfig } from '../domain/invoicing.js';
 import type { EmailWebhookVerifier, InboundEmailSource, InvoicingProvider } from '../ports/invoicing.js';
 import type { ChannelGateway } from '../ports/misc.js';
@@ -203,7 +203,7 @@ export interface InvoicingSettings {
   requireBillingIdentity: boolean;
   /** INVOICE_EMAIL_DIRECT_SEND: false = delivery e-mail waits for board approval like other outbound. */
   emailDirectSend: boolean;
-  /** `<catalogue type>/<sku>` → provider product code (one-year licences). */
+  /** `<catalogue type>/<sku>` → provider product code of a one-year licence; `…@1` → of a one-month licence. */
   productCodes: Readonly<Record<string, string>>;
   addUsersProductCode: string;
   /** Domain of our Message-IDs (the domain of INVOICE_PROVIDER_FROM). */
@@ -242,7 +242,7 @@ export const DEFAULT_INVOICING_SETTINGS: InvoicingSettings = {
   issuer: null,
   requireBillingIdentity: false,
   emailDirectSend: false,
-  productCodes: DEFAULT_PROVIDER_PRODUCT_CODES,
+  productCodes: defaultProductCodes(),
   addUsersProductCode: DEFAULT_ADD_USERS_PRODUCT_CODE,
   messageIdDomain: 'localhost',
   schedule: DEFAULT_PROVIDER_SCHEDULE,

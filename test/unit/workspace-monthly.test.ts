@@ -4,7 +4,7 @@ import { HttpResellerProviderClient } from '../../src/adapters/reseller-provider
 import { ResellerProviderWorkspaceWholesaler } from '../../src/adapters/reseller-provider/workspace-wholesaler.js';
 import { createLogger } from '../../src/observability/logger.js';
 import { EXAMPLE_PRICE_TABLE } from '../../src/app.js';
-import { loadConfig } from '../../src/config/env.js';
+import { loadConfig, productCodesFromJson } from '../../src/config/env.js';
 import {
   addMonthsLaPaz,
   dueMilestone,
@@ -12,6 +12,14 @@ import {
   reminderMilestones,
 } from '../../src/domain/accounts.js';
 import { ManualClock } from '../../src/domain/clock.js';
+import {
+  DEFAULT_MONTHLY_PROVIDER_PRODUCT_CODES,
+  DEFAULT_PROVIDER_PRODUCT_CODES,
+  defaultProductCodes,
+  invoiceRequestEmail,
+  orderRequestLines,
+  providerProductCode,
+} from '../../src/domain/invoice-request.js';
 import { monthsEn, monthsEs } from '../../src/domain/customer-copy.js';
 import { addBoliviaDays, boliviaDay, boliviaDayStart } from '../../src/domain/time.js';
 import { dashboardPage } from '../../src/http/portal-views.js';
@@ -19,6 +27,7 @@ import {
   computePrice,
   priceTableSchema,
   priceTableTermWarnings,
+  StaticPriceTable,
 } from '../../src/domain/pricing/price-table.js';
 import { wholesaleCost } from '../../src/domain/rc-balance.js';
 import {
@@ -28,6 +37,7 @@ import {
   type WorkspaceSubscriptionRequest,
 } from '../../src/products/workspace/index.js';
 import { createHarness, paidCustomer } from '../helpers/harness.js';
+import { jobOf, providerReply, requested } from '../helpers/invoicing.js';
 
 /**
  * Monthly workspace plan, stage 1 (WORKSPACE_MONTHLY_ENABLED): the first month is sold and activated like
@@ -442,5 +452,168 @@ describe('monthly subscriptions', () => {
       '1 month',
       '12 months',
     ]);
+  });
+});
+
+describe('invoicing provider product codes per term', () => {
+  const codes = defaultProductCodes();
+
+  it('12 months → annual code, 1 month → monthly code, any other term → null (never guessed)', () => {
+    const rows = ['ws-starter', 'ws-standard', 'ws-plus', 'ws-enterprise'].map((sku) => [
+      sku,
+      providerProductCode(codes, 'workspace', sku, 12),
+      providerProductCode(codes, 'workspace', sku, 1),
+    ]);
+    expect(rows).toEqual([
+      ['ws-starter', 'GWS-START-ANUAL', 'GWS-START-MO'],
+      ['ws-standard', 'GWS-STD-ANUAL', 'GWS-STD-MO'],
+      ['ws-plus', 'GWS-PLUS-ANUAL', 'GWS-PLUS-MO'],
+      ['ws-enterprise', 'GWS-ENT-ANUAL', 'GWS-ENT-MO'],
+    ]);
+    expect(providerProductCode(codes, 'workspace', 'ws-starter-renewal', 1)).toBe('GWS-START-MO');
+    for (const term of [null, 3, 6, 24])
+      expect(providerProductCode(codes, 'workspace', 'ws-starter', term)).toBeNull();
+    expect(providerProductCode(codes, 'workspace', 'ws-unknown', 1)).toBeNull();
+    // The annual map alone never answers for a monthly line.
+    expect(providerProductCode(DEFAULT_PROVIDER_PRODUCT_CODES, 'workspace', 'ws-starter', 1)).toBeNull();
+    expect(DEFAULT_MONTHLY_PROVIDER_PRODUCT_CODES['workspace/ws-starter']).toBe('GWS-START-MO');
+  });
+
+  it('INVOICE_PRODUCT_CODES_JSON: "<type>/<sku>" overrides 12 months, "<type>/<sku>@1" overrides 1 month', () => {
+    const r = productCodesFromJson(
+      '{"workspace/ws-starter":"CUSTOM-YEAR","workspace/ws-standard@1":"CUSTOM-MONTH"}',
+    );
+    expect(r.ok).toBe(true);
+    const v = r.ok ? r.value : {};
+    expect(providerProductCode(v, 'workspace', 'ws-starter', 12)).toBe('CUSTOM-YEAR');
+    expect(providerProductCode(v, 'workspace', 'ws-starter', 1)).toBe('GWS-START-MO');
+    expect(providerProductCode(v, 'workspace', 'ws-standard', 12)).toBe('GWS-STD-ANUAL');
+    expect(providerProductCode(v, 'workspace', 'ws-standard', 1)).toBe('CUSTOM-MONTH');
+    expect(productCodesFromJson(undefined)).toEqual({ ok: true, value: codes });
+    for (const bad of [
+      '{"workspace/ws-starter@2":"X-1"}',
+      '{"workspace/ws-starter@":"X-1"}',
+      '{"ws-starter@1":"X-1"}',
+    ])
+      expect(productCodesFromJson(bad)).toEqual({
+        ok: false,
+        issues: ['a key is not "<productType>/<sku>" (12 months) or "<productType>/<sku>@1" (1 month)'],
+      });
+    expect(productCodesFromJson('{"workspace/ws-starter@1":"bad code"}')).toEqual({
+      ok: false,
+      issues: ['workspace/ws-starter@1 has an invalid product code'],
+    });
+    expect(() =>
+      loadConfig({ INVOICE_PRODUCT_CODES_JSON: '{"workspace/ws-plus@1":"GWS-PLUS-MO-2"}' }),
+    ).not.toThrow();
+  });
+
+  /** FICTITIOUS: 9960/user-month for the 1-month term → Bs 99,60 per user for the month. */
+  const monthlyQuote = {
+    productType: 'workspace',
+    sku: 'ws-starter',
+    quantity: 3,
+    termMonths: 1,
+    billableUnits: 3,
+    listUnitPriceMinor: 9960,
+    listCurrency: 'BOB',
+    fx: null,
+    amountMinor: 29_880,
+    currency: 'BOB',
+  };
+
+  it('a monthly order is one line: monthly code, Cantidad = users, unit = charged / users (exact)', () => {
+    expect(
+      orderRequestLines({ codes, quote: monthlyQuote, charge: { amountMinor: 29_880, currency: 'BOB' } }),
+    ).toEqual({
+      ok: true,
+      totalMinor: 29_880,
+      lines: [{ productCode: 'GWS-START-MO', quantity: 3, unitPriceMinor: 9960, subtotalMinor: 29_880 }],
+    });
+    // Not exact per user → a human (unchanged rule).
+    expect(
+      orderRequestLines({
+        codes,
+        quote: { ...monthlyQuote, listUnitPriceMinor: 9961, amountMinor: 29_881 },
+        charge: { amountMinor: 29_881, currency: 'BOB' },
+      }),
+    ).toEqual({ ok: false, reason: 'amount_mismatch' });
+  });
+
+  it('golden: the request e-mail with a monthly line', () => {
+    const lines = orderRequestLines({
+      codes,
+      quote: monthlyQuote,
+      charge: { amountMinor: 29_880, currency: 'BOB' },
+    });
+    if (!lines.ok) throw new Error(lines.reason);
+    const e = invoiceRequestEmail(
+      {
+        reference: 'OT-FAC-7K3Q9X',
+        lines: lines.lines,
+        totalMinor: lines.totalMinor,
+        buyer: {
+          documentType: 5,
+          documentNumber: '1000000010',
+          complement: null,
+          legalName: 'EMPRESA FICTICIA S.R.L.',
+        },
+        customerEmail: 'cliente@example.com',
+        signature: 'Olivera Tech',
+      },
+      { resend: false },
+    );
+    expect(e.subject).toBe('Solicitud de factura OT-FAC-7K3Q9X');
+    expect(e.text).toBe(
+      [
+        'Solicitud de factura',
+        '',
+        'Referencia: OT-FAC-7K3Q9X',
+        '',
+        'Ítem 1',
+        'Código de producto: GWS-START-MO',
+        'Cantidad: 3',
+        'Precio unitario: Bs 99,60',
+        'Subtotal: Bs 298,80',
+        '',
+        'Total factura: Bs 298,80',
+        '',
+        'Tipo de documento: NIT',
+        'Número de documento: 1000000010',
+        'Razón social: EMPRESA FICTICIA S.R.L.',
+        'Correo del cliente: cliente@example.com',
+        '',
+        'Gracias.',
+        'Olivera Tech',
+        '',
+      ].join('\n'),
+    );
+    expect(e.text).not.toMatch(/año|anual|year/i);
+  });
+
+  it('end to end (flag on, mock provider): the first month is requested with the monthly code; e-mail says "1 mes"', async () => {
+    const prices = new StaticPriceTable({
+      version: 'test-bob-monthly',
+      chargeCurrency: 'BOB',
+      fx: [],
+      prices: [
+        { productType: 'workspace', sku: 'ws-starter', currency: 'BOB', unitPriceMinor: 8300 },
+        { productType: 'workspace', sku: 'ws-starter', currency: 'BOB', unitPriceMinor: 9960, termMonths: 1 },
+      ],
+    });
+    const h = await createHarness({ invoicing: { emailDirectSend: true }, prices, workspaceMonthly: true });
+    const r = await requested(h, { termMonths: 1, quantity: 3 });
+    expect(r.job.status).toBe('sent_to_provider');
+    const [sub] = h.invoicer.submissions;
+    expect(sub!.text).toContain(
+      'Código de producto: GWS-START-MO\nCantidad: 3\nPrecio unitario: Bs 99,60\nSubtotal: Bs 298,80',
+    );
+    expect(sub!.text).toContain('Total factura: Bs 298,80');
+    await providerReply(h, r.job);
+    expect((await jobOf(h, r.job.id)).status).toBe('validated');
+    const toCustomer = h.email.sent.filter((m) => m.text.includes(r.orderId));
+    expect(toCustomer.length).toBeGreaterThan(0);
+    expect(toCustomer.some((m) => m.text.includes('Starter seat × 3 (1 mes)'))).toBe(true);
+    expect(toCustomer.some((m) => m.text.includes('1 meses'))).toBe(false);
   });
 });

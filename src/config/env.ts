@@ -6,7 +6,7 @@ import {
   parseHolidays,
 } from '../domain/business-hours.js';
 import { parseEmailAddress } from '../domain/inbound-email.js';
-import { DEFAULT_PROVIDER_PRODUCT_CODES, PRODUCT_CODE_RE } from '../domain/invoice-request.js';
+import { defaultProductCodes, PRODUCT_CODE_RE } from '../domain/invoice-request.js';
 import type { IssuerConfig } from '../domain/invoicing.js';
 
 /**
@@ -122,13 +122,13 @@ export function issuerConfigFromJson(
 }
 
 /**
- * INVOICE_PRODUCT_CODES_JSON: `{ "<type>/<sku>": "<PROVIDER-CODE>" }`, merged over the defaults. Errors
- * name keys only.
+ * INVOICE_PRODUCT_CODES_JSON: `{ "<type>/<sku>": "<PROVIDER-CODE>" }` (12-month code) and
+ * `{ "<type>/<sku>@1": "<PROVIDER-CODE>" }` (1-month code), merged over the defaults. Errors name keys only.
  */
 export function productCodesFromJson(
   raw: string | undefined,
 ): { ok: true; value: Record<string, string> } | { ok: false; issues: string[] } {
-  if (!raw) return { ok: true, value: { ...DEFAULT_PROVIDER_PRODUCT_CODES } };
+  if (!raw) return { ok: true, value: defaultProductCodes() };
   let json: unknown;
   try {
     json = JSON.parse(raw);
@@ -138,9 +138,10 @@ export function productCodesFromJson(
   if (!json || typeof json !== 'object' || Array.isArray(json))
     return { ok: false, issues: ['must be a JSON object'] };
   const issues: string[] = [];
-  const value: Record<string, string> = { ...DEFAULT_PROVIDER_PRODUCT_CODES };
+  const value: Record<string, string> = defaultProductCodes();
   for (const [k, v] of Object.entries(json as Record<string, unknown>)) {
-    if (!/^[a-z0-9-]{2,40}\/[a-z0-9-]{2,40}$/.test(k)) issues.push('a key is not "<productType>/<sku>"');
+    if (!/^[a-z0-9-]{2,40}\/[a-z0-9-]{2,40}(@1)?$/.test(k))
+      issues.push('a key is not "<productType>/<sku>" (12 months) or "<productType>/<sku>@1" (1 month)');
     else if (typeof v !== 'string' || !PRODUCT_CODE_RE.test(v))
       issues.push(`${k} has an invalid product code`);
     else value[k] = v;
