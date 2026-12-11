@@ -7,6 +7,17 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+### Fixed (web agent never called `confirm_provisioning_data`)
+
+- **`confirm_provisioning_data` description** now names the two required keys (`domain`, `adminEmail`), the read-back
+  object, the `@<domain>` rule and the `problems` codes. Its schema is a free-form map, so the agent could not know the
+  keys and never called the tool (nothing reached the platform), then invented a "format" to ask the customer for. A unit
+  test covers: both keys together, Gmail and look-alike domains refused with `admin_email_must_belong_to_domain`,
+  read-back mismatch, and normalisation of case/spaces.
+- **Billing question** in the templates and in `set_billing_details`: «… NIT o CI y razón social, o dejarlo en blanco.»;
+  a blank answer is "sin factura" and never blocks the purchase. The AI disclosure is said once (first message or resumed
+  conversation), not on every turn.
+
 ### Changed (agent prompts and order status for restarted purchases)
 
 - **Agent templates**: the administrator e-mail (must end in `@<domain>`) is confirmed with `confirm_provisioning_data`

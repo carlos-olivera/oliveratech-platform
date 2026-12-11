@@ -534,11 +534,12 @@ export const TOOLS: readonly ToolDefinition[] = [
     name: 'set_billing_details',
     description:
       'Record the invoice choice BEFORE issue_charge (the QR is refused until it is recorded). Ask: "¿A nombre de ' +
-      'quién emitimos la factura? Necesito NIT o CI y razón social" and tell the customer once, without pressure: ' +
+      'quién emitimos la factura? Necesito NIT o CI y razón social, o dejarlo en blanco." and tell the customer once, without pressure: ' +
       '"Si no nos das NIT y razón social, no emitimos factura." Then EITHER document_type + document_number + ' +
       'legal_name (+ invoice_email optional): NIT, CI (complement only for CI, e.g. 1A), CEX, PAS or OD (OD with ' +
       '99001 for a foreign company without a Bolivian registration); OR, only if the customer leaves both blank, ' +
-      'invoice_requested=false with no document or name ("sin factura": no invoice will be issued). Only one of ' +
+      'invoice_requested=false with no document or name (a blank answer means "sin factura": no invoice will be issued; ' +
+      'never block the purchase on it). Only one of ' +
       'number and name → error datos_facturacion_incompletos. Never assume "sin factura" without the customer\'s ' +
       'answer. use_customer_record=true confirms the recorded NIT and legal name. Never takes amounts. After the ' +
       'QR the data is locked: this opens a case for a person instead.',
@@ -628,8 +629,14 @@ export const TOOLS: readonly ToolDefinition[] = [
   define({
     name: 'confirm_provisioning_data',
     description:
-      'Record the customer double confirmation of provisioning data: values as stated and values confirmed after read-back ' +
-      'must match exactly. Code validates them; provisioning (if any) happens only by code after verified payment.',
+      'Record the customer double confirmation of provisioning data. For product_type workspace send BOTH keys ' +
+      'together in each object, spelled exactly: values = {"domain": "<domain of the quote>", "adminEmail": ' +
+      '"<administrator e-mail>"} and read_back_values = the same two keys as the customer confirmed them after the read-back ' +
+      '(they must match exactly; case and spaces are ignored). The administrator e-mail must end in @<that domain> ' +
+      '(e.g. admin@<domain>); a Gmail or other external mailbox is refused with problems=["admin_email_must_belong_to_domain"]. ' +
+      'The customer never has to type any special format: build the objects yourself from what they wrote. On error read ' +
+      'details.problems (missing:<key>, readback_mismatch:<key>, fact_mismatch:domain, invalid:<key>, admin_email_must_belong_to_domain) ' +
+      'and explain the real reason in plain words. Provisioning (if any) happens only by code after verified payment.',
     capabilities: ['order:confirm_data'],
     readOnly: false,
     input: z.strictObject({
