@@ -413,9 +413,13 @@ export const HANDOFF_REASONS = [
   'voice_note',
   'other',
   'account',
+  'web_resume',
 ] as const;
 export type HandoffReason = (typeof HANDOFF_REASONS)[number];
-/** Reasons a WhatsApp agent may give; `account` is only used by links minted from "Mi cuenta". */
+/**
+ * Reasons a WhatsApp agent may give. `account` is only used by links minted from "Mi cuenta" and
+ * `web_resume` only by the public web resume endpoint (code, never an agent).
+ */
 export const WHATSAPP_HANDOFF_REASONS = ['quote', 'purchase', 'long_support', 'voice_note', 'other'] as const;
 
 /**
@@ -426,7 +430,7 @@ export interface HandoffLink {
   id: string;
   tokenHash: string;
   leadId: string;
-  /** The WhatsApp thread the customer came from; null for customer-scoped links. */
+  /** The WhatsApp thread the customer came from; null for customer-scoped and web-resume links. */
   threadId: string | null;
   /** Customer-scoped link (opened from "Mi cuenta"): the agent's customer tools act on it only. */
   customerId?: string | null;

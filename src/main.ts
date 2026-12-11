@@ -53,7 +53,8 @@ async function main() {
       whatsapp: services.whatsapp
         ? { path: config.WHATSAPP_WEBHOOK_PATH, maxBodyBytes: config.WHATSAPP_MAX_BODY_BYTES }
         : null,
-      // ElevenLabs post-call webhook and the public widget status exist only when enabled.
+      // ElevenLabs post-call webhook and the public widget routes (status, payment status, resume) exist only
+      // when enabled.
       elevenlabs: config.ELEVENLABS_ENABLED
         ? { maxBodyBytes: config.ELEVENLABS_WEBHOOK_MAX_BODY_BYTES }
         : null,
@@ -64,6 +65,7 @@ async function main() {
               ? new RegExp(config.WEB_ALLOWED_ORIGIN_PATTERN)
               : null,
             ratePerMinute: config.PUBLIC_STATUS_RATE_LIMIT_PER_MINUTE,
+            paymentStatusRatePerMinute: config.PUBLIC_PAYMENT_STATUS_RATE_LIMIT_PER_MINUTE,
             trustProxy: config.TRUST_PROXY,
           }
         : null,

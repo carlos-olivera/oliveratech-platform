@@ -397,6 +397,8 @@ const schema = z
         .optional(),
     ),
     PUBLIC_STATUS_RATE_LIMIT_PER_MINUTE: int(30, 1, 10_000),
+    /** Per-IP limit of /public/web-agent/payment-status and /public/web-agent/resume (each its own bucket). */
+    PUBLIC_PAYMENT_STATUS_RATE_LIMIT_PER_MINUTE: int(60, 1, 10_000),
     /** Use the last X-Forwarded-For address (appended by our proxy) for the public IP rate limit. */
     TRUST_PROXY: bool.default(false),
     /** Business policy; required in production with ElevenLabs. */
@@ -405,7 +407,7 @@ const schema = z
     VOICE_WARN_AT_SECONDS: int(420, 10, 7200),
     CHAT_MAX_SESSION_SECONDS: int(1200, 60, 14_400),
     VOICE_INACTIVITY_SECONDS: int(45, 5, 3600),
-    CHAT_INACTIVITY_SECONDS: int(300, 10, 7200),
+    CHAT_INACTIVITY_SECONDS: int(900, 10, 7200),
     VOICE_CALLS_PER_SUBJECT_PER_DAY: int(3, 0, 1000),
     /** Manual kill switch for web voice (chat continues). */
     VOICE_FORCE_OFF: bool.default(false),

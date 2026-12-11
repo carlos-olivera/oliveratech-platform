@@ -1,9 +1,18 @@
 import { createHmac } from 'node:crypto';
 import type { WebChannel, WebConversationRecord } from '../domain/model.js';
 import { boliviaDay, boliviaDayRange, boliviaMonth, boliviaMonthRange } from '../domain/time.js';
-import { voiceAvailability } from '../domain/web-agent.js';
+import {
+  isPostChargeState,
+  NO_PAYMENT_STATUS,
+  publicDomainOf,
+  publicPaymentStatus,
+  type PublicPaymentStatusView,
+  voiceAvailability,
+  WEB_RECENT_ORDER_MS,
+} from '../domain/web-agent.js';
 import { redactString } from '../observability/logger.js';
 import { analyticsOf, type AppContext, webSettingsOf } from './context.js';
+import { isOrderPaid } from './orders.js';
 
 /** Actor recorded on CRM notes written from the post-call webhook (code, not an LLM). */
 export const ELEVENLABS_WEBHOOK_ACTOR = 'system:elevenlabs-webhook';
@@ -183,5 +192,45 @@ export class WebConversationService {
       },
       voice_calls_today: callsToday,
     };
+  }
+
+  /**
+   * Public payment status for the website widget, keyed by the ElevenLabs conversation id (a bearer secret
+   * known to the browser and ElevenLabs only). Read-only: reflects what the verified payment webhook and
+   * fulfillment already wrote; never calls the payment provider. The view is status + domain only and is
+   * identical for an unknown cid, an unlinked or erased lead and a lead without a recent charged order.
+   * `known` (the cid is linked to a live lead) is for the caller's failure brake and is never returned.
+   */
+  async paymentStatus(cid: string): Promise<{ view: PublicPaymentStatusView; known: boolean }> {
+    const { repos, clock } = this.ctx;
+    const none = { view: NO_PAYMENT_STATUS, known: false };
+    const link = await repos.webConversations.getLink(cid);
+    if (!link) return none;
+    const lead = await repos.leads.get(link.leadId);
+    if (!lead || lead.erasedAt) return none;
+    const now = clock.now();
+    const since = now.getTime() - WEB_RECENT_ORDER_MS;
+    const recent = (await repos.orders.listForLead(lead.id))
+      .filter((o) => o.createdAt.getTime() > since)
+      .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+    for (const order of recent) {
+      const charge = order.currentQuoteId ? await repos.charges.getByQuote(order.currentQuoteId) : null;
+      if (!charge && !isPostChargeState(order.state)) continue;
+      const held =
+        order.state === 'awaiting_human'
+          ? {
+              paid: await isOrderPaid(repos, order),
+              openQr:
+                charge?.status === 'qr_issued' &&
+                (charge.expiresAt === null || charge.expiresAt.getTime() > now.getTime()),
+            }
+          : undefined;
+      const status = publicPaymentStatus(order.state, held);
+      return {
+        view: { status, domain: status === 'none' ? null : publicDomainOf(order.facts) },
+        known: true,
+      };
+    }
+    return { view: NO_PAYMENT_STATUS, known: true };
   }
 }

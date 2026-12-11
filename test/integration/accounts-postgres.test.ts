@@ -136,6 +136,7 @@ describe.skipIf(!DATABASE_URL)('customer accounts on Postgres (integration)', ()
       '008_rc_balance.sql',
       '009_rc_limits.sql',
       '010_order_notices.sql',
+      '011_web_resume.sql',
     ]);
     expect(await migrate(pool)).toEqual([]);
     await pool.query(await readFile(join(MIGRATIONS_DIR, '006_invoice_billing_identity.sql'), 'utf8'));

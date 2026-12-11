@@ -949,6 +949,19 @@ export function createMemoryRepos(): MemoryRepos {
         for (const h of open) handoffs.patch(h.id, { revokedAt: at });
         return open.length;
       },
+      countCreatedForLeadSince: async (leadId, reason, since) =>
+        handoffs.all().filter((h) => h.leadId === leadId && h.reason === reason && h.createdAt > since)
+          .length,
+      revokeOpenForLead: async (leadId, reason, at) => {
+        const open = handoffs
+          .all()
+          .filter(
+            (h) =>
+              h.leadId === leadId && h.reason === reason && h.consumedAt === null && h.revokedAt === null,
+          );
+        for (const h of open) handoffs.patch(h.id, { revokedAt: at });
+        return open.length;
+      },
       // Synchronous check-and-set (no await in between): atomic within the single JS thread.
       consume: async (tokenHash, agentId, at) => {
         const h = [...handoffs.rows.values()].find((x) => x.tokenHash === tokenHash);
