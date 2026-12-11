@@ -51,7 +51,7 @@ Fictitious example figures only (set the real ones in the deployment configurati
 ```dotenv
 OT_RC_ACCOUNT_CURRENCY=USD              # what the operator panel shows
 OT_RC_REPORTED_CURRENCY_LABEL=BOB       # what the balance API writes in sellingcurrencysymbol
-# USD cents per seat-month; a number, or {"new":n,"renewal":n} (no per-term keys exist)
+# USD cents per seat-month; a number, or {"new":n,"renewal":n} optionally with "monthly":n (1-month tenure)
 OT_RC_COST_TABLE_JSON={"ws-starter":100,"ws-standard":{"new":200,"renewal":190}}
 OT_RC_LOW_BALANCE=48.00                 # USD (here 2 × 12 months of one ws-standard seat)
 OT_RC_MAX_ORDER_USD=100                 # caps stay in USD; rate 1
