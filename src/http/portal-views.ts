@@ -201,6 +201,8 @@ export interface DashboardModel {
   invoices: Invoice[];
   /** Orders recorded "sin factura": no invoice is issued for them. */
   sinFacturaOrderIds?: string[];
+  /** Order id → customer label of an unfinished Workspace admin setup (shown instead of "vigente"). */
+  setupLabels?: Record<string, string>;
   contacts: CustomerContact[];
   cases: Array<{ id: string; category: CaseCategory; status: CaseStatus; createdAt: Date; summary: string }>;
   conversations: Array<{ id: string; channel: Channel; at: Date; summary: string | null }>;
@@ -213,7 +215,13 @@ const termLabel = (m: number) => (m === 1 ? 'mensual' : m === 12 ? 'anual' : `${
 function subscriptionCard(m: DashboardModel, x: { s: Subscription; plan: string; terms: number[] }): string {
   const s = x.s;
   const left = daysLeft(s.expiresAt, m.now);
-  const status = left < 0 && s.status === 'active' ? 'vencida' : SUB_STATUS_ES[s.status];
+  const setupLabel = m.setupLabels?.[s.lastRenewalOrderId ?? s.createdFromOrderId];
+  const status =
+    left < 0 && s.status === 'active'
+      ? 'vencida'
+      : s.status === 'active' && setupLabel
+        ? setupLabel
+        : SUB_STATUS_ES[s.status];
   const leftText = left < 0 ? `vencida hace ${-left} días` : left === 0 ? 'vence hoy' : `${left} días`;
   const cls = left < 0 ? 'bad' : left <= 7 ? 'warn' : 'ok';
   const terms = (x.terms.length ? x.terms : [s.termMonths])
@@ -360,6 +368,8 @@ export interface QuotePageModel {
   validUntil: Date;
   expired: boolean;
   orderState: string;
+  /** Customer label of the order state (e.g. "en configuración"); default: the plain state label. */
+  orderStateLabel?: string;
   held: boolean;
   termsAccepted: boolean;
   /** Who the tax invoice is issued to (the customer's own data, prefilled). */
@@ -438,7 +448,7 @@ ${m.domain ? `<dt>Dominio</dt><dd>${esc(m.domain)}</dd>` : ''}
 ${m.termMonths ? `<dt>Período</dt><dd>${esc(termLabel(m.termMonths))}</dd>` : ''}
 <dt>Total</dt><dd>${esc(m.display)}</dd>
 <dt>Válida hasta</dt><dd>${esc(formatBoliviaDateTime(m.validUntil))}</dd>
-<dt>Estado</dt><dd>${esc(orderStateLabelEs(m.orderState))}</dd>
+<dt>Estado</dt><dd>${esc(m.orderStateLabel ?? orderStateLabelEs(m.orderState))}</dd>
 </dl>`;
   let action = '';
   const qrOpen = m.charge && m.charge.status === 'qr_issued' && m.orderState === 'charge_issued';

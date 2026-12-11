@@ -496,7 +496,9 @@ export const TOOLS: readonly ToolDefinition[] = [
       'QR link exactly; never build or edit QR links. Payment is confirmed only by the provider webhook. On error, if ' +
       'error.details.retryable is true, say error.details.customer_message word for word and call issue_charge again ' +
       '(same quote_id) only after the customer says yes; follow error.details.next_step. Never escalate or open a case ' +
-      'on a provider error unless the customer chooses a person after the second failure.',
+      'on a provider error unless the customer chooses a person after the second failure. New Google Workspace order: ' +
+      'workspace_admin_data_missing (no charge) lists missing/invalid admin first/last name or a contact e-mail outside ' +
+      'the domain; follow error.details.next_step, then call issue_charge again.',
     capabilities: ['charge:issue'],
     readOnly: false,
     input: z.strictObject({ quote_id: id('quo') }),
@@ -608,7 +610,9 @@ export const TOOLS: readonly ToolDefinition[] = [
   define({
     name: 'get_order_status',
     description:
-      'Order state as written by code (the only source for paid/active). poll_provider adds an informational provider status that never confirms payment.',
+      'Order state as written by code (the only source for paid/active). poll_provider adds an informational provider status that never confirms payment. ' +
+      'Google Workspace orders may carry workspace_setup: say its customer_status_es (e.g. «en configuración» while the ' +
+      'account is being created: active=false) and, once created, its next_steps_es. Never ask for a password.',
     capabilities: ['order:read'],
     readOnly: true,
     input: z.strictObject({ order_id: id('ord'), poll_provider: z.boolean().optional() }),
@@ -643,10 +647,12 @@ export const TOOLS: readonly ToolDefinition[] = [
   define({
     name: 'confirm_provisioning_data',
     description:
-      'Record the customer double confirmation of provisioning data. For product_type workspace send BOTH keys ' +
+      'Record the customer double confirmation of provisioning data. For product_type workspace send the keys ' +
       'together in each object, spelled exactly: values = {"domain": "<domain of the quote>", "adminEmail": ' +
-      '"<administrator e-mail>"} and read_back_values = the same two keys as the customer confirmed them after the read-back ' +
-      '(they must match exactly; case and spaces are ignored). The administrator e-mail must end in @<that domain> ' +
+      '"<administrator e-mail>", "adminFirstName": "<first name>", "adminLastName": "<last name>"} and read_back_values = ' +
+      'the same keys as the customer confirmed them after the read-back (they must match exactly; case and spaces are ' +
+      "ignored for domain and e-mail). Ask the administrator's first and last name in the same step as the e-mail " +
+      '("¿Cuál es el nombre y apellido del administrador?"); never ask for a password. The administrator e-mail must end in @<that domain> ' +
       '(e.g. admin@<domain>); a Gmail or other external mailbox is refused with problems=["admin_email_must_belong_to_domain"]. ' +
       'The customer never has to type any special format: build the objects yourself from what they wrote. On error read ' +
       'details.problems (missing:<key>, readback_mismatch:<key>, fact_mismatch:domain, invalid:<key>, admin_email_must_belong_to_domain) ' +

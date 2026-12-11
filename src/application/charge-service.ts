@@ -10,6 +10,8 @@ import { analyticsOf, type AppContext, createBoardTask, invoicingOf } from './co
 import { isOrderPaid, loadOrder, transitionOrder } from './orders.js';
 import { sameRefs } from './quote-service.js';
 import type { RcBalanceService } from './rc-balance-service.js';
+import { assertWorkspaceAdminReady } from './workspace-admin-data.js';
+import { workspaceSetupStatusView } from './workspace-setup-views.js';
 
 /** Provider attempts per quote: a definitive rejection is offered to the customer as a retry first. */
 export const MAX_CHARGE_ATTEMPTS = 3;
@@ -227,6 +229,9 @@ export class ChargeService {
     }
     // Pending-balance orders: no QR before the customer accepted the activation notice.
     if (this.rc?.appliesTo(order.productType)) await this.rc.assertChargeable(order);
+
+    // New Workspace order with the admin setup on: admin names and a contact e-mail outside the domain.
+    await assertWorkspaceAdminReady(this.ctx, order);
 
     // SIAT invoice: who it is issued to (or the explicit "sin factura" choice) must be known before the QR
     // (fail closed, no provider call).
@@ -578,6 +583,7 @@ export class ChargeService {
       terms_accepted: order.acceptedPolicies !== null,
       provisioning_data_confirmed: order.confirmation !== null,
       ...(await this.fulfillmentView(order)),
+      ...(await workspaceSetupStatusView(repos, order)),
       ...(providerStatus ? { provider_poll: providerStatus } : {}),
     };
   }

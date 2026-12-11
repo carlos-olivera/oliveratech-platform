@@ -178,3 +178,85 @@ export function activationDelayEmailEs(r: { orderId: string }): { subject: strin
       'Disculpá las molestias.',
   };
 }
+
+// ---------------------------------------------------------------- Google Workspace admin setup
+
+/** Sign-off of the Workspace setup e-mails (the other customer e-mails carry no signature). */
+export const CUSTOMER_EMAIL_SIGNATURE_ES = 'Olivera Tech';
+
+const helloEs = (name: string | null): string => (name?.trim() ? `Hola ${name.trim()}:` : 'Hola:');
+
+/**
+ * Sent to the CONTACT e-mail once the reseller provider created the admin account (never before). Exact
+ * approved text; the admin mailbox cannot receive mail until the MX records point to Google.
+ */
+export function workspaceAccountCreatedEmailEs(r: {
+  firstName: string | null;
+  domain: string;
+  adminEmail: string;
+  contactEmail: string;
+}): { subject: string; text: string } {
+  return {
+    subject: `Tu cuenta de Google Workspace para ${r.domain} ya está creada`,
+    text:
+      `${helloEs(r.firstName)}\n\n` +
+      `Ya creamos tu cuenta de Google Workspace para ${r.domain}. Tu usuario administrador es ${r.adminEmail}.\n\n` +
+      'Para empezar a usarla, sigue estos pasos:\n\n' +
+      `1. Crea tu contraseña. Google te envió a este correo (${r.contactEmail}) un mensaje con un enlace para crearla. ` +
+      `Si no lo ves, revisa la carpeta de spam. También puedes entrar a admin.google.com con ${r.adminEmail} y elegir ` +
+      '«¿Olvidaste tu contraseña?».\n' +
+      '2. Acepta el acuerdo de Google Workspace cuando la consola te lo pida.\n' +
+      '3. Verifica tu dominio. En la consola, abre «Verificar dominio», copia el registro TXT que empieza con ' +
+      'google-site-verification= y agrégalo en el DNS de tu dominio (host @).\n' +
+      '4. Activa el correo. En el DNS de tu dominio agrega un registro MX: host @, prioridad 1, valor ' +
+      'smtp.google.com. Borra los demás registros MX.\n\n' +
+      'Los cambios de DNS pueden tardar hasta 72 horas. Nunca te pediremos tu contraseña de Google.\n\n' +
+      'Si necesitas ayuda con el DNS, escríbenos y cuéntanos dónde administras tu dominio.\n\n' +
+      CUSTOMER_EMAIL_SIGNATURE_ES,
+  };
+}
+
+/** Reminder lines, one per DNS record not seen yet. */
+export const WORKSPACE_DNS_MISSING_ES = {
+  txt:
+    '- Registro TXT de verificación (host @): el valor que empieza con google-site-verification=, que aparece ' +
+    'en la consola de Google, en «Verificar dominio».',
+  mx: '- Registro MX (host @, prioridad 1, valor smtp.google.com). Borra los demás registros MX.',
+} as const;
+
+/** DNS reminder (24 h and 72 h after the account-created notice), listing only the missing record(s). */
+export function workspaceDnsReminderEmailEs(r: {
+  firstName: string | null;
+  domain: string;
+  missingTxt: boolean;
+  missingMx: boolean;
+}): { subject: string; text: string } {
+  const lines = [
+    ...(r.missingTxt ? [WORKSPACE_DNS_MISSING_ES.txt] : []),
+    ...(r.missingMx ? [WORKSPACE_DNS_MISSING_ES.mx] : []),
+  ];
+  return {
+    subject: `Falta configurar el DNS de ${r.domain} para Google Workspace`,
+    text:
+      `${helloEs(r.firstName)}\n\n` +
+      `Todavía no vemos ${lines.length === 1 ? 'este registro' : 'estos registros'} en el DNS de ${r.domain}:\n\n` +
+      `${lines.join('\n')}\n\n` +
+      'Si ya lo hiciste, los cambios de DNS pueden tardar hasta 72 horas en verse. Si necesitas ayuda con el DNS, ' +
+      'escríbenos y cuéntanos dónde administras tu dominio.\n\n' +
+      CUSTOMER_EMAIL_SIGNATURE_ES,
+  };
+}
+
+/** Customer-facing label of an active Workspace order while its setup is not finished. */
+export const WORKSPACE_SETUP_LABELS_ES = {
+  in_setup: 'en configuración',
+  awaiting_domain: 'cuenta creada; falta verificar el dominio y activar el correo',
+} as const;
+
+/** Next steps shown to the customer (agents, portal) once the admin account exists. */
+export const WORKSPACE_SETUP_NEXT_STEPS_ES: readonly string[] = [
+  'Crear la contraseña con el enlace que Google envió al correo de contacto (o «¿Olvidaste tu contraseña?» en admin.google.com).',
+  'Aceptar el acuerdo de Google Workspace en la consola.',
+  'Agregar en el DNS el registro TXT google-site-verification= que muestra «Verificar dominio».',
+  'Agregar el registro MX: host @, prioridad 1, valor smtp.google.com, y borrar los demás MX.',
+];

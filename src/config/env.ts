@@ -511,6 +511,12 @@ const schema = z
     // Wholesaler (reseller provider) balance gate — docs/reseller-provider-balance.md. Inert unless OT_RC_ENABLED=true.
     OT_RC_ENABLED: bool.default(false),
     /**
+     * Google Workspace admin setup after the reseller provider order (docs/workspace-admin-setup.md): admin
+     * names + contact e-mail checked before the QR, admin-add call right after the order, account-created
+     * notice, DNS watch (`pnpm rc:workspace-setup`). Needs OT_RC_ENABLED=true; false = previous behaviour.
+     */
+    OT_RC_ADMIN_SETUP_ENABLED: bool.default(false),
+    /**
      * Must be overridable: calls must leave from the IP allow-listed at the reseller provider (e.g. via a
      * proxy).
      */

@@ -55,6 +55,8 @@ export class PrivacyService {
       orders,
       // Who the tax invoices were issued to (kept on erasure as part of the fiscal record).
       billingIdentities: await repos.billingIdentities.listForOrders(orders.map((o) => o.id)),
+      // Workspace admin setup status rows (ids, codes, timestamps; the admin names are in the confirmation).
+      workspaceSetups: await repos.workspaceSetups.listForOrders(orders.map((o) => o.id)),
       whatsappMessages: await repos.whatsappMessages.listForLead(leadId),
       workItems: await repos.workItems.listForLead(leadId),
       conversationInsights: await repos.insights.listForLead(leadId),
@@ -162,6 +164,8 @@ export class PrivacyService {
       await tx.outbox.deleteForLead(leadId);
       await tx.boardTasks.redactForLead(leadId); // before cases are deleted (case-linked tasks)
       await tx.cases.deleteForLead(leadId);
+      // Also erases the Workspace admin first/last name (confirmation values) and the domain (facts); the
+      // workspace_setups rows hold no personal data and stop being watched once the domain is gone.
       for (const o of orders) await tx.orders.redactPersonalData(o.id, clock.now());
       // Consents (source/evidence and any marketing opt-in) go with the subject in every case; an
       // erased subject can never be contacted again (no handle) and must not block future purges.

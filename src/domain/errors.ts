@@ -35,7 +35,9 @@ export type DomainErrorCode =
   | 'datos_facturacion_incompletos'
   | 'datos_facturacion_nit_invalido'
   /** Anulación outside the SIN window (5th business day of the following month). */
-  | 'invoice_void_window_closed';
+  | 'invoice_void_window_closed'
+  /** New Workspace order (admin setup on): admin names or a contact e-mail outside the domain missing (no QR). */
+  | 'workspace_admin_data_missing';
 
 export class DomainError extends Error {
   constructor(

@@ -5,9 +5,9 @@ import {
   licenseActiveWhatsAppCopy,
   monthsEn,
   monthsEs,
-  orderStateLabelEs,
   policyLabelEs,
   renewalReminderCopy,
+  WORKSPACE_SETUP_LABELS_ES,
 } from '../domain/customer-copy.js';
 import { DomainError, notFound } from '../domain/errors.js';
 import type { Lead, Order, OutboundKind, OutboxMessage, Thread } from '../domain/model.js';
@@ -25,6 +25,7 @@ import { accountsOf, type AppContext, createBoardTask, invoicingOf } from './con
 import type { CrmService } from './crm-service.js';
 import { isOrderPaid } from './orders.js';
 import type { WhatsAppOutbound } from './whatsapp-outbound.js';
+import { customerOrderStateLabelEs, workspaceSetupLabelEs } from './workspace-setup-views.js';
 
 export interface SendMessageInput {
   leadId: string;
@@ -128,7 +129,10 @@ export class MessagingService {
         };
       case 'purchase_details': {
         const item = `${order.productType}/${order.sku} × ${order.quantity}`;
-        const state = orderStateLabelEs(order.state);
+        const state = customerOrderStateLabelEs(
+          order.state,
+          await this.ctx.repos.workspaceSetups.get(order.id),
+        );
         return {
           body: es
             ? `Detalle de tu pedido ${order.id}: ${item}. Estado: ${state}.`
@@ -138,6 +142,15 @@ export class MessagingService {
       }
       case 'license_active': {
         if (order.state !== 'active') throw new DomainError('invalid_input', 'Order is not active');
+        // Workspace admin setup not finished: the customer is never told it is active (docs/workspace-admin-setup.md).
+        if (
+          workspaceSetupLabelEs(await this.ctx.repos.workspaceSetups.get(order.id)) ===
+          WORKSPACE_SETUP_LABELS_ES.in_setup
+        )
+          throw new DomainError(
+            'invalid_input',
+            'The Workspace account is still being set up (en configuración)',
+          );
         let plan = order.sku;
         try {
           plan = this.ctx.products.sku(order.productType, order.sku).title;

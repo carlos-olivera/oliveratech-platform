@@ -130,6 +130,8 @@ async function main() {
           .catch((err: unknown) => logger.warn('rc housekeeping failed', { err }));
         // Licence-active notices left pending (crash after the activation commit, e-mail down). Never throws.
         void services.licenseNotices?.sweep();
+        // Workspace admin setup retries and account-created notices (the DNS watch runs in the cron CLI).
+        void services.workspaceSetup?.sweep();
       }, 300_000)
     : null;
   rcTimer?.unref();
