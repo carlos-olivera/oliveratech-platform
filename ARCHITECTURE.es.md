@@ -91,9 +91,10 @@ src/
   observability/   logger JSON con redacción obligatoria
   app.ts           raíz de composición (conecta adaptadores a puertos según la configuración)
   main.ts          punto de entrada HTTP
-migrations/        SQL de solo anexado, 001_init … 011_order_contacts (WhatsApp, analítica, traspaso/voz, cuentas de
+migrations/        SQL de solo anexado, 001_init … 012_workspace_setups (WhatsApp, analítica, traspaso/voz, cuentas de
                    clientes, identidad de facturación, facturación SIAT, control de saldo del proveedor reseller, topes/tipo de
-                   cambio del proveedor reseller, avisos de pedido, contactos de la compra), checksums.json
+                   cambio del proveedor reseller, avisos de pedido, contactos de la compra, configuración del administrador
+                   de Workspace), checksums.json
 ```
 
 Las dependencias apuntan hacia adentro: `domain` no importa nada fuera de sí mismo; `application` depende de

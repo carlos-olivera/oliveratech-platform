@@ -90,13 +90,17 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the exact text, extra payments, blank-invoice wording, no «formato»/«identificador», the old "never look up orders
   in a new chat" rule replaced by "only through find_my_order". Config: `OT_WA_REQUIRE_CONTACT_EMAIL`,
   `ORDER_LOOKUP_CODE_KEY` (docs/deployment.md).
+
 ### Added: Google Workspace admin account created automatically after the reseller provider order (behind `OT_RC_ADMIN_SETUP_ENABLED`, default off)
 
 - **Before payment**: the workspace admin step also confirms `adminFirstName` / `adminLastName` (one short question
   with the admin e-mail, read back). `issue_charge` refuses a new Workspace order with `workspace_admin_data_missing`
   (`missing` / `invalid` / `next_step`, nothing charged) when the names or a contact e-mail outside the customer's
-  domain are missing. The contact e-mail is the admin's alternate address (never asked twice); company = razón social
-  → admin full name → domain; zip `0000`.
+  domain are missing; the check runs right after the contact check (`datos_contacto_faltantes`), keeping the
+  approved order of the questions. The contact e-mail is the admin's alternate address (never asked twice): the
+  contact e-mail confirmed in the order's contact step (`order_contacts`) first, then the account contacts, the
+  lead's e-mail handle and the invoice e-mail — the first one outside the domain; company = razón social → admin full
+  name → domain; zip `0000`.
 - **After the provider order** (direct activation and release from the balance hold): reseller provider admin add
   (`/api/gapps/{region}/admin/add.json`) exactly once per order (`workspace_setups`, migration 012, lease +
   SKIP LOCKED). Transient errors retried with exponential back-off (5 attempts), the order details read back before
@@ -104,7 +108,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (`currentstatus` / `orderstatus`) recorded. No password is ever handled; request bodies are never logged.
 - **Customer**: the licence-active notice of new Workspace orders is replaced by «Tu cuenta de Google Workspace para
   {dominio} ya está creada», sent to the contact e-mail only after admin add succeeded. `get_order_status`, Mi
-  cuenta and the order templates say «en configuración» (and `active: false`) until then.
+  cuenta and the order templates say «en configuración» (and `active: false`) until then; `customer_status` /
+  `customer_message` of `get_order_status` and `find_my_order` say `activating` (`in_review` when the setup failed)
+  instead of `active`.
 - **DNS watch** `pnpm rc:workspace-setup` (Railway cron, every 15 min): TXT `google-site-verification=` and Google
   MX → setup `active`; reminders after 24 h and 72 h (once each, only missing records), one board task after 7 days.
 - Provider port / HTTP client / fake client: `addWorkspaceAdmin`, `getWorkspaceOrderDetails` (same base URL and

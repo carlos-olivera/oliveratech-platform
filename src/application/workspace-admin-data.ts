@@ -22,12 +22,14 @@ export function workspaceAdminSetupApplies(ctx: AppContext, order: Order): boole
 }
 
 /**
- * The order's contact e-mail candidates, in order of preference: the customer's account contacts
- * (verified first), the lead's e-mail handle, the invoice delivery e-mail. Extension point: the contact
- * step's stored contact e-mail goes FIRST here once it exists. PII — never logged.
+ * The order's contact e-mail candidates, in order of preference: the contact e-mail confirmed in the
+ * order's contact step (set_contact_details, `order_contacts`), the customer's account contacts (verified
+ * first), the lead's e-mail handle, the invoice delivery e-mail. PII — never logged.
  */
 async function contactEmailCandidates(repos: Repos, order: Order): Promise<string[]> {
   const out: string[] = [];
+  const stored = await repos.orderContacts.get(order.id);
+  if (stored?.email) out.push(stored.email);
   const customer = await repos.customers.getByLead(order.leadId);
   if (customer && !customer.erasedAt) {
     const emails = (await repos.contacts.listForCustomer(customer.id)).filter(
@@ -101,8 +103,8 @@ export async function assertWorkspaceAdminReady(ctx: AppContext, order: Order): 
   if (missing.includes('contactEmail') || invalid.length > 0)
     steps.push(
       `Ask for a contact e-mail that does NOT end in @${domain} (e.g. a personal mailbox): Google sends the ` +
-        'link to create the password there, because the new admin mailbox cannot receive mail yet. Record it ' +
-        'in the contact step.',
+        'link to create the password there, because the new admin mailbox cannot receive mail yet. Read it back ' +
+        'and record it with set_contact_details (customer_confirmed=true).',
     );
   steps.push('Then call issue_charge again with the same quote_id. Never ask for or mention a password.');
   throw new DomainError(

@@ -13,7 +13,14 @@ import {
 import { buildWorkspaceAdminData, isGoogleMx } from '../../src/domain/workspace-setup.js';
 import { dashboardPage } from '../../src/http/portal-views.js';
 import { StaticDnsResolver } from '../../src/products/workspace/index.js';
-import { cancelSubscriptionsOfLead, createHarness, type Harness, payQuote } from '../helpers/harness.js';
+import {
+  cancelSubscriptionsOfLead,
+  confirmContact,
+  createHarness,
+  type Harness,
+  payQuote,
+  TEST_CONTACT_EMAIL,
+} from '../helpers/harness.js';
 
 /**
  * Google Workspace admin setup (OT_RC_ADMIN_SETUP_ENABLED, docs/workspace-admin-setup.md): data checked before
@@ -31,7 +38,9 @@ const NOTICE_TAG = 'workspace_account_created';
 
 type Zones = Record<string, { mx?: string[]; txt?: string[]; ns?: string[] }>;
 
-async function setupHarness(o: { balanceMinor?: number; flag?: boolean } = {}) {
+async function setupHarness(
+  o: { balanceMinor?: number; flag?: boolean; waRequireContactEmail?: boolean } = {},
+) {
   const zones: Zones = { [DOMAIN]: { ns: ['ns1.example.test'], mx: ['mx.mailhost.test'], txt: [] } };
   const adminSetup: WorkspaceAdminSetupSettings = {
     dns: new StaticDnsResolver(zones),
@@ -41,19 +50,26 @@ async function setupHarness(o: { balanceMinor?: number; flag?: boolean } = {}) {
   };
   const h = await createHarness({
     rc: { balanceMinor: o.balanceMinor ?? 100_00, ...(o.flag === false ? {} : { adminSetup }) },
+    ...(o.waRequireContactEmail === undefined
+      ? {}
+      : { rules: { waRequireContactEmail: o.waRequireContactEmail } }),
   });
   return { h, zones };
 }
 
 const NAMES = { adminFirstName: 'Ana', adminLastName: 'Pérez' };
 
-/** Lead → quote → terms → billing → admin data (double confirmation) → QR. Nothing paid yet. */
+/**
+ * Lead → quote → terms → billing → admin data (double confirmation) → contact step (set_contact_details; default
+ * confirmContact, `null` = skip) → QR. Nothing paid yet.
+ */
 async function prepare(
   h: Harness,
   o: {
     lead?: { channel: 'email' | 'whatsapp'; handle: string };
     billing?: Record<string, unknown>;
     confirm?: Record<string, string> | null;
+    contact?: Record<string, unknown> | null;
   } = {},
 ) {
   const lead = await h.call('sales', 'upsert_lead', {
@@ -98,6 +114,7 @@ async function prepare(
     });
     if (!c.ok) throw new Error(JSON.stringify(c.error));
   }
+  if (o.contact !== null) await confirmContact(h, orderId, o.contact);
   const charge = await h.call('sales', 'issue_charge', { quote_id: quoteId });
   return { leadId: lead.data.lead_id as string, orderId, quoteId, charge };
 }
@@ -302,29 +319,78 @@ describe('pre-charge validation (issue_charge, admin setup on)', () => {
     expect((await h.call('sales', 'issue_charge', { quote_id: r.quoteId })).ok).toBe(true);
   });
 
-  it('no contact e-mail (WhatsApp lead, sin factura): missing contactEmail', async () => {
-    const { h } = await setupHarness();
+  it('no contact e-mail (WhatsApp lead, OT_WA_REQUIRE_CONTACT_EMAIL=false, number only): missing contactEmail', async () => {
+    const { h } = await setupHarness({ waRequireContactEmail: false });
     const r = await prepare(h, {
       lead: { channel: 'whatsapp', handle: '+59170000001' },
       billing: { invoice_requested: false },
+      contact: { use_whatsapp_number: true },
     });
     expect(r.charge.error.code).toBe('workspace_admin_data_missing');
     expect(r.charge.error.details).toMatchObject({ missing: ['contactEmail'], invalid: [] });
     expect(r.charge.error.details.next_step).toContain(`@${DOMAIN}`);
+    expect(r.charge.error.details.next_step).toContain('set_contact_details');
+    expect(await h.repos.charges.getByQuote(r.quoteId)).toBeNull();
   });
 
-  it('contact e-mail on the customer domain: invalid contactEmail', async () => {
+  it('contact step missing: the contact check of the order answers first (datos_contacto_faltantes)', async () => {
     const { h } = await setupHarness();
+    const r = await prepare(h, { contact: null });
+    expect(r.charge.error.code).toBe('datos_contacto_faltantes');
+    expect(await h.repos.charges.getByQuote(r.quoteId)).toBeNull();
+  });
+
+  it('stored order contact on the customer domain and no other candidate: invalid contactEmail', async () => {
+    const { h } = await setupHarness();
+    // set_contact_details refuses an address on the domain; a stored one (older row, subdomain rule drift) is
+    // still checked here.
     const r = await prepare(h, {
       lead: { channel: 'email', handle: `ana@${DOMAIN}` },
       billing: { invoice_requested: false },
+      contact: null,
     });
-    expect(r.charge.error.details).toMatchObject({ missing: [], invalid: ['contactEmail'] });
+    const now = new Date();
+    await h.repos.orderContacts.upsert({
+      orderId: r.orderId,
+      email: `ana@mail.${DOMAIN}`,
+      phone: null,
+      phoneSource: null,
+      confirmedAt: now,
+      createdAt: now,
+      updatedAt: now,
+    });
+    const c = await h.call('sales', 'issue_charge', { quote_id: r.quoteId });
+    expect(c.error.code).toBe('workspace_admin_data_missing');
+    expect(c.error.details).toMatchObject({ missing: [], invalid: ['contactEmail'] });
   });
 
-  it('an e-mail outside the domain wins over one on the domain (invoice e-mail of a WhatsApp buyer)', async () => {
+  it('the stored order contact e-mail is preferred over the account, lead and invoice e-mails', async () => {
     const { h } = await setupHarness();
+    const stored = 'ana.personal@example.org';
     const r = await buyAndPay(h, {
+      billing: {
+        document_type: 'NIT',
+        document_number: '1000000010',
+        legal_name: LEGAL,
+        invoice_email: CONTACT,
+      },
+      contact: { contact_email: stored },
+    });
+    expect(h.rcClient?.adminCalls[0]?.alternateEmail).toBe(stored);
+    expect(mails(h, NOTICE_TAG)[0]?.to).toBe(stored);
+    expect((await setupRow(h, r.orderId))?.status).toBe('awaiting_domain_verification');
+  });
+
+  it('WhatsApp purchase: the contact e-mail of the contact step is the admin alternate e-mail', async () => {
+    const { h } = await setupHarness();
+    await buyAndPay(h, { lead: { channel: 'whatsapp', handle: '+59170000001' } });
+    expect(h.rcClient?.adminCalls[0]?.alternateEmail).toBe(TEST_CONTACT_EMAIL);
+    expect(mails(h, NOTICE_TAG)[0]?.to).toBe(TEST_CONTACT_EMAIL);
+  });
+
+  it('an e-mail outside the domain wins over a stored contact on the domain (invoice e-mail)', async () => {
+    const { h } = await setupHarness();
+    const r = await prepare(h, {
       lead: { channel: 'email', handle: `ana@${DOMAIN}` },
       billing: {
         document_type: 'NIT',
@@ -332,7 +398,21 @@ describe('pre-charge validation (issue_charge, admin setup on)', () => {
         legal_name: LEGAL,
         invoice_email: CONTACT,
       },
+      contact: null,
     });
+    const now = new Date();
+    await h.repos.orderContacts.upsert({
+      orderId: r.orderId,
+      email: `ana@${DOMAIN}`,
+      phone: null,
+      phoneSource: null,
+      confirmedAt: now,
+      createdAt: now,
+      updatedAt: now,
+    });
+    expect((await h.call('sales', 'issue_charge', { quote_id: r.quoteId })).ok).toBe(true);
+    await payQuote(h, r.quoteId);
+    await h.services.rc?.flush();
     expect(h.rcClient?.adminCalls[0]?.alternateEmail).toBe(CONTACT);
     expect(mails(h, NOTICE_TAG)[0]?.to).toBe(CONTACT);
     expect((await setupRow(h, r.orderId))?.status).toBe('awaiting_domain_verification');
@@ -389,6 +469,7 @@ describe('admin setup after the reseller provider order', () => {
     expect(h.waHook?.orderIds).toEqual([]);
     const st = await status(h, r.orderId);
     expect(st.active).toBe(true);
+    expect(st.customer_status).toBe('active');
     expect(st.workspace_setup).toMatchObject({
       status: 'awaiting_domain_verification',
       customer_status_es: 'cuenta creada; falta verificar el dominio y activar el correo',
@@ -417,6 +498,10 @@ describe('admin setup after the reseller provider order', () => {
     setup.afterActive = async () => undefined;
     const r = await buyAndPay(h);
     expect(await setupRow(h, r.orderId)).toMatchObject({ status: 'admin_pending', attempts: 0 });
+    // The customer-facing status (get_order_status / find_my_order) is not «active» before the admin exists.
+    const pending = await status(h, r.orderId);
+    expect(pending).toMatchObject({ active: false, customer_status: 'activating' });
+    expect(pending.customer_message).not.toContain('ya está activo');
     setup.afterActive = original;
     // A worker holds the lease (call in flight): nobody else may call.
     const held = await h.repos.workspaceSetups.claim(
@@ -539,6 +624,7 @@ describe('admin setup after the reseller provider order', () => {
     expect(mails(h, 'rc_license_active')).toHaveLength(0);
     const st = await status(h, r.orderId);
     expect(st.active).toBe(false);
+    expect(st.customer_status).toBe('in_review');
     expect(st.workspace_setup).toMatchObject({ status: 'failed', customer_status_es: 'en configuración' });
     // Never retried by the sweeps.
     h.clock.advanceMs(24 * 3_600_000);

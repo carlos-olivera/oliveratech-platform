@@ -237,9 +237,6 @@ export class ChargeService {
     // Pending-balance orders: no QR before the customer accepted the activation notice.
     if (this.rc?.appliesTo(order.productType)) await this.rc.assertChargeable(order);
 
-    // New Workspace order with the admin setup on: admin names and a contact e-mail outside the domain.
-    await assertWorkspaceAdminReady(this.ctx, order);
-
     // SIAT invoice: who it is issued to (or the explicit "sin factura" choice) must be known before the QR
     // (fail closed, no provider call).
     if (invoicingOf(this.ctx).requireBillingIdentity) await assertBillingReady(repos, order);
@@ -247,6 +244,9 @@ export class ChargeService {
     // and the licence is active. Web: e-mail; WhatsApp: the confirmed number (+ e-mail while
     // OT_WA_REQUIRE_CONTACT_EMAIL=true). Fail closed, no provider call.
     await assertContactReady(repos, order, { requireWaEmail: waRequireContactEmail(this.ctx) });
+    // New Workspace order with the admin setup on: admin names and a contact e-mail outside the domain (the
+    // stored contact e-mail first). After the contact check, so the questions keep the approved order.
+    await assertWorkspaceAdminReady(this.ctx, order);
 
     // Provider limits are checked BEFORE issuing a QR. Unreadable limits → fail closed.
     let limits: ProviderLimits;
