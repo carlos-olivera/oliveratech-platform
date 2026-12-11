@@ -76,9 +76,15 @@ const rate6Optional = unsetIfEmpty(
     .optional(),
 ).refine((v) => v === undefined || Number(v) > 0, 'must be greater than 0');
 const rate6 = (def: string) => rate6Optional.transform((v) => v ?? def);
-/** Cost table entry: account-currency minor units per seat-month, one number or new/renewal prices. */
+/**
+ * Cost table entry: account-currency minor units per seat-month, one number or new/renewal prices, the
+ * latter optionally with `monthly` (per seat, 1-month tenure).
+ */
 const costMinor = z.number().int().min(0).max(100_000_000);
-const costEntry = z.union([costMinor, z.strictObject({ new: costMinor, renewal: costMinor })]);
+const costEntry = z.union([
+  costMinor,
+  z.strictObject({ new: costMinor, renewal: costMinor, monthly: costMinor.optional() }),
+]);
 
 /** PostHog is used only with key + host + pseudonym key; otherwise analytics is a no-op. */
 export function analyticsMode(c: Config): 'posthog' | 'disabled' | 'disabled_missing_pseudonym_key' {
@@ -560,7 +566,9 @@ const schema = z
     OT_RC_PLAN_MAP_JSON: jsonEnv(z.record(skuKey, z.string().regex(/^[A-Za-z0-9_-]{1,40}$/))),
     /**
      * SKU → wholesale cost in ACCOUNT-currency minor units (e.g. BOB centavos) per seat per month, from the
-     * reseller provider's reseller-price.json: a number for every operation or `{"new":n,"renewal":n}`.
+     * reseller provider's reseller-price.json: a number for every operation or `{"new":n,"renewal":n}`, the
+     * latter optionally with `"monthly":n` (per seat, 1-month tenure; without it a 1-month order uses the
+     * quote amount, never the annual per-month cost).
      * Deployment config; never committed.
      */
     OT_RC_COST_TABLE_JSON: jsonEnv(z.record(skuKey, costEntry)),
