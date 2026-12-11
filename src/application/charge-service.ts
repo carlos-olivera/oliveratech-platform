@@ -402,9 +402,12 @@ export class ChargeService {
       product_type: order.productType,
       sku: order.sku,
       quantity: order.quantity,
+      // Lets an agent resume a restarted purchase of the SAME lead: "<domain>, <plan> for <term>".
+      domain: typeof order.facts.domain === 'string' ? order.facts.domain : null,
       quote: quote
         ? {
             quote_id: quote.id,
+            term_months: quote.termMonths,
             amount_minor: quote.amountMinor,
             currency: quote.currency,
             display: formatMoney(quote),
