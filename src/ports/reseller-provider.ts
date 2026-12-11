@@ -60,10 +60,55 @@ export interface RcBalance {
   currency: string;
 }
 
+/**
+ * Admin account of a new Workspace order (`POST /api/gapps/{region}/admin/add.json`). PII: never logged.
+ * There is no password parameter: Google sends the "create your password" link to `alternateEmail`.
+ */
+export interface RcWorkspaceAdminRequest {
+  /** Our order id (logs only). */
+  orderId: string;
+  /** Reseller provider order (entity) id. */
+  rcOrderId: string;
+  email: string;
+  firstName: string;
+  lastName: string;
+  /** Outside the customer's domain (the admin mailbox does not receive mail yet). */
+  alternateEmail: string;
+  customerName: string;
+  company: string;
+  zip: string;
+}
+
+export type RcAdminSetupResult =
+  | { ok: true }
+  /**
+   * `transient`: no answer, timeout, HTTP 5xx/429, unreadable body or a "temporarily" style refusal — the
+   * admin MAY have been created; read the order details back before any retry. `permanent`: the reseller
+   * provider refused the data (its message is never kept: it may echo personal data).
+   */
+  | { ok: false; kind: 'transient' | 'permanent'; reason: string };
+
+/** Read-only order details (`GET /api/gapps/{region}/details.json`). */
+export type RcWorkspaceOrderDetails =
+  | {
+      ok: true;
+      /** e.g. `Active`, `InActive` (sanitized, ≤ 80 chars). */
+      currentStatus: string | null;
+      /** e.g. `WAITING_FOR_ADMIN_DETAILS`, `FETCHING_TOKEN` (sanitized, ≤ 80 chars). */
+      orderStatus: string | null;
+      /** True while the order still waits for the admin (no admin created yet). */
+      waitingForAdmin: boolean;
+    }
+  | { ok: false; reason: string };
+
 export interface ResellerProviderClient {
   /** Throws RcUnavailableError when it cannot be read. */
   getBalance(): Promise<RcBalance>;
   addWorkspaceOrder(req: RcWorkspaceOrderRequest): Promise<RcOrderResult>;
+  /** Creates the admin of a new Workspace order. Never throws. */
+  addWorkspaceAdmin(req: RcWorkspaceAdminRequest): Promise<RcAdminSetupResult>;
+  /** Reads the order status back. Never throws. */
+  getWorkspaceOrderDetails(rcOrderId: string): Promise<RcWorkspaceOrderDetails>;
 }
 
 /** Signed JSON notifications to the finance agent (OT_GROKBOT_FINANCE_WEBHOOK_URL). */
