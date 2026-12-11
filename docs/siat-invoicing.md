@@ -21,7 +21,7 @@
   business minutes by default) is counted only within its hours (Mon–Fri 08:00–18:00, Sat 08:00–16:00, La Paz, no
   holidays configured). When the deadline passes without an accepted PDF, a person receives **one** task
   (`provider_sla_exceeded`). Nothing is ever resent automatically. No delivery time is promised to the customer.
-- **What always goes to a person:** a product without a provider code or a term other than 12 months, amounts
+- **What always goes to a person:** a product without a provider code or a term other than 12 or 1 months, amounts
   that do not reconcile to the centavo, a reply without a PDF or with an invalid PDF, a reply that cannot be
   matched, a second PDF for an invoice already delivered, a reply to a void, a bounce of the e-mail to the
   provider.
@@ -206,21 +206,24 @@ INVOICE_PROVIDER_FROM>>`, tag `category=invoice_request`. The Message-ID and the
 
 ## 4. Product codes and amounts
 
-| Catalogue SKU             | Provider code (12-month term, new **and** renewal) |
-| ------------------------- | -------------------------------------------------- |
-| `workspace/ws-starter`    | `GWS-START-ANUAL`                                  |
-| `workspace/ws-standard`   | `GWS-STD-ANUAL`                                    |
-| `workspace/ws-plus`       | `GWS-PLUS-ANUAL`                                   |
-| `workspace/ws-enterprise` | `GWS-ENT-ANUAL`                                    |
-| add-users line (board)    | `GWS-ADD-USR` (`INVOICE_ADD_USERS_PRODUCT_CODE`)   |
+| Catalogue SKU             | Provider code, 12-month term (new **and** renewal) | Provider code, 1-month term (monthly plan) |
+| ------------------------- | -------------------------------------------------- | ------------------------------------------ |
+| `workspace/ws-starter`    | `GWS-START-ANUAL`                                  | `GWS-START-MO`                             |
+| `workspace/ws-standard`   | `GWS-STD-ANUAL`                                    | `GWS-STD-MO`                               |
+| `workspace/ws-plus`       | `GWS-PLUS-ANUAL`                                   | `GWS-PLUS-MO`                              |
+| `workspace/ws-enterprise` | `GWS-ENT-ANUAL`                                    | `GWS-ENT-MO`                               |
+| add-users line (board)    | `GWS-ADD-USR` (`INVOICE_ADD_USERS_PRODUCT_CODE`)   | —                                          |
 
-- Overridable with `INVOICE_PRODUCT_CODES_JSON` (merged over the defaults). Legacy `<sku>-renewal` ids map to
-  their base SKU. Any other term (e.g. monthly) or an unmapped SKU → `needs_review`, task `no_provider_product_code`.
-  Never guessed.
+- The code is looked up by (type, SKU, term): 12 months → the annual code, 1 month → the monthly code, any other
+  term → none. Overridable with `INVOICE_PRODUCT_CODES_JSON` (merged over the defaults): key `<type>/<sku>` for
+  12 months (as before), `<type>/<sku>@1` for 1 month, e.g. `{"workspace/ws-starter@1":"<CODE>"}`; any other key
+  is a boot error. Legacy `<sku>-renewal` ids map to their base SKU. Any other term or an unmapped SKU →
+  `needs_review`, task `no_provider_product_code`. Never guessed.
 - `ws-plus` (`Business Plus seat`) and `ws-enterprise` (`Enterprise Plus seat`) exist in the catalogue but have no
   price entry in the example table: they stay non-quotable (`price_not_configured`) until the owner loads prices.
 - Amounts come only from the paid charge and the quote snapshot (never the current price table): `Cantidad` =
-  licences (quote quantity) for one year, unit price = charged amount / quantity, subtotal = unit × quantity, total
+  licences (quote quantity) for the line's term (one year, or one month for the monthly plan — one line for the
+  paid month; the request text has no term wording besides the code), unit price = charged amount / quantity, subtotal = unit × quantity, total
   = charge amount. Without FX (the production price table is in BOB: `chargeCurrency: BOB`, BOB unit prices, no
   FX) the quote list price × billable units must also equal the charge. Anything that does not reconcile exactly to
   the centavo → `needs_review`, task `amount_mismatch`. Only the fictitious example table
@@ -327,7 +330,7 @@ amounts it can prove.
 | `RESEND_API_KEY`                    | —                                      | existing; required for `email` and inbound                                |
 | `RESEND_WEBHOOK_SECRET`             | —                                      | `whsec_…`; required for `email` and inbound; never logged                 |
 | `INVOICE_ISSUER_CONFIG_JSON`        | —                                      | `{nit, legalName, tradeName?}`; required only when enabled                |
-| `INVOICE_PRODUCT_CODES_JSON`        | —                                      | product code overrides                                                    |
+| `INVOICE_PRODUCT_CODES_JSON`        | —                                      | product code overrides (`<type>/<sku>`, `<type>/<sku>@1`)                 |
 | `INVOICE_ADD_USERS_PRODUCT_CODE`    | `GWS-ADD-USR`                          | add-users line code                                                       |
 | `INVOICE_REQUIRE_BILLING_IDENTITY`  | `true`                                 | `issue_charge` refuses until identity or "sin factura" is recorded        |
 | `INVOICE_EMAIL_DIRECT_SEND`         | `false`                                | `false`: waits for board approval; production sets `true` (automatic)     |
@@ -368,7 +371,7 @@ Errors name variables (and JSON keys) only, never values. The boot `listening` l
 | Situation                                  | Result                                                                               |
 | ------------------------------------------ | ------------------------------------------------------------------------------------ |
 | Invoicing disabled / not configured        | `invoice_due` task at payment (manual path)                                          |
-| No product code / non-annual term          | `needs_review`, task `no_provider_product_code` (nothing sent)                       |
+| No product code / term not 12 or 1 months  | `needs_review`, task `no_provider_product_code` (nothing sent)                       |
 | Amounts do not reconcile                   | `needs_review`, task `amount_mismatch` (nothing sent)                                |
 | Resend down / 429 / 5xx                    | retry with the same key and Message-ID; max → task                                   |
 | Resend refuses (4xx)                       | `rejected`, task `invoice_rejected:provider_refused:http_<n>`                        |

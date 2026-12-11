@@ -21,7 +21,7 @@
   minutos hábiles por defecto) se cuenta solo en su horario (lun–vie 08:00–18:00, sáb 08:00–16:00, La Paz, sin
   feriados configurados). Vencido el plazo sin PDF aceptado, una persona recibe **una** tarea
   (`provider_sla_exceeded`). Nunca se reenvía automáticamente. No se promete al cliente una hora de entrega.
-- **Lo que siempre va a una persona:** producto sin código del proveedor o plazo distinto de 12 meses, montos que no
+- **Lo que siempre va a una persona:** producto sin código del proveedor o plazo distinto de 12 o 1 meses, montos que no
   cuadran al centavo, respuesta sin PDF o con un PDF inválido, respuesta que no se puede asociar, segundo PDF para
   una factura ya entregada, respuesta a una anulación, rebote del correo al proveedor.
 - **Anulación:** solo una persona, con `pnpm board invoice-void --job … --reason … --case …`, dentro del plazo del
@@ -215,22 +215,26 @@ INVOICE_PROVIDER_FROM>>`, etiqueta `category=invoice_request`. El Message-ID y e
 
 ## 4. Códigos de producto y montos
 
-| SKU del catálogo                       | Código del proveedor (plazo de 12 meses, nuevo **y** renovación) |
-| -------------------------------------- | ---------------------------------------------------------------- |
-| `workspace/ws-starter`                 | `GWS-START-ANUAL`                                                |
-| `workspace/ws-standard`                | `GWS-STD-ANUAL`                                                  |
-| `workspace/ws-plus`                    | `GWS-PLUS-ANUAL`                                                 |
-| `workspace/ws-enterprise`              | `GWS-ENT-ANUAL`                                                  |
-| línea de agregar usuarios (directorio) | `GWS-ADD-USR` (`INVOICE_ADD_USERS_PRODUCT_CODE`)                 |
+| SKU del catálogo                       | Código del proveedor, plazo de 12 meses (nuevo **y** renovación) | Código del proveedor, plazo de 1 mes (plan mensual) |
+| -------------------------------------- | ---------------------------------------------------------------- | --------------------------------------------------- |
+| `workspace/ws-starter`                 | `GWS-START-ANUAL`                                                | `GWS-START-MO`                                      |
+| `workspace/ws-standard`                | `GWS-STD-ANUAL`                                                  | `GWS-STD-MO`                                        |
+| `workspace/ws-plus`                    | `GWS-PLUS-ANUAL`                                                 | `GWS-PLUS-MO`                                       |
+| `workspace/ws-enterprise`              | `GWS-ENT-ANUAL`                                                  | `GWS-ENT-MO`                                        |
+| línea de agregar usuarios (directorio) | `GWS-ADD-USR` (`INVOICE_ADD_USERS_PRODUCT_CODE`)                 | —                                                   |
 
-- Se puede sobrescribir con `INVOICE_PRODUCT_CODES_JSON` (se combina sobre los valores por defecto). Los ids
-  antiguos `<sku>-renewal` se asignan a su SKU base. Cualquier otro plazo (p. ej. mensual) o un SKU sin asignar →
-  `needs_review`, tarea `no_provider_product_code`. Nunca se adivina.
+- El código se busca por (tipo, SKU, plazo): 12 meses → el código anual, 1 mes → el código mensual, cualquier otro
+  plazo → ninguno. Se puede sobrescribir con `INVOICE_PRODUCT_CODES_JSON` (se combina sobre los valores por
+  defecto): clave `<type>/<sku>` para 12 meses (como antes), `<type>/<sku>@1` para 1 mes, p. ej.
+  `{"workspace/ws-starter@1":"<CÓDIGO>"}`; cualquier otra clave es un error al arrancar. Los ids antiguos
+  `<sku>-renewal` se asignan a su SKU base. Cualquier otro plazo o un SKU sin asignar → `needs_review`, tarea
+  `no_provider_product_code`. Nunca se adivina.
 - `ws-plus` (`Business Plus seat`) y `ws-enterprise` (`Enterprise Plus seat`) existen en el catálogo pero no tienen
   entrada de precio en la tabla de ejemplo: siguen sin poder cotizarse (`price_not_configured`) hasta que el
   propietario cargue precios.
 - Los montos salen solo del cobro pagado y de la instantánea de la cotización (nunca de la tabla de precios
-  vigente): `Cantidad` = licencias (cantidad de la cotización) por un año, precio unitario = monto cobrado /
+  vigente): `Cantidad` = licencias (cantidad de la cotización) por el plazo de la línea (un año, o un mes en el plan mensual —
+  una línea por el mes pagado; el texto de la solicitud no menciona el plazo fuera del código), precio unitario = monto cobrado /
   cantidad, subtotal = unitario × cantidad, total = monto del cobro. Sin tipo de cambio (la tabla de precios de
   producción está en BOB: `chargeCurrency: BOB`, precios unitarios en BOB, sin tipo de cambio) el precio de lista de
   la cotización × unidades facturables también debe ser igual al cobro. Todo lo que no cuadre exactamente al
@@ -344,7 +348,7 @@ plataforma solo verifica los montos que puede probar.
 | `RESEND_API_KEY`                    | —                                      | ya existente; obligatoria para `email` y para la recepción                                  |
 | `RESEND_WEBHOOK_SECRET`             | —                                      | `whsec_…`; obligatorio para `email` y para la recepción; nunca se registra en logs          |
 | `INVOICE_ISSUER_CONFIG_JSON`        | —                                      | `{nit, legalName, tradeName?}`; obligatorio solo cuando está activada                       |
-| `INVOICE_PRODUCT_CODES_JSON`        | —                                      | sobrescritura de códigos de producto                                                        |
+| `INVOICE_PRODUCT_CODES_JSON`        | —                                      | sobrescritura de códigos de producto (`<type>/<sku>`, `<type>/<sku>@1`)                     |
 | `INVOICE_ADD_USERS_PRODUCT_CODE`    | `GWS-ADD-USR`                          | código de la línea de agregar usuarios                                                      |
 | `INVOICE_REQUIRE_BILLING_IDENTITY`  | `true`                                 | `issue_charge` se niega hasta que se registre la identidad o "sin factura"                  |
 | `INVOICE_EMAIL_DIRECT_SEND`         | `false`                                | `false`: espera la aprobación del directorio; producción usa `true` (automático)            |
@@ -386,7 +390,7 @@ booleanos (`invoicing`, `invoicingEmailProvider`, `invoiceInbound`).
 | Situación                                         | Resultado                                                                                                  |
 | ------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
 | Facturación desactivada / no configurada          | tarea `invoice_due` al pagar (vía manual)                                                                  |
-| Sin código de producto / plazo no anual           | `needs_review`, tarea `no_provider_product_code` (no se envía nada)                                        |
+| Sin código de producto / plazo distinto de 12 o 1 | `needs_review`, tarea `no_provider_product_code` (no se envía nada)                                        |
 | Los montos no cuadran                             | `needs_review`, tarea `amount_mismatch` (no se envía nada)                                                 |
 | Resend caído / 429 / 5xx                          | reintento con la misma clave y Message-ID; al máximo → tarea                                               |
 | Resend rechaza (4xx)                              | `rejected`, tarea `invoice_rejected:provider_refused:http_<n>`                                             |

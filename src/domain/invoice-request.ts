@@ -61,14 +61,43 @@ export const DEFAULT_PROVIDER_PRODUCT_CODES: Readonly<Record<string, string>> = 
   'workspace/ws-plus': 'GWS-PLUS-ANUAL',
   'workspace/ws-enterprise': 'GWS-ENT-ANUAL',
 };
+/** Provider product codes for a one-month licence (monthly workspace plan, one line per paid month). */
+export const DEFAULT_MONTHLY_PROVIDER_PRODUCT_CODES: Readonly<Record<string, string>> = {
+  'workspace/ws-starter': 'GWS-START-MO',
+  'workspace/ws-standard': 'GWS-STD-MO',
+  'workspace/ws-plus': 'GWS-PLUS-MO',
+  'workspace/ws-enterprise': 'GWS-ENT-MO',
+};
 /** Mid-term additional users (explicit board line, see `invoice-add-users`). */
 export const DEFAULT_ADD_USERS_PRODUCT_CODE = 'GWS-ADD-USR';
 export const PRODUCT_CODE_RE = /^[A-Z0-9][A-Z0-9-]{1,39}$/;
-/** The `-ANUAL` codes describe one year: any other term is not mapped (a human decides). */
+/** The `-ANUAL` codes describe one year (keys `<type>/<sku>`). */
 export const PROVIDER_CODE_TERM_MONTHS = 12;
+/** The monthly codes describe one month (keys `<type>/<sku>@1`). */
+export const MONTHLY_CODE_TERM_MONTHS = 1;
+const MONTHLY_KEY_SUFFIX = `@${MONTHLY_CODE_TERM_MONTHS}`;
 
 /**
- * Provider product code of an order line, or null (never guessed). Legacy `<sku>-renewal` ids map to the
+ * Key of a code in the runtime map (INVOICE_PRODUCT_CODES_JSON merged over the defaults): `<type>/<sku>` for
+ * 12 months, `<type>/<sku>@1` for 1 month; null for any other term (never mapped: a human decides).
+ */
+export function productCodeKey(productType: string, sku: string, termMonths: number | null): string | null {
+  if (termMonths === PROVIDER_CODE_TERM_MONTHS) return `${productType}/${sku}`;
+  if (termMonths === MONTHLY_CODE_TERM_MONTHS) return `${productType}/${sku}${MONTHLY_KEY_SUFFIX}`;
+  return null;
+}
+
+/** The default runtime map: the 12-month codes plus the 1-month codes under `@1` keys. */
+export function defaultProductCodes(): Record<string, string> {
+  const out: Record<string, string> = { ...DEFAULT_PROVIDER_PRODUCT_CODES };
+  for (const [k, v] of Object.entries(DEFAULT_MONTHLY_PROVIDER_PRODUCT_CODES))
+    out[`${k}${MONTHLY_KEY_SUFFIX}`] = v;
+  return out;
+}
+
+/**
+ * Provider product code of an order line by (type, SKU, term), or null (never guessed): 12 months → the
+ * annual code, 1 month → the monthly code, any other term → null. Legacy `<sku>-renewal` ids map to the
  * code of their base SKU; the operation (new or renewal) does not change the code.
  */
 export function providerProductCode(
@@ -77,11 +106,12 @@ export function providerProductCode(
   sku: string,
   termMonths: number | null,
 ): string | null {
-  if (termMonths !== PROVIDER_CODE_TERM_MONTHS) return null;
-  const own = codes[`${productType}/${sku}`];
-  if (own) return own;
+  const own = productCodeKey(productType, sku, termMonths);
+  if (own === null) return null;
+  if (Object.hasOwn(codes, own)) return codes[own] ?? null;
   const base = sku.replace(/-renewal$/, '');
-  return base !== sku ? (codes[`${productType}/${base}`] ?? null) : null;
+  const baseKey = base !== sku ? productCodeKey(productType, base, termMonths) : null;
+  return baseKey !== null && Object.hasOwn(codes, baseKey) ? (codes[baseKey] ?? null) : null;
 }
 
 // ---------------------------------------------------------------- lines
@@ -104,8 +134,9 @@ interface ChargeAmount {
 }
 
 /**
- * The order line: code by SKU, `Cantidad` = user licences (quote quantity) for one year, unit price =
- * charged amount / quantity, which must be exact to the centavo and reconcile with the quote snapshot.
+ * The order line: code by SKU and term (one year or one month), `Cantidad` = user licences (quote quantity)
+ * for that term, unit price = charged amount / quantity, which must be exact to the centavo and reconcile
+ * with the quote snapshot. A monthly order is one line for its one paid month.
  */
 export function orderRequestLines(o: {
   codes: Readonly<Record<string, string>>;
