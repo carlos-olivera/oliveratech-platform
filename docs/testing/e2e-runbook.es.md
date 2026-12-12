@@ -24,8 +24,8 @@ Dos fases, con la plataforma reiniciada entre ambas: `default` (valores de produ
 `OT_RC_ADMIN_SETUP_ENABLED=true` y `WORKSPACE_EXISTING_TENANT_MX_SUFFIXES=google.com,googlemail.com`, variables de
 producción desde el 11 dic 2026) y `variant` (`OT_WA_REQUIRE_CONTACT_EMAIL=false`). Los reintentos de la cuenta de administrador se adelantan con una mutación registrada en la base
 y luego corre el CLI real `rc-workspace-setup` en la imagen de la plataforma (ver `mutations` en `report.json`).
-Esperado sobre `fix/wa-handoff-link-held` con las variables de producción del 11 dic 2026: 65 pass (S-WA-04 es nuevo) y 4 expected-fail (S-WH-06B F6
-residual, S-STATUS-01 B6, S-UTM-01 F7, S-PAY-04B R5); S-XFER-01 (F5) pasa.
+Esperado sobre `feat/payment-feedback-resume-v2` con las variables de producción del 11 dic 2026: 66 pass y 3 expected-fail
+(S-WH-06B F6 residual, S-UTM-01 F7, S-PAY-04B R5); S-XFER-01 (F5) y S-STATUS-01 (B6, estado de pago público) pasan.
 
 Resultado: `e2e/out/<run-id>/report.md` y `report.json` (ignorados por git; copia en `e2e/out/latest/`).
 `xfail` = bug conocido o decisión pendiente todavía presente; `xpass` = ya no falla: quita la marca;
