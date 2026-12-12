@@ -32,11 +32,13 @@ import type {
   AccountSettings,
   AppContext,
   InvoicingSettings,
+  PaymentAlertSettings,
   RcSettings,
   WebAgentSettings,
 } from './application/context.js';
 import { FakeResellerProviderClient } from './adapters/reseller-provider/fake-client.js';
 import { HttpFinanceWebhookSender } from './adapters/reseller-provider/finance-webhook.js';
+import { HttpPaymentAlertSender } from './adapters/payment-alert/http-sender.js';
 import { HttpResellerProviderClient } from './adapters/reseller-provider/http-client.js';
 import { ResellerProviderWorkspaceWholesaler } from './adapters/reseller-provider/workspace-wholesaler.js';
 import { parseOpeningWindow, weeklyCalendar } from './domain/business-calendar.js';
@@ -45,7 +47,14 @@ import { parseRateMicros6 } from './domain/rc-limits.js';
 import type { ResellerProviderClient } from './ports/reseller-provider.js';
 import { KbService } from './application/kb-service.js';
 import { createServices, type Services } from './application/services.js';
-import { analyticsMode, type Config, issuerConfigFromJson, productCodesFromJson } from './config/env.js';
+import {
+  analyticsMode,
+  type Config,
+  issuerConfigFromJson,
+  paymentAlertIsTest,
+  paymentAlertMode,
+  productCodesFromJson,
+} from './config/env.js';
 import { systemClock, uuidIds } from './domain/clock.js';
 import { ProductRegistry } from './domain/products/registry.js';
 import {
@@ -449,6 +458,24 @@ export async function buildApp(config: Config, opts: { logger?: Logger } = {}): 
     },
   };
 
+  // Owner payment alert (new QR issued): URL + token, else off; one without the other warns (never fails boot).
+  const alertMode = paymentAlertMode(config);
+  if (alertMode === 'disabled_incomplete')
+    logger.warn(
+      'OT_PAYMENT_ALERT_WEBHOOK_URL and OT_PAYMENT_ALERT_WEBHOOK_TOKEN must be set together: payment alerts disabled',
+    );
+  const paymentAlert: PaymentAlertSettings | null =
+    alertMode === 'enabled'
+      ? {
+          sender: new HttpPaymentAlertSender({
+            url: config.OT_PAYMENT_ALERT_WEBHOOK_URL as string,
+            token: config.OT_PAYMENT_ALERT_WEBHOOK_TOKEN as string,
+            logger,
+          }),
+          test: paymentAlertIsTest(config),
+        }
+      : null;
+
   const ctx: AppContext = {
     repos,
     tx,
@@ -475,6 +502,7 @@ export async function buildApp(config: Config, opts: { logger?: Logger } = {}): 
     rc,
     invoicing,
     orderLookupCodeKey: config.ORDER_LOOKUP_CODE_KEY ?? null,
+    paymentAlert,
   };
   const services = createServices(ctx, verifier);
   const executor = new ToolExecutor(services, new RateLimiter(config.RATE_LIMIT_PER_MINUTE, clock));

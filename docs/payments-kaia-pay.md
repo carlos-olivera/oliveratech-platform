@@ -283,3 +283,65 @@ KAIA_PAY_WEBHOOK_SECRET=whsec_REPLACE_ME
 - [ ] Additional ledger fields worth recording (rail, provider payment id).
 - [ ] Whether any transaction-level join exists between settlement rows and charges (`txnCode`).
 - [ ] Provider charge status strings.
+
+## 16. Owner payment alert (optional)
+
+When a customer reaches the payment step, the platform can notify the owner's own endpoint. The alert is sent
+each time a **new** payment QR is issued, i.e. when an order moves to `charge_issued` with a QR, from any path
+that calls `issue_charge` (web chat, WhatsApp, the "Mi cuenta" portal). The single place is
+`ChargeService.createAtProvider`, after the charge (`qr_issued`) and the order transition are committed.
+
+Nothing is sent when an existing QR is reused, when the payment gateway provider reports the (replayed) charge as
+already paid (`awaiting_payment_confirmation`), or when the charge fails.
+
+| Variable                         | Meaning                                                                       |
+| -------------------------------- | ----------------------------------------------------------------------------- |
+| `OT_PAYMENT_ALERT_WEBHOOK_URL`   | https URL of the receiver                                                     |
+| `OT_PAYMENT_ALERT_WEBHOOK_TOKEN` | 16–512 printable characters, sent as `Authorization: Bearer <token>` (secret) |
+
+Both set: on. Both unset (or empty): off, with no network call and no extra reads. Only one set: off, with one
+warning at boot (boot does not fail).
+
+Delivery is fire-and-forget: one `POST` (`content-type: application/json`), 3 s timeout, no retries, never awaited
+by the charge, so a slow or failing receiver never changes or delays the QR. Outcomes are logged with the order
+and charge ids and the HTTP status or error name only, never the URL, the token, the body or customer data.
+
+Body (fields are `null` when unknown):
+
+```json
+{
+  "event": "charge_issued",
+  "occurred_at": "2026-01-01T12:00:00.000Z",
+  "order_id": "…",
+  "charge_id": "…",
+  "quote_id": "…",
+  "channel": "whatsapp | web_chat | web_voice | email | phone | other | portal",
+  "customer": { "name": "…", "email": "…", "phone": "…" },
+  "billing": {
+    "invoice_requested": true,
+    "legal_name": "…",
+    "document_type": "NIT | CI | CEX | PAS | OD",
+    "document_number": "…",
+    "complement": null
+  },
+  "domain": "example.com",
+  "product": { "product_type": "workspace", "sku": "…", "plan": "…", "operation": "new | renewal" },
+  "users": 2,
+  "term_months": 12,
+  "amount": 100.5,
+  "amount_minor": 10050,
+  "amount_display": "Bs 100.50",
+  "currency": "BOB",
+  "qr_expires_at": "2026-01-01T12:15:00.000Z",
+  "portal_url": "https://<portal origin>/cuenta/cotizacion/<quote id>",
+  "test": false
+}
+```
+
+- `channel`: `portal` when the customer generated the QR in "Mi cuenta"; otherwise the lead's channel.
+- `customer.email` / `phone`: the order contact confirmed before the QR, else the lead's handle on its channel.
+- `portal_url`: only with the customer portal enabled (`ACCOUNT_PORTAL_ENABLED`).
+- `test`: `true` with `PAYMENT_PROVIDER=fake`, a `pbk_test_` key or a `sandbox.` base URL.
+
+The body carries customer personal data by design: the receiver must be an endpoint the owner controls, must check
+the bearer token, and must not forward or log it beyond what the owner needs.

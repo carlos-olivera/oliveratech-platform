@@ -15,6 +15,7 @@ import {
   waRequireContactEmail,
 } from './context.js';
 import { isOrderPaid, loadOrder, transitionOrder } from './orders.js';
+import { type ChargeOrigin, notifyChargeIssued } from './payment-alert.js';
 import { sameRefs } from './quote-service.js';
 import type { RcBalanceService } from './rc-balance-service.js';
 import { assertWorkspaceAdminReady } from './workspace-admin-data.js';
@@ -166,7 +167,8 @@ export class ChargeService {
     return value;
   }
 
-  async issueCharge(quoteId: string): Promise<IssueChargeResult> {
+  /** `origin`: who asked for the QR (an agent tool or the customer portal); only labels the owner alert. */
+  async issueCharge(quoteId: string, opts: { origin?: ChargeOrigin } = {}): Promise<IssueChargeResult> {
     const { repos, clock } = this.ctx;
     const quote = await repos.quotes.get(quoteId);
     if (!quote) throw notFound('Quote', quoteId);
@@ -313,7 +315,7 @@ export class ChargeService {
       }
       charge = { ...charge, status: 'creating', idempotencyKey: nextKey, updatedAt: now };
     }
-    return this.createAtProvider(order, quote, charge);
+    return this.createAtProvider(order, quote, charge, opts.origin ?? 'agent');
   }
 
   /**
@@ -363,7 +365,12 @@ export class ChargeService {
     );
   }
 
-  private async createAtProvider(order: Order, quote: Quote, charge: Charge): Promise<IssueChargeResult> {
+  private async createAtProvider(
+    order: Order,
+    quote: Quote,
+    charge: Charge,
+    origin: ChargeOrigin,
+  ): Promise<IssueChargeResult> {
     const sleep = this.opts.sleep ?? defaultSleep;
     // Outcome unknown: the open attempt is not consumed (a retry reuses the same key).
     const retryLater = (message: string) =>
@@ -526,6 +533,9 @@ export class ChargeService {
       amount_minor: charge.amountMinor,
       currency: charge.currency,
     });
+    // Owner alert: the customer reached the payment step with a new QR. Fire-and-forget after the commit
+    // (never awaited, never throws); a reused QR, an already-paid replay or a failure sends nothing.
+    void notifyChargeIssued(this.ctx, { order, quote, charge: updated, origin });
     return { status: 'charge_issued', charge: updated, reused: false };
   }
 

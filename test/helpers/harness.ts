@@ -64,7 +64,7 @@ import { FakeResellerProviderClient } from '../../src/adapters/reseller-provider
 import { HUMAN_INVOICE_TASK_REASON } from '../../src/application/invoice-enqueue.js';
 import { RecordingFinanceWebhookSender } from '../../src/adapters/reseller-provider/finance-webhook.js';
 import { ResellerProviderWorkspaceWholesaler } from '../../src/adapters/reseller-provider/workspace-wholesaler.js';
-import type { RcSettings } from '../../src/application/context.js';
+import type { PaymentAlertSettings, RcSettings } from '../../src/application/context.js';
 import { DEFAULT_BUSINESS_CALENDAR } from '../../src/domain/business-calendar.js';
 import type {
   LicenseActiveWhatsAppHook,
@@ -261,6 +261,8 @@ export async function createHarness(
     prices?: PriceTable;
     /** WORKSPACE_MONTHLY_ENABLED (default false: annual only). */
     workspaceMonthly?: boolean;
+    /** Owner payment alert (e.g. the HTTP sender with a fake fetch); absent = off. */
+    paymentAlert?: PaymentAlertSettings | null;
   } = {},
 ): Promise<Harness> {
   const clock = opts.clock ?? new ManualClock('2026-03-10T12:00:00.000Z');
@@ -434,6 +436,7 @@ export async function createHarness(
           }
         : null,
     ...(invoicing ? { invoicing } : {}),
+    ...(opts.paymentAlert ? { paymentAlert: opts.paymentAlert } : {}),
     ...(opts.analyticsSink
       ? {
           analytics: new AnalyticsEmitter(

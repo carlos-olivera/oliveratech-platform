@@ -10,6 +10,7 @@ import { DEFAULT_ADD_USERS_PRODUCT_CODE, defaultProductCodes } from '../domain/i
 import type { IssuerConfig } from '../domain/invoicing.js';
 import type { EmailWebhookVerifier, InboundEmailSource, InvoicingProvider } from '../ports/invoicing.js';
 import type { DnsResolver } from '../ports/misc.js';
+import type { PaymentAlertSender } from '../ports/payment-alert.js';
 import type { PaymentProvider } from '../ports/payments.js';
 import type {
   FinanceWebhookSender,
@@ -294,6 +295,13 @@ export const DEFAULT_INVOICING_SETTINGS: InvoicingSettings = {
   },
 };
 
+/** Owner payment alert webhook (OT_PAYMENT_ALERT_WEBHOOK_URL / _TOKEN). */
+export interface PaymentAlertSettings {
+  sender: PaymentAlertSender;
+  /** Fake payment provider or the payment gateway provider's sandbox: alerts carry `test: true`. */
+  test: boolean;
+}
+
 /** Everything application services need. Built once by the composition root (src/app.ts). */
 export interface AppContext {
   repos: Repos;
@@ -323,6 +331,8 @@ export interface AppContext {
    * pepper (AUTH_CODE_PEPPER); neither → code recovery disabled.
    */
   orderLookupCodeKey?: string | null;
+  /** Owner alert when a new QR is issued; absent/null = off (no reads, no network). */
+  paymentAlert?: PaymentAlertSettings | null;
 }
 
 export function invoicingOf(ctx: AppContext): InvoicingSettings {

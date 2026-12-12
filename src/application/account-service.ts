@@ -585,7 +585,7 @@ export class AccountService {
         role: 'customer',
       });
     }
-    return this.charges.issueCharge(view.quote.id);
+    return this.charges.issueCharge(view.quote.id, { origin: 'portal' });
   }
 
   // ---------------------------------------------------------------- portal reads

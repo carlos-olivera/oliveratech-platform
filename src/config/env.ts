@@ -92,6 +92,28 @@ export function analyticsMode(c: Config): 'posthog' | 'disabled' | 'disabled_mis
   return c.ANALYTICS_PSEUDONYM_KEY ? 'posthog' : 'disabled_missing_pseudonym_key';
 }
 
+/** The payment alert webhook is used only with URL + token; one without the other is a warned no-op. */
+export function paymentAlertMode(c: Config): 'enabled' | 'disabled' | 'disabled_incomplete' {
+  if (c.OT_PAYMENT_ALERT_WEBHOOK_URL && c.OT_PAYMENT_ALERT_WEBHOOK_TOKEN) return 'enabled';
+  return c.OT_PAYMENT_ALERT_WEBHOOK_URL || c.OT_PAYMENT_ALERT_WEBHOOK_TOKEN
+    ? 'disabled_incomplete'
+    : 'disabled';
+}
+
+/**
+ * Payment alerts are flagged `test` with the fake payment provider or the payment gateway provider's sandbox
+ * (a `pbk_test_` key or a `sandbox.` base URL host).
+ */
+export function paymentAlertIsTest(c: Config): boolean {
+  if (c.PAYMENT_PROVIDER === 'fake') return true;
+  if (c.KAIA_PAY_API_KEY?.startsWith('pbk_test_')) return true;
+  try {
+    return !!c.KAIA_PAY_BASE_URL && new URL(c.KAIA_PAY_BASE_URL).hostname.startsWith('sandbox.');
+  } catch {
+    return false;
+  }
+}
+
 /** Issuer data for SIAT invoices: runtime configuration only (never committed, never logged). */
 const issuerConfigSchema = z.strictObject({
   nit: z.string().regex(/^\d{5,20}$/),
@@ -656,6 +678,20 @@ const schema = z
       z.string().min(32, 'must be at least 32 characters').max(512).optional(),
     ),
     OT_FINANCE_RELEASE_RATE_PER_MINUTE: int(6, 1, 600),
+    /**
+     * Owner alert when a customer reaches the payment step (new QR issued). Both set = on; both unset = off;
+     * only one set = off with a boot warning (see paymentAlertMode).
+     */
+    OT_PAYMENT_ALERT_WEBHOOK_URL: unsetIfEmpty(httpsUrl.optional()),
+    /** Sent as `Authorization: Bearer <token>`: printable ASCII without spaces. */
+    OT_PAYMENT_ALERT_WEBHOOK_TOKEN: unsetIfEmpty(
+      z
+        .string()
+        .min(16, 'must be at least 16 characters')
+        .max(512)
+        .regex(/^[\x21-\x7e]+$/, 'must be printable ASCII without spaces')
+        .optional(),
+    ),
   })
   .superRefine((c, ctx) => {
     const req = (cond: boolean, path: string, message: string) => {
