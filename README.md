@@ -22,6 +22,9 @@ AI agents (attention, web attention, sales, support, marketing, finance supervis
 through MCP with one identity and a closed tool list per role; humans on the **board** approve what needs
 judgement.
 
+> 🤝 **Sister repo:** the agents themselves (OpenAI Agents SDK orchestrator, one MCP identity per role, human
+> approvals) live in [oliveratech-agents](https://github.com/carlos-olivera/oliveratech-agents).
+
 ## Why it's different
 
 |                                                                                   🧮 Deterministic money path                                                                                    |                                                                              🔌 MCP as the only interface                                                                               |                                                                             📚 Versioned knowledge base                                                                             |                                                                                               🧑‍⚖️ Human approver with a decision log                                                                                                |
@@ -286,7 +289,7 @@ record who the SIAT invoice is issued to (or "sin factura") before the QR:
 "Mi cuenta"; they take no customer id and refuse anywhere else:
 [docs/customer-accounts.md](docs/customer-accounts.md).
 
-Agent system-prompt templates: [docs/agents/](docs/agents/). Channel notes: [docs/channels/elevenlabs.md](docs/channels/elevenlabs.md), [docs/whatsapp.md](docs/whatsapp.md).
+Agent system-prompt templates: [docs/agents/](docs/agents/). The orchestrator that runs these agents: [oliveratech-agents](https://github.com/carlos-olivera/oliveratech-agents). Channel notes: [docs/channels/elevenlabs.md](docs/channels/elevenlabs.md), [docs/whatsapp.md](docs/whatsapp.md).
 
 ## Board CLI
 

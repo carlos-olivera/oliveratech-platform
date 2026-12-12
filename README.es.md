@@ -22,6 +22,9 @@ conocimiento versionada. Los agentes de IA (atención, atención web, ventas, so
 financiero, CEO, QA) se conectan por MCP con una identidad y una lista cerrada de herramientas por rol; las
 personas del **directorio** aprueban lo que requiere criterio.
 
+> 🤝 **Repo hermano:** los agentes (orquestador con OpenAI Agents SDK, una identidad MCP por rol, aprobaciones
+> humanas) están en [oliveratech-agents](https://github.com/carlos-olivera/oliveratech-agents).
+
 ## Por qué es diferente
 
 |                                                                                                             🧮 Ruta del dinero determinista                                                                                                             |                                                                                                   🔌 MCP como única interfaz                                                                                                    |                                                                                               📚 Base de conocimiento versionada                                                                                               |                                                                                                                                    🧑‍⚖️ Aprobación humana con registro de decisiones                                                                                                                                    |
@@ -290,7 +293,7 @@ proveedor reseller): registra la aceptación explícita del cliente del aviso de
 un enlace de continuidad con alcance de cliente desde "Mi cuenta"; no reciben un id de cliente y se niegan en
 cualquier otro caso: [docs/customer-accounts.es.md](docs/customer-accounts.es.md).
 
-Plantillas de prompts de agentes: [docs/agents/](docs/agents/). Notas de canales: [docs/channels/elevenlabs.es.md](docs/channels/elevenlabs.es.md), [docs/whatsapp.es.md](docs/whatsapp.es.md).
+Plantillas de prompts de agentes: [docs/agents/](docs/agents/). El orquestador que ejecuta estos agentes: [oliveratech-agents](https://github.com/carlos-olivera/oliveratech-agents). Notas de canales: [docs/channels/elevenlabs.es.md](docs/channels/elevenlabs.es.md), [docs/whatsapp.es.md](docs/whatsapp.es.md).
 
 ## CLI del directorio
 
