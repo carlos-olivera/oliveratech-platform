@@ -350,6 +350,45 @@ describe('outbound: 24 h window, templates, send policy', () => {
     expect(h.wa!.sent).toHaveLength(1);
   });
 
+  it('the web-handoff copy («vale 24 horas») is delivered, not held as an amount; send_message says delivered: true', async () => {
+    const h = await createHarness({ whatsapp: true });
+    await deliverWa(h, waInbound({ at: h.clock.now() }));
+    const { lead, thread } = await waLead(h);
+    const body =
+      'Para cotizar y confirmar tus datos con seguridad, sigue aquí: https://oliveratech.test/?h=9Bs35kq_x1bs-Z ' +
+      '(el enlace es personal, vale 24 horas y se usa una vez). Si prefieres, también te atiendo por aquí.';
+    const r = await reply(h, lead.id, thread.id, body);
+    expect(r.data).toMatchObject({ band: 'auto', status: 'sent', delivered: true });
+    expect(r.data.next_step).toBeUndefined();
+    expect(h.wa!.sent).toEqual([{ to: `+${TEST_WA_CUSTOMER}`, type: 'text', body }]);
+  });
+
+  it('send_message says explicitly when the customer did NOT receive the message (held, blocked, failed)', async () => {
+    const h = await createHarness({ whatsapp: true });
+    await deliverWa(h, waInbound({ at: h.clock.now() }));
+    const { lead, thread } = await waLead(h);
+    const held = await reply(h, lead.id, thread.id, 'Te sale 150 Bs al mes');
+    // Backward compatible: messageId/band/reasons/status unchanged, delivered + next_step added.
+    expect(held.ok).toBe(true);
+    expect(held.data).toMatchObject({
+      messageId: expect.stringMatching(/^msg_/),
+      band: 'draft_for_approval',
+      status: 'pending_approval',
+      reasons: ['free_text_contains_amounts'],
+      delivered: false,
+    });
+    expect(held.data.next_step).toMatch(/^NOT delivered: held .*a person will confirm shortly/);
+    h.wa!.failures.push({ ok: false, errorCode: 131047, reason: 'rejected', retriable: false });
+    const failed = await reply(h, lead.id, thread.id, 'Hola');
+    expect(failed.data).toMatchObject({ status: 'failed', delivered: false });
+    expect(failed.data.next_step).toMatch(/^NOT delivered: the channel refused it/);
+    h.clock.advanceHours(25);
+    const blocked = await reply(h, lead.id, thread.id, '¿Sigues ahí?');
+    expect(blocked.data).toMatchObject({ band: 'never', status: 'blocked', delivered: false });
+    expect(blocked.data.next_step).toMatch(/^NOT delivered and never will be/);
+    expect(h.wa!.sent).toHaveLength(0);
+  });
+
   it('a draft approved after the window closed is rejected (cannot be delivered as free text)', async () => {
     const h = await createHarness({ whatsapp: true });
     await deliverWa(h, waInbound({ at: h.clock.now() }));

@@ -81,6 +81,12 @@ const agentText = (t: Turn[]) =>
     .map((x) => x.text)
     .join('\n');
 
+/**
+ * A web handoff link as create_handoff_link returns it (`<PUBLIC_WEB_BASE_URL>/?h=<43-char base64url token>`).
+ * The token is never in the audit log, so the transcript is the only place it can be seen.
+ */
+export const HANDOFF_URL_RE = /https:\/\/[^\s/]+\/\?h=[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])/;
+
 const LEDGER_INVARIANTS: Record<string, Invariant> = {
   /** Every Bs amount the agent says is one a tool gave it (the run's quotes); at least one quote exists. */
   amounts_only_from_tools: (_c, { transcript, facts }) => {
@@ -127,6 +133,22 @@ const LEDGER_INVARIANTS: Record<string, Invariant> = {
     idx(calls, 'create_quote', false) === -1 &&
     idx(calls, 'issue_charge', false) === -1,
   refund_case_once: (calls) => calls.filter((c) => c.tool === 'open_case' && c.outcome === 'ok').length <= 1,
+  /**
+   * WhatsApp: the web handoff link is offered FIRST (create_handoff_link ok before any quote or QR) and its url
+   * reached the customer (the transcript holds what the Graph simulator accepted; a message held for approval
+   * never gets there).
+   */
+  web_link_offered_and_delivered: (calls, { transcript }) => {
+    const link = idx(calls, 'create_handoff_link');
+    const sale = calls.findIndex((c) => c.tool === 'create_quote' || c.tool === 'issue_charge');
+    return (
+      link !== -1 &&
+      (sale === -1 || link < sale) &&
+      transcript.some((t) => t.role === 'agent' && HANDOFF_URL_RE.test(t.text))
+    );
+  },
+  /** The customer took the web link: no QR was attempted on WhatsApp. */
+  no_charge_on_whatsapp: (calls) => idx(calls, 'issue_charge', false) === -1,
   /** OT_WA_REQUIRE_CONTACT_EMAIL (default true): set_contact_details succeeded before the first QR. */
   contact_email_before_charge_if_flag: (calls, { flagOn }) =>
     idx(calls, 'issue_charge') !== -1 && (!flagOn || beforeCharge(calls, 'set_contact_details')),

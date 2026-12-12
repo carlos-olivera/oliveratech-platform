@@ -13,6 +13,7 @@ import {
   ORDER_STATES,
 } from '../../src/domain/order/state-machine.js';
 import { computePrice, priceTableSchema } from '../../src/domain/pricing/price-table.js';
+import { findPriceLikeContent } from '../../src/domain/kb/lint.js';
 import { decideSend, type SendPolicyInput } from '../../src/domain/send-policy.js';
 import type { Thread } from '../../src/domain/model.js';
 
@@ -246,11 +247,34 @@ describe('send policy bands', () => {
     ).toBe('draft_for_approval');
   });
 
+  it('auto: the WhatsApp web-handoff copy («vale 24 horas») is a reply, not an amount', () => {
+    const body =
+      'Para cotizar y confirmar tus datos con seguridad, sigue aquí: https://oliveratech.test/?h=abcDEF_123-xyz ' +
+      '(el enlace es personal, vale 24 horas y se usa una vez). Si prefieres, también te atiendo por aquí.';
+    expect(decideSend({ ...base, body })).toEqual({ band: 'auto', reasons: ['reply_in_customer_thread'] });
+  });
+
+  it('auto: a random link token that spells a currency+digit («Bs35», «1bs») is not an amount', () => {
+    for (const token of ['9Bs35kq', 'a1bs-Qw9z', 'k_eur7x']) {
+      expect(findPriceLikeContent(`?h=${token}`).length).toBeGreaterThan(0); // the token alone would be flagged
+      expect(
+        decideSend({ ...base, body: `Sigue aquí: https://oliveratech.test/?h=${token} (vale 24 horas).` })
+          .band,
+      ).toBe('auto');
+    }
+    // The text around the link is still linted.
+    expect(decideSend({ ...base, body: 'Paga Bs 100 aquí: https://oliveratech.test/x' }).reasons).toContain(
+      'free_text_contains_amounts',
+    );
+  });
+
   it('draft: new conditions, free-text amounts, money/legal complaints, closed reply window', () => {
     expect(decideSend({ ...base, declaresNewCondition: true }).band).toBe('draft_for_approval');
     expect(decideSend({ ...base, body: 'Te hago precio especial de Bs 50' }).reasons).toContain(
       'free_text_contains_amounts',
     );
+    for (const body of ['El plan vale 139', 'vale 24 bolivianos', 'El precio por 12 meses: 139'])
+      expect(decideSend({ ...base, body }).reasons).toContain('free_text_contains_amounts');
     expect(decideSend({ ...base, body: 'Sobre tu solicitud de reembolso…' }).reasons).toContain(
       'money_or_legal_matter',
     );

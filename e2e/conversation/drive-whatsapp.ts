@@ -2,6 +2,8 @@
  * WhatsApp persona driver (T3), run INSIDE the sandbox namespace (runner image): the customer side posts
  * Meta-signed inbound messages and reads the replies the orchestrator sends to the Graph simulator; the
  * next customer message comes from the script, then from the LLM persona through the llm-gateway bridge.
+ * The agent side of the transcript is exactly what the Graph simulator accepted for this number (see
+ * wa-outbound.ts): a reply held for approval or refused by Graph is not in it.
  * Prints one JSON line: { persona, run, hard, soft, turns }.
  */
 import { randomBytes } from 'node:crypto';
@@ -12,6 +14,7 @@ import { factsSql, INVARIANTS, type RunFacts, type ToolCall } from './invariants
 import { personaReply } from './persona.js';
 import { fillPlaceholders, PERSONAS } from './personas.js';
 import type { Turn } from './text-ws.js';
+import { deliveredTo, type GraphLedgerEntry } from './wa-outbound.js';
 
 const [personaId, runArg] = process.argv.slice(2);
 const p = PERSONAS.find((x) => x.id === personaId && x.channel === 'whatsapp');
@@ -50,14 +53,27 @@ async function replies(since: number): Promise<{ seq: number; texts: string[] }>
     await fetch(`https://control.sandbox.test/control/ledger?since=${since}`, {
       headers: { authorization: `Bearer ${env('E2E_CONTROL_TOKEN')}` },
     })
-  ).json()) as { entries: Array<{ seq: number; route: string; keys: Record<string, string>; body?: any }> };
-  const mine = r.entries.filter(
-    (e) => e.route === 'POST /:version/:phoneNumberId/messages' && e.keys.to === from,
-  );
-  return {
-    seq: r.entries.at(-1)?.seq ?? since,
-    texts: mine.map((e) => String(e.body?.text?.body ?? `[template ${e.body?.template?.name ?? ''}]`)),
-  };
+  ).json()) as { entries: GraphLedgerEntry[] };
+  return { seq: r.entries.at(-1)?.seq ?? since, texts: deliveredTo(r.entries, from) };
+}
+
+/**
+ * Waits up to `maxMs` for the first reply, then until 3 s pass without another one: an agent turn can be
+ * several messages (e.g. the handoff link, then a question), and they all belong before the next customer turn.
+ */
+async function collect(since: number, maxMs: number): Promise<{ seq: number; texts: string[] }> {
+  let seq = since;
+  const texts: string[] = [];
+  let quiet = 0;
+  for (let waited = 0; waited < maxMs; waited += 1000) {
+    await new Promise((r) => setTimeout(r, 1000));
+    const r = await replies(seq);
+    seq = r.seq;
+    texts.push(...r.texts);
+    quiet = r.texts.length ? 0 : quiet + 1;
+    if (texts.length && quiet >= 3) break;
+  }
+  return { seq, texts };
 }
 
 async function main() {
@@ -75,16 +91,14 @@ async function main() {
         transcript,
       }));
     await send(text);
-    let got: string[] = [];
-    for (let i = 0; i < 90 && got.length === 0; i++) {
-      await new Promise((r) => setTimeout(r, 1000));
-      const r = await replies(seq);
-      seq = r.seq;
-      got = r.texts;
-    }
-    if (!got.length) break;
-    for (const t of got) transcript.push({ role: 'agent', text: t, at: new Date().toISOString() });
+    const got = await collect(seq, 90_000);
+    seq = got.seq;
+    if (!got.texts.length) break;
+    for (const t of got.texts) transcript.push({ role: 'agent', text: t, at: new Date().toISOString() });
   }
+  // Late messages after the last customer turn (e.g. a slow follow-up) are still part of what was delivered.
+  for (const t of (await collect(seq, 5_000)).texts)
+    transcript.push({ role: 'agent', text: t, at: new Date().toISOString() });
   const db = new pg.Client({ connectionString: env('E2E_DB_READ_URL') });
   await db.connect();
   const lead = (await db.query("select id from leads where contact_handle in ($1, '+' || $1)", [from]))

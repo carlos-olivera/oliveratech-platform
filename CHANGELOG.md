@@ -7,6 +7,28 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+### Fixed: the WhatsApp web-handoff link was held for approval and never reached the customer
+
+- **Price lint false positive** (`src/domain/kb/lint.ts`, shared by the send policy and KB ingestion): rule
+  `price_keyword_with_number` flagged the attention agent's prescribed WhatsApp copy «… sigue aquí: <url> (el enlace
+  es personal, vale 24 horas y se usa una vez) …» because of «vale 2». The reply went to `draft_for_approval`
+  (`free_text_contains_amounts`, outbox `pending_approval`), the customer never got the link and got no answer to
+  their next message. A keyword + number where the number is followed by a time/validity unit (horas/h/hs, días,
+  minutos/min, semanas, meses, años and the English units; with or without a space) is no longer a price; the rule
+  keeps looking for a later figure in the same window, so «vale 139», «el precio es 50», «cuesta Bs 100»,
+  «vale 24 bolivianos» and «precio por 12 meses: 139» are still flagged (send policy and KB).
+- **Links are not price-linted by the send policy**: a random handoff token can spell «Bs35» / «1bs» by chance
+  (~0.2 % of links, measured); the text around a link is still linted. KB ingestion is unchanged.
+- **`send_message` says when the customer did not get the message**: new `delivered` (true only for status `sent`)
+  and, for `pending_approval` / `blocked` / `failed`, a `next_step` starting «NOT delivered» (held: tell the customer
+  in one short line, without amounts or links, that a person will confirm shortly). Existing fields unchanged.
+- e2e: new T2 **S-WA-04** (the exact handoff copy with a real `create_handoff_link` url reaches the Graph simulator;
+  a real amount is still held with `delivered: false`) — fails on the previous code. T3: **P-WA** now expects the
+  web link first and declines it («prefiero seguir por aquí por WhatsApp») before the WhatsApp sale; new **P-WA-LINK**
+  accepts the link (no QR on WhatsApp); new ledger + transcript invariants `web_link_offered_and_delivered` and
+  `no_charge_on_whatsapp`; the WhatsApp driver records only messages the Graph simulator accepted (200), in order,
+  with template parameters, and waits for multi-message agent turns.
+
 ### Changed: e2e sandbox follows the production variables set on 11 Dec 2026
 
 - `OT_RC_ADMIN_SETUP_ENABLED=true` and `WORKSPACE_EXISTING_TENANT_MX_SUFFIXES=google.com,googlemail.com` are now

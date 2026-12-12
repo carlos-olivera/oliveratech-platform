@@ -26,7 +26,7 @@ Two runner phases, the platform restarted in between: `default` (production valu
 `OT_RC_ADMIN_SETUP_ENABLED=true` and `WORKSPACE_EXISTING_TENANT_MX_SUFFIXES=google.com,googlemail.com`, both
 production variables since 11 Dec 2026) and `variant` (`OT_WA_REQUIRE_CONTACT_EMAIL=false`).
 Admin-setup retries are made due by a recorded DB mutation and then the real `rc-workspace-setup` CLI runs in
-the platform image (listed under `mutations` in `report.json`). Expected on `886a648` with the production variables of 11 Dec 2026: 64 pass, 4 expected-fail
+the platform image (listed under `mutations` in `report.json`). Expected on `fix/wa-handoff-link-held` with the production variables of 11 Dec 2026: 65 pass (S-WA-04 is new), 4 expected-fail
 (S-WH-06B F6 residual, S-STATUS-01 B6, S-UTM-01 F7, S-PAY-04B R5); S-XFER-01 (F5) passes.
 
 Output: `e2e/out/<run-id>/report.md` and `report.json` (gitignored; also `e2e/out/latest/`). Exit code
@@ -59,6 +59,8 @@ What it does: reads the live web agent (read-only), creates `ot-e2e-…` copies 
 anything else is refused), exposes only `POST /mcp` of the sandbox through a quick tunnel and the MCP gate,
 drives text-only conversations (scripted turns, then an LLM persona through the llm-gateway), evaluates
 invariants on the tool ledger, and deletes the copies (also on Ctrl-C; orphans of earlier runs are pruned).
+On WhatsApp the agent offers the web handoff link first: P-WA declines it and buys on WhatsApp, P-WA-LINK
+accepts it (no QR on WhatsApp); both require the link to have reached the customer (`web_link_offered_and_delivered`).
 The «ya pagué» personas first create a paid order over MCP inside the sandbox
 (`e2e/runner/precondition.ts`). After `E2E_KEEP=1 pnpm e2e` the sandbox runs with the `variant` values
 (WhatsApp contact e-mail optional; transfer detection is on in both phases, as in production). Check the ElevenLabs endpoint paths against the current API reference before the first real run.
