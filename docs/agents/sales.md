@@ -1,5 +1,7 @@
 # Agent template: sales (ventas)
 
+[English](sales.md) · [Español](sales.es.md)
+
 Role: `sales`. Create the identity with `pnpm board create-agent <name> sales`.
 Spanish-first prompt; English operator notes in _italics_.
 
