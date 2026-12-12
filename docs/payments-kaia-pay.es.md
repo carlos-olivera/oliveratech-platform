@@ -288,3 +288,67 @@ KAIA_PAY_WEBHOOK_SECRET=whsec_REPLACE_ME
 - [ ] Campos adicionales del libro mayor que vale la pena registrar (riel, id de pago del proveedor).
 - [ ] Si existe algún cruce a nivel de transacción entre las filas de liquidación y los cobros (`txnCode`).
 - [ ] Cadenas de estado de cobro del proveedor.
+
+## 16. Alerta de pago al dueño (opcional)
+
+Cuando un cliente llega al paso de pago, la plataforma puede avisar a un endpoint propio del dueño. La alerta se
+envía cada vez que se emite un QR de pago **nuevo**, es decir, cuando un pedido pasa a `charge_issued` con QR,
+desde cualquier camino que llame a `issue_charge` (chat web, WhatsApp, el portal "Mi cuenta"). El único punto es
+`ChargeService.createAtProvider`, después de confirmar el cobro (`qr_issued`) y la transición del pedido.
+
+No se envía nada cuando se reutiliza un QR existente, cuando el proveedor de pasarela de pagos informa que el
+cobro (repetido) ya está pagado (`awaiting_payment_confirmation`) ni cuando el cobro falla.
+
+| Variable                         | Significado                                                                           |
+| -------------------------------- | ------------------------------------------------------------------------------------- |
+| `OT_PAYMENT_ALERT_WEBHOOK_URL`   | URL https del receptor                                                                |
+| `OT_PAYMENT_ALERT_WEBHOOK_TOKEN` | 16–512 caracteres imprimibles, enviado como `Authorization: Bearer <token>` (secreto) |
+
+Ambas definidas: activa. Ambas sin definir (o vacías): apagada, sin llamadas de red ni lecturas extra. Solo una
+definida: apagada, con un aviso al arrancar (el arranque no falla).
+
+La entrega es "dispara y olvida": un `POST` (`content-type: application/json`), timeout de 3 s, sin reintentos y
+nunca esperado por el cobro, así que un receptor lento o caído nunca cambia ni demora el QR. Los resultados se
+registran solo con los ids del pedido y del cobro y el estado HTTP o el nombre del error; nunca la URL, el token,
+el cuerpo ni datos del cliente.
+
+Cuerpo (los campos son `null` cuando no se conocen):
+
+```json
+{
+  "event": "charge_issued",
+  "occurred_at": "2026-01-01T12:00:00.000Z",
+  "order_id": "…",
+  "charge_id": "…",
+  "quote_id": "…",
+  "channel": "whatsapp | web_chat | web_voice | email | phone | other | portal",
+  "customer": { "name": "…", "email": "…", "phone": "…" },
+  "billing": {
+    "invoice_requested": true,
+    "legal_name": "…",
+    "document_type": "NIT | CI | CEX | PAS | OD",
+    "document_number": "…",
+    "complement": null
+  },
+  "domain": "example.com",
+  "product": { "product_type": "workspace", "sku": "…", "plan": "…", "operation": "new | renewal" },
+  "users": 2,
+  "term_months": 12,
+  "amount": 100.5,
+  "amount_minor": 10050,
+  "amount_display": "Bs 100.50",
+  "currency": "BOB",
+  "qr_expires_at": "2026-01-01T12:15:00.000Z",
+  "portal_url": "https://<origen del portal>/cuenta/cotizacion/<id de cotización>",
+  "test": false
+}
+```
+
+- `channel`: `portal` cuando el cliente generó el QR en "Mi cuenta"; si no, el canal del lead.
+- `customer.email` / `phone`: el contacto del pedido confirmado antes del QR; si no hay, el identificador del lead
+  en su canal.
+- `portal_url`: solo con el portal de clientes activo (`ACCOUNT_PORTAL_ENABLED`).
+- `test`: `true` con `PAYMENT_PROVIDER=fake`, una clave `pbk_test_` o una URL base `sandbox.`.
+
+El cuerpo lleva datos personales del cliente a propósito: el receptor debe ser un endpoint que controle el dueño,
+debe verificar el token bearer y no debe reenviarlo ni registrarlo más allá de lo que el dueño necesite.

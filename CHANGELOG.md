@@ -7,6 +7,16 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+### Added: owner payment alert webhook
+
+- Optional `OT_PAYMENT_ALERT_WEBHOOK_URL` + `OT_PAYMENT_ALERT_WEBHOOK_TOKEN`: each time a new payment QR is issued
+  (order to `charge_issued`, any channel: web chat, WhatsApp, "Mi cuenta"), a JSON `POST` with
+  `Authorization: Bearer <token>` tells the owner's endpoint the order, customer, billing, product, amount, QR
+  expiry, portal link and a `test` flag. Fire-and-forget after the commit (3 s timeout, no retries, never blocks or
+  changes the charge); not sent on a reused QR, an already-paid replay or a failure. Empty = off (no reads, no
+  network); only one of the two set = off with a boot warning. Logs carry ids and the HTTP status only. See
+  docs/payments-kaia-pay.md §16.
+
 ### Added: payment feedback and resume for the website chat widget
 
 - `GET /public/web-agent/payment-status?cid=<ElevenLabs conversation id>`: the widget polls it to learn that the QR
