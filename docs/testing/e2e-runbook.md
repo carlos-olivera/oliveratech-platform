@@ -26,8 +26,9 @@ Two runner phases, the platform restarted in between: `default` (production valu
 `OT_RC_ADMIN_SETUP_ENABLED=true` and `WORKSPACE_EXISTING_TENANT_MX_SUFFIXES=google.com,googlemail.com`, both
 production variables since 11 Dec 2026) and `variant` (`OT_WA_REQUIRE_CONTACT_EMAIL=false`).
 Admin-setup retries are made due by a recorded DB mutation and then the real `rc-workspace-setup` CLI runs in
-the platform image (listed under `mutations` in `report.json`). Expected on `fix/wa-handoff-link-held` with the production variables of 11 Dec 2026: 65 pass (S-WA-04 is new), 4 expected-fail
-(S-WH-06B F6 residual, S-STATUS-01 B6, S-UTM-01 F7, S-PAY-04B R5); S-XFER-01 (F5) passes.
+the platform image (listed under `mutations` in `report.json`). Expected on `feat/payment-feedback-resume-v2` with the production variables of 11 Dec 2026: 66 pass, 3 expected-fail
+(S-WH-06B F6 residual, S-UTM-01 F7, S-PAY-04B R5); S-XFER-01 (F5) and S-STATUS-01 (B6, public payment status)
+pass.
 
 Output: `e2e/out/<run-id>/report.md` and `report.json` (gitignored; also `e2e/out/latest/`). Exit code
 non-zero on any `fail`, a missing phase, or (with `E2E_STRICT=1`) an `xpass`.

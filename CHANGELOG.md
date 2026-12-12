@@ -25,6 +25,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   confirmo.» (still said on WhatsApp); «ya pagué» is still answered with `get_order_status`.
 - `CHAT_INACTIVITY_SECONDS` default 300 → 900 (15 min). Docs state the ElevenLabs settings that govern session
   length (`conversation.max_duration_seconds`, `turn.silence_end_call_timeout`).
+- e2e: S-STATUS-01 (finding B6, no payment feedback for the web widget) now checks the payment-status route and
+  passes; it is no longer an expected failure (66 pass, 3 expected-fail).
 
 ### Fixed: the WhatsApp web-handoff link was held for approval and never reached the customer
 

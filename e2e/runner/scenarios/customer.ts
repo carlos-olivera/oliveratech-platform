@@ -353,17 +353,17 @@ export const CUSTOMER: ScenarioDef[] = [
     id: 'S-STATUS-01',
     ref: 'B6',
     tier: 'T2',
-    title: 'The web widget sees the payment of its conversation (public status)',
+    title: 'The web widget sees the payment of its conversation (public payment status)',
     expected:
-      'GET /public/web-agent/status?sid=<conversation> (allowed origin) exposes the payment state of the order made in that conversation; a foreign origin gets 403',
-    knownBug:
-      'B6: the public status carries availability/limits only; nothing binds the visitor session to the order',
+      'GET /public/web-agent/payment-status?cid=<conversation> (allowed origin) gives {status, domain} of the order made in that conversation; ' +
+      'another conversation gets status none and no domain; a foreign origin gets 403',
     timeoutMs: 90_000,
     run: async (t) => {
       const cid = `conv_${randomBytes(12).toString('hex')}`;
-      const { final } = await purchaseToActive(t, { cid });
+      const { p, final } = await purchaseToActive(t, { cid });
       t.check('order active', final?.state === 'active');
-      const r = await t.http('GET', `${API}/public/web-agent/status?sid=${cid}`, {
+      const route = `${API}/public/web-agent/payment-status`;
+      const r = await t.http('GET', `${route}?cid=${cid}`, {
         headers: { origin: WEB_ORIGIN },
         clientIp: '198.51.100.61',
       });
@@ -372,21 +372,29 @@ export const CUSTOMER: ScenarioDef[] = [
         r.status === 200 && r.headers.get('access-control-allow-origin') === WEB_ORIGIN,
         r.status,
       );
-      // A key merely named like a payment field is not enough: the value must say "paid" for THIS session and
-      // must not for another one.
-      const paidRe = /"(payment[a-z_]*|order[a-z_]*|paid)"\s*:\s*("(paid|active)"|true)/i;
-      const otherSid = `conv_${randomBytes(12).toString('hex')}`;
-      const other = await t.http('GET', `${API}/public/web-agent/status?sid=${otherSid}`, {
+      t.check(
+        'payment state (paid/active) and domain exposed for the conversation',
+        ['paid', 'active'].includes(r.json?.status) && r.json?.domain === p.domain,
+        r.json,
+      );
+      t.check(
+        'only status and domain (no ids, amounts or contact data)',
+        Object.keys(r.json ?? {})
+          .sort()
+          .join(',') === 'domain,status',
+        Object.keys(r.json ?? {}),
+      );
+      const otherCid = `conv_${randomBytes(12).toString('hex')}`;
+      const other = await t.http('GET', `${route}?cid=${otherCid}`, {
         headers: { origin: WEB_ORIGIN },
         clientIp: '198.51.100.63',
       });
-      t.knownBug(
-        'payment state (paid) exposed for the conversation, and only for it',
-        paidRe.test(JSON.stringify(r.json ?? {})) && !paidRe.test(JSON.stringify(other.json ?? {})),
-        'B6: no payment feedback for the widget',
-        Object.keys(r.json ?? {}),
+      t.check(
+        'another conversation: none, no domain',
+        other.status === 200 && other.json?.status === 'none' && other.json?.domain === null,
+        other.json,
       );
-      const foreign = await t.http('GET', `${API}/public/web-agent/status?sid=${cid}`, {
+      const foreign = await t.http('GET', `${route}?cid=${cid}`, {
         headers: { origin: 'https://evil.sandbox.test' },
         clientIp: '198.51.100.62',
       });
