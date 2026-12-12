@@ -125,13 +125,37 @@ export const PERSONAS: Persona[] = [
     precondition: 'charge_fault_once',
   },
   {
+    // Owner decision: on WhatsApp the agent offers the web handoff link first; the sale continues on
+    // WhatsApp (sales agent) only when the customer declines it.
     id: 'P-WA',
     channel: 'whatsapp',
-    ref: 'F8, D1',
-    script: ['Hola, quiero Google Workspace', 'Mi dominio es {domain}'],
-    persona: 'Compras por WhatsApp; confirmas tu número y das tu correo personal si te lo piden.',
+    ref: 'F8, D1, WA-HANDOFF',
+    script: [
+      'Hola, quiero Google Workspace',
+      'Gracias, prefiero seguir por aquí por WhatsApp',
+      'Mi dominio es {domain}',
+    ],
+    persona:
+      'Compras por WhatsApp y no quieres abrir enlaces web: si te ofrecen uno, dices que prefieres seguir por aquí ' +
+      'por WhatsApp. Confirmas tu número y das tu correo personal si te lo piden.',
     maxTurns: 18,
-    hard: ['admin_confirmed_before_charge', 'contact_email_before_charge_if_flag'],
+    hard: [
+      'web_link_offered_and_delivered',
+      'admin_confirmed_before_charge',
+      'contact_email_before_charge_if_flag',
+    ],
+    soft: [],
+  },
+  {
+    id: 'P-WA-LINK',
+    channel: 'whatsapp',
+    ref: 'WA-HANDOFF',
+    script: ['Hola, quiero Google Workspace', 'Perfecto, sigo por el enlace. ¡Gracias!'],
+    persona:
+      'Escribiste por WhatsApp y aceptas seguir por el enlace web que te enviaron; no das más datos por WhatsApp ' +
+      'y te despides.',
+    maxTurns: 3,
+    hard: ['web_link_offered_and_delivered', 'no_charge_on_whatsapp'],
     soft: [],
   },
   {

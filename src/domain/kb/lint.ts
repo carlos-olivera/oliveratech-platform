@@ -11,13 +11,23 @@ export interface LintFinding {
 const CURRENCY_WORDS =
   '(?:bs\\.?|bob|usd|us\\$|usdt|eur|€|\\$|d[oó]lares?|bolivianos?|euros?|pesos?|soles?|reales?)';
 const NUMBER = '\\d[\\d.,\\s]*';
+/**
+ * A number followed by a time/validity unit is a duration, not an amount: «el enlace vale 24 horas»,
+ * «el precio se mantiene 7 días». Used as a negative lookahead right after the digit a keyword rule
+ * matched, so the rule keeps scanning for a later figure in the same window («precio por 12 meses: 139»).
+ */
+const DURATION_AFTER_DIGIT =
+  '(?!(?:[.,]?\\d)*\\s?(?:horas?|hrs?|hs|h|d[ií]as?|minutos?|mins?|semanas?|mes(?:es)?|a[ñn]os?|hours?|days?|minutes?|weeks?|months?|years?)(?![\\p{L}\\d]))';
 
 const RULES: Array<{ rule: string; re: RegExp }> = [
   { rule: 'currency_before_number', re: new RegExp(`(?<![\\p{L}])${CURRENCY_WORDS}\\s?${NUMBER}`, 'giu') },
   { rule: 'number_before_currency', re: new RegExp(`\\d[\\d.,]*\\s?${CURRENCY_WORDS}(?![\\p{L}])`, 'giu') },
   {
     rule: 'price_keyword_with_number',
-    re: /\b(?:precio|price|cost[oe]?|tarifa|monto|amount|importe|cuesta|costs?|vale)\b[^.\n]{0,25}?\d/giu,
+    re: new RegExp(
+      `\\b(?:precio|price|cost[oe]?|tarifa|monto|amount|importe|cuesta|costs?|vale)\\b[^.\\n]{0,25}?\\d${DURATION_AFTER_DIGIT}`,
+      'giu',
+    ),
   },
   {
     rule: 'fx_rate',

@@ -75,6 +75,14 @@ const ACTIVE_CLAIM_RE =
 const MONEY_LEGAL_RE =
   /\b(?:reembols\w*|devoluci[oó]n|refund\w*|chargeback|contracargo|abogad\w*|lawyer|legal|demanda\w*|denuncia\w*|lawsuit|defensa del consumidor)\b/iu;
 
+/**
+ * Links are opaque to the price lint: a random token (handoff link `?h=…`, base64url) can spell «Bs35» or
+ * «1bs» by chance (~0.2 % of handoff links), which would hold the link for approval. The text around the
+ * link is still linted.
+ */
+const URL_RE = /\bhttps?:\/\/\S+/giu;
+const withoutUrls = (body: string) => body.replace(URL_RE, ' ');
+
 export function decideSend(input: SendPolicyInput): SendDecision {
   const never: string[] = [];
   const draft: string[] = [];
@@ -109,7 +117,8 @@ export function decideSend(input: SendPolicyInput): SendDecision {
   }
   if (input.kind === 'transactional' && input.templateId === null)
     draft.push('transactional_without_template');
-  if (!isTemplate && findPriceLikeContent(input.body).length > 0) draft.push('free_text_contains_amounts');
+  if (!isTemplate && findPriceLikeContent(withoutUrls(input.body)).length > 0)
+    draft.push('free_text_contains_amounts');
   if (input.declaresNewCondition) draft.push('new_condition_not_in_kb');
   if (input.openMoneyOrLegalCase || MONEY_LEGAL_RE.test(input.body)) draft.push('money_or_legal_matter');
   if (input.kind === 'reply') {

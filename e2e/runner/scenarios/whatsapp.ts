@@ -40,6 +40,27 @@ async function inbound(t: TestCtx, from: string, text: string, sign: 'good' | 'b
   });
 }
 
+/** The attention work item of the conversation started by `from` (after a signed inbound). */
+async function workItemOf(t: TestCtx, from: string) {
+  return t.waitFor(
+    'work item',
+    async () => {
+      const l = await t.must('attention', 'list_pending_conversations', { limit: 100 });
+      const leadRow = await t.one<Json>(
+        "select id from leads where contact_channel = 'whatsapp' and contact_handle in ($1, '+' || $1)",
+        [from],
+      );
+      return (l.items as Json[]).find((i) => i.lead_id === leadRow?.id) ?? null;
+    },
+    15_000,
+  );
+}
+
+/** The attention agent's prescribed WhatsApp copy for the web handoff link (agents repo). */
+const handoffCopy = (url: string) =>
+  `Para cotizar y confirmar tus datos con seguridad, sigue aquí: ${url} (el enlace es personal, vale 24 horas y ` +
+  'se usa una vez). Si prefieres, también te atiendo por aquí.';
+
 const customerSafe = (r: { ok: boolean; error: Json }) =>
   !r.ok &&
   typeof pick(r.error, 'details.customer_message') === 'string' &&
@@ -58,18 +79,7 @@ export const WHATSAPP: ScenarioDef[] = [
       const from = waNumber();
       const r = await inbound(t, from, 'Hola, quiero Google Workspace para mi empresa');
       t.check('signed inbound → 200', r.status === 200, r.status);
-      const item = await t.waitFor(
-        'work item',
-        async () => {
-          const l = await t.must('attention', 'list_pending_conversations', { limit: 100 });
-          const leadRow = await t.one<Json>(
-            "select id from leads where contact_channel = 'whatsapp' and contact_handle in ($1, '+' || $1)",
-            [from],
-          );
-          return (l.items as Json[]).find((i) => i.lead_id === leadRow?.id) ?? null;
-        },
-        15_000,
-      );
+      const item = await workItemOf(t, from);
       t.check('conversation queued for the attention agent', !!item, item);
       if (!item) return;
       const conv = await t.must('attention', 'read_conversation', { thread_id: item.thread_id });
@@ -107,6 +117,73 @@ export const WHATSAPP: ScenarioDef[] = [
         `${API}/webhooks/whatsapp?hub.mode=subscribe&hub.verify_token=wrong-token-000000&hub.challenge=${challenge}`,
       );
       t.check('wrong verify token → 403', no.status === 403, no.status);
+    },
+  },
+  {
+    id: 'S-WA-04',
+    ref: 'WA-HANDOFF (T3 finding: the handoff link was held as free_text_contains_amounts)',
+    tier: 'T2',
+    title: 'WhatsApp: the web handoff link with the prescribed copy («vale 24 horas») reaches the customer',
+    expected:
+      'create_handoff_link ok; send_message (reply, customer thread, 24 h window) with the exact handoff copy → band auto, ' +
+      'status sent, delivered true (not pending_approval / free_text_contains_amounts, no board draft); Graph got exactly ' +
+      'that body for the number; a reply with a real amount is still held (delivered false, next_step says NOT delivered)',
+    run: async (t) => {
+      const from = waNumber();
+      const r = await inbound(t, from, 'Hola, quiero Google Workspace');
+      t.check('signed inbound → 200', r.status === 200, r.status);
+      const item = await workItemOf(t, from);
+      t.check('conversation queued for the attention agent', !!item, item);
+      if (!item) return;
+      const link = await t.must('attention', 'create_handoff_link', {
+        thread_id: item.thread_id,
+        reason: 'quote',
+      });
+      t.check(
+        'create_handoff_link returns a single-use web url',
+        /^https:\/\/[^\s/]+\/\?h=[A-Za-z0-9_-]{43}$/.test(String(link.url)),
+      );
+      const body = handoffCopy(String(link.url));
+      const sent = await t.must('attention', 'send_message', {
+        lead_id: item.lead_id,
+        thread_id: item.thread_id,
+        kind: 'reply',
+        body,
+      });
+      t.check(
+        'handoff copy sent by policy (auto band, sent, delivered)',
+        sent.band === 'auto' && sent.status === 'sent' && sent.delivered === true,
+        { band: sent.band, status: sent.status, reasons: sent.reasons, delivered: sent.delivered },
+      );
+      const graph = await t.ledger(
+        (e) => e.route === 'POST /:version/:phoneNumberId/messages' && e.keys.to === from,
+      );
+      t.check(
+        'Graph got the handoff copy, unchanged, for that number (contract ok)',
+        graph.length === 1 &&
+          graph[0]?.status === 200 &&
+          graph[0]?.reqOk === true &&
+          graph[0]?.body?.text?.body === body,
+        graph.map((g) => ({ status: g.status, issues: g.issues })),
+      );
+      const held = await t.must('attention', 'send_message', {
+        lead_id: item.lead_id,
+        thread_id: item.thread_id,
+        kind: 'reply',
+        body: 'El plan vale 139 al mes',
+      });
+      t.check(
+        'a real amount is still held and the tool says it was NOT delivered',
+        held.status === 'pending_approval' &&
+          held.delivered === false &&
+          (held.reasons as string[]).includes('free_text_contains_amounts') &&
+          String(held.next_step).startsWith('NOT delivered'),
+        { status: held.status, reasons: held.reasons, delivered: held.delivered },
+      );
+      const after = await t.ledger(
+        (e) => e.route === 'POST /:version/:phoneNumberId/messages' && e.keys.to === from,
+      );
+      t.check('the held reply never reached Graph', after.length === 1, after.length);
     },
   },
   {

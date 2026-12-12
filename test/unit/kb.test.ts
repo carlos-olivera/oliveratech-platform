@@ -35,6 +35,16 @@ describe('KB ingestion linter (hard rule: no prices in the KB)', () => {
     'USD 10 per licence',
     'Su saldo actual es 500',
     'comisión de 1.5 % por cobro',
+    // Keyword + number stays a price unless the number is a duration (regressions of the duration exemption).
+    'El plan vale 139',
+    'el precio es 50',
+    'cuesta Bs 100',
+    'vale Bs. 20',
+    'vale 24 bolivianos',
+    'El precio por 12 meses: 139',
+    'El plan vale 100. Horas de soporte incluidas',
+    'cuesta 30 hasta el lunes',
+    'tarifa 1.500 al año',
   ])('flags price-like content: %s', (text) => {
     expect(findPriceLikeContent(text).length).toBeGreaterThan(0);
   });
@@ -44,6 +54,13 @@ describe('KB ingestion linter (hard rule: no prices in the KB)', () => {
     'Los planes se contratan por 1 o 12 meses.',
     'El titular debe ser mayor de edad.',
     'Pregunta 3: ¿cómo pago? Con un QR desde tu banco.',
+    // A keyword followed by a duration is not a price (WhatsApp handoff copy held as free_text_contains_amounts).
+    'El enlace es personal, vale 24 horas y se usa una vez.',
+    'El enlace vale 24h.',
+    'La cotización vale 2 días.',
+    'El precio se mantiene 7 días.',
+    'El código vale 10 minutos.',
+    'The link is valid and costs nothing; the price holds 30 days.',
   ])('does not flag normal policy text: %s', (text) => {
     expect(findPriceLikeContent(text)).toEqual([]);
   });

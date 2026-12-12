@@ -14,6 +14,7 @@ import {
   type AgentIdentity,
   type AgentRole,
   type Order,
+  type OutboxStatus,
 } from '../domain/model.js';
 import { TRANSACTIONAL_TEMPLATES } from '../domain/send-policy.js';
 import {
@@ -152,6 +153,34 @@ const HUMAN_ONLY_ON_REQUEST =
   'customer chose a person); never because a tool returned an error, a validation problem or an unknown status. ' +
   'Never tell the customer that a case or escalation was opened unless this tool returned ok:true with its id ' +
   '(case_id / task_id).';
+
+/**
+ * send_message: `delivered` is true only when the channel took the message. A held/blocked/failed message is
+ * still a successful tool call, so say explicitly that the customer did not receive it.
+ */
+function sendNextStep(status: OutboxStatus): { next_step?: string } {
+  switch (status) {
+    case 'pending_approval':
+      return {
+        next_step:
+          'NOT delivered: held for a person to approve (see reasons). Do not assume the customer received it and do ' +
+          'not repeat it; tell the customer in one short line, without amounts or links, that a person will confirm shortly.',
+      };
+    case 'blocked':
+      return {
+        next_step:
+          'NOT delivered and never will be (see reasons). Do not assume the customer received it; rephrase within the ' +
+          'policy, or outside the WhatsApp 24 h window use a template.',
+      };
+    case 'failed':
+      return {
+        next_step:
+          'NOT delivered: the channel refused it (see failure). Do not assume the customer received it.',
+      };
+    default:
+      return {};
+  }
+}
 
 const ORDER_ID_RE = /^ord_[A-Za-z0-9-]{1,76}$/;
 const QUOTE_ID_RE = /^quo_[A-Za-z0-9-]{1,76}$/;
@@ -961,7 +990,10 @@ export const TOOLS: readonly ToolDefinition[] = [
     name: 'send_message',
     description:
       'Send an outbound message through the send policy. Result band: auto (sent), draft_for_approval (stored for the board) or ' +
-      'never (blocked). Transactional messages must use a template; their content is rendered by code.',
+      'never (blocked). Transactional messages must use a template; their content is rendered by code. ' +
+      'Only delivered: true means the customer received it. With delivered: false (status pending_approval, blocked or ' +
+      'failed) do not assume the customer saw it, do not repeat it and follow next_step: when held for approval, tell the ' +
+      'customer in one short line, without amounts or links, that a person will confirm shortly.',
     capabilities: ['message:send'],
     readOnly: false,
     input: z.strictObject({
@@ -973,8 +1005,8 @@ export const TOOLS: readonly ToolDefinition[] = [
       body: z.string().min(1).max(2000).optional(),
       declares_new_condition: z.boolean().optional(),
     }),
-    handler: async (i, c, s) =>
-      s.messaging.send({
+    handler: async (i, c, s) => {
+      const r = await s.messaging.send({
         leadId: i.lead_id,
         threadId: i.thread_id ?? null,
         kind: i.kind,
@@ -983,7 +1015,9 @@ export const TOOLS: readonly ToolDefinition[] = [
         body: i.body ?? null,
         declaresNewCondition: i.declares_new_condition ?? false,
         agentId: c.identity.agentId,
-      }),
+      });
+      return { ...r, delivered: r.status === 'sent', ...sendNextStep(r.status) };
+    },
   }),
 
   // ------------------------------------------------------------------ Channel conversations (WhatsApp)

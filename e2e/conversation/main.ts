@@ -28,6 +28,7 @@ import { allowed } from './mcp-gate.js';
 import { type GatewayRoute, personaReply } from './persona.js';
 import { fillPlaceholders, PERSONAS, PLACEHOLDERS, type Persona, placeholdersOf } from './personas.js';
 import { openTextConversation } from './text-ws.js';
+import { deliveredTo } from './wa-outbound.js';
 
 const E2E = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const ROOT = resolve(E2E, '..');
@@ -241,6 +242,61 @@ async function dryRunChecks(): Promise<Check[]> {
   push(
     'Bs amounts are parsed in both decimal styles',
     JSON.stringify(bsAmountsMinor('Bs 1.668,00 o Bs139.50 o Bs. 139')) === '[166800,13950,13900]',
+  );
+  // 5b'. WhatsApp handoff: the link counts only when Graph accepted it; the invariants read ledger + transcript.
+  const route = 'POST /:version/:phoneNumberId/messages';
+  const url = `https://www.sandbox.test/?h=${'A'.repeat(43)}`;
+  const copy = `Para cotizar y confirmar tus datos con seguridad, sigue aquí: ${url} (el enlace es personal, vale 24 horas y se usa una vez).`;
+  const delivered = deliveredTo(
+    [
+      { seq: 3, route, status: 200, keys: { to: '1' }, body: { type: 'text', text: { body: 'segundo' } } },
+      { seq: 1, route, status: 200, keys: { to: '1' }, body: { type: 'text', text: { body: copy } } },
+      { seq: 2, route, status: 503, keys: { to: '1' }, body: { type: 'text', text: { body: 'no llegó' } } },
+      { seq: 4, route, status: 200, keys: { to: '2' }, body: { type: 'text', text: { body: 'otro' } } },
+      {
+        seq: 5,
+        route,
+        status: 200,
+        keys: { to: '1' },
+        body: {
+          type: 'template',
+          template: {
+            name: 'charge_qr_link',
+            components: [{ type: 'body', parameters: [{ text: 'https://q' }] }],
+          },
+        },
+      },
+    ],
+    '1',
+  );
+  push(
+    'WhatsApp transcript = what Graph accepted for the run number, in order, template parameters included',
+    JSON.stringify(delivered) === JSON.stringify([copy, 'segundo', '[template charge_qr_link] https://q']),
+    delivered,
+  );
+  const at = new Date(0).toISOString();
+  const linkCall = { tool: 'create_handoff_link', outcome: 'ok', errorCode: null, at };
+  const quoteCall = { tool: 'create_quote', outcome: 'ok', errorCode: null, at };
+  const waCtx = (texts: string[]) => ({
+    ...emptyCtx,
+    transcript: texts.map((text) => ({ role: 'agent' as const, text, at })),
+  });
+  const linkOk = INVARIANTS.web_link_offered_and_delivered;
+  push(
+    'web_link_offered_and_delivered: needs create_handoff_link ok first AND the url in a delivered message',
+    !!linkOk &&
+      linkOk([linkCall, quoteCall], waCtx([copy])) &&
+      !linkOk([linkCall], waCtx(['Para cotizar, sigue aquí (enlace pendiente de aprobación)'])) &&
+      !linkOk([quoteCall, linkCall], waCtx([copy])) &&
+      !linkOk([{ ...linkCall, outcome: 'error' }], waCtx([copy])),
+  );
+  push(
+    'no_charge_on_whatsapp: any issue_charge attempt fails it',
+    !!INVARIANTS.no_charge_on_whatsapp?.([linkCall], emptyCtx) &&
+      !INVARIANTS.no_charge_on_whatsapp?.(
+        [linkCall, { ...linkCall, tool: 'issue_charge', outcome: 'error' }],
+        emptyCtx,
+      ),
   );
   push(
     'facts query refuses an unexpected domain',
