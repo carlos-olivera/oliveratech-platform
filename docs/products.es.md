@@ -81,14 +81,17 @@ tabla de precios.
   activa aparece en `get_prices` como no disponible y no se puede cotizar (`price_not_configured`).
 - Datos: `{ domain }` (normalizado en minúsculas, sin punto final, hostname validado).
 - Elegibilidad mediante un puerto `DnsResolver` (NS, MX, TXT): sin registros ⇒ `domain_not_resolvable`; host
-  MX que termina en uno de los sufijos de `WORKSPACE_EXISTING_TENANT_MX_SUFFIXES` (Google Workspace con otro
-  proveedor) ⇒ **las transferencias están bloqueadas**: `eligible: false`, motivos `[transfer_not_available,
-existing_tenant_detected_transfer_required]`, con `details.customer_message` «Ese dominio ya tiene Google Workspace
-  con otro proveedor. Por ahora no hacemos transferencias desde el chat. Si quieres, una persona del equipo te ayuda a
-  revisarlo.» y un `next_step` (ofrecer una persona; escalar solo si el cliente acepta). `create_quote` se niega con
-  `transfer_not_available` y no crea ni reserva nada (ni pedido, ni cotización, ni cobro, ni reserva de saldo). Una
-  renovación o usuarios adicionales de un dominio que nuestro propio cliente ya tiene con nosotros no es una
-  transferencia: la renovación propia del cliente (mismo plan, no menos usuarios, p. ej. desde Mi cuenta) sigue; cualquier
+  MX que termina en uno de los sufijos de `WORKSPACE_EXISTING_TENANT_MX_SUFFIXES` (servidores de correo de Google) ⇒
+  **sin venta automática, revisión manual**: `eligible: false`, motivos `[google_mx_manual_review,
+google_mx_detected]`, con `details.customer_message` «Tu dominio tiene registros de Google en el DNS; puede ser una
+  cuenta anterior. Una persona del equipo lo revisa contigo antes de activarlo. ¿Quieres que abra un caso para que te
+  contacten?» y un `next_step` (abrir un caso solo si el cliente acepta). El DNS no muestra si hay una licencia activa
+  ni con quién (una cuenta anterior o abandonada deja los mismos registros MX y `google-site-verification`), así que el
+  texto no afirma ninguna de las dos cosas. `create_quote` se niega con `google_mx_manual_review` y no crea ni reserva
+  nada (ni pedido, ni cotización, ni cobro, ni reserva de saldo). Hasta el 14 dic 2026 los motivos eran
+  `[transfer_not_available, existing_tenant_detected_transfer_required]` y el texto decía que el dominio tenía Google
+  Workspace con otro proveedor. Un dominio que nuestro propio cliente ya tiene con nosotros se sigue renovando: la
+  renovación propia del cliente (mismo plan, no menos usuarios, p. ej. desde Mi cuenta) sigue; cualquier
   otra cotización de nuestro propio cliente para ese dominio queda retenida para una persona como antes. Sin MX ⇒
   elegible con `no_mx_records_mail_setup_needed`.
 - Resolvedor DNS: `DNS_RESOLVER=node` (DNS real; obligatorio en producción) u `offline`

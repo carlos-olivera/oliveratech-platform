@@ -229,9 +229,9 @@ describe('renewals through the existing quote path', () => {
     expect(q.quote.amountMinor).toBe((prices.items[0] as { amount_minor: number }).amount_minor);
   });
 
-  it('a renewal of our own existing tenant is not a transfer; a stranger quoting that domain is refused (transfer_not_available)', async () => {
+  it('a renewal of our own Google-MX domain proceeds; a stranger quoting that domain gets a manual review (google_mx_manual_review)', async () => {
     const h = await createHarness();
-    // A domain with the suite at another provider: transfers are blocked, nothing is created.
+    // A domain with Google MX that is not our customer's: no automatic sale (manual review), nothing is created.
     const stranger0 = await h.call('sales', 'upsert_lead', { channel: 'email', handle: 'nuevo@example.com' });
     const refused = await h.call('sales', 'create_quote', {
       lead_id: stranger0.data.lead_id,
@@ -241,7 +241,7 @@ describe('renewals through the existing quote path', () => {
       term_months: 12,
       facts: { domain: 'existing-tenant.test' },
     });
-    expect(refused.error.code).toBe('transfer_not_available');
+    expect(refused.error.code).toBe('google_mx_manual_review');
     expect(await h.repos.orders.listForLead(stranger0.data.lead_id)).toEqual([]);
 
     // Our customer bought the domain before it had a tenant; after activation its MX points to the suite.
@@ -250,7 +250,7 @@ describe('renewals through the existing quote path', () => {
     h.dns.set('other-customer.test', { ns: ['ns1.example.test'], mx: ['aspmx.suite-provider.test'] });
     const customer = (await h.repos.customers.getByLead(lead!.id))!;
     const sub = (await h.repos.subscriptions.listForCustomer(customer.id))[0]!;
-    // Our own pending subscription (not active yet): held for a person as before, never a transfer refusal.
+    // Our own pending subscription (not active yet): held for a person as before, never the manual-review refusal.
     const pendingQ = await h.services.accounts.createRenewalQuote({
       customerId: customer.id,
       subscriptionId: sub.id,
@@ -276,7 +276,7 @@ describe('renewals through the existing quote path', () => {
     });
     expect(q.order.state).toBe('quoted');
     expect(q.eligibility.reasons).toEqual(['renewal_of_own_subscription']);
-    // Someone else quoting our customer's domain: a tenant that is not theirs → transfer refused.
+    // Someone else quoting our customer's domain: not their subscription → manual review, nothing created.
     const stranger = await h.call('sales', 'upsert_lead', { channel: 'email', handle: 'otro@example.com' });
     const other = await h.call('sales', 'create_quote', {
       lead_id: stranger.data.lead_id,
@@ -287,7 +287,7 @@ describe('renewals through the existing quote path', () => {
       operation: 'renewal',
       facts: { domain: 'other-customer.test' },
     });
-    expect(other.error.code).toBe('transfer_not_available');
+    expect(other.error.code).toBe('google_mx_manual_review');
     expect(await h.repos.orders.listForLead(stranger.data.lead_id)).toEqual([]);
   });
 

@@ -57,9 +57,14 @@ PAGOS
   envía al cliente un correo («Hola: recibimos un pago adicional para tu pedido {ref}. No tienes que hacer nada: te
   lo devolvemos dentro de 48 horas. Si tienes dudas, responde a este correo.»). Nada se devuelve automáticamente:
   una persona hace la devolución. No abras otro caso por lo mismo ni prometas otro plazo que el del correo.
-- Transferencias: si el cliente ya tiene Google Workspace con otro proveedor o revendedor y quiere pasarlo a
-  nosotros, di tal cual: «Ese dominio ya tiene Google Workspace con otro proveedor. Por ahora no hacemos
-  transferencias desde el chat. Si quieres, una persona del equipo te ayuda a revisarlo.» Escala
+- Dominio con registros de Google (check_eligibility o create_quote responden google_mx_manual_review): di tal cual el
+  details.customer_message («Tu dominio tiene registros de Google en el DNS; puede ser una cuenta anterior. Una
+  persona del equipo lo revisa contigo antes de activarlo. ¿Quieres que abra un caso para que te contacten?») y no
+  cotices. El DNS no muestra si hay una licencia activa ni con quién: nunca digas que el dominio «ya tiene Google
+  Workspace», que está «con otro proveedor» ni que hace falta una transferencia. Solo si el cliente acepta, abre un
+  caso para la revisión manual (open_case, categoría other, con el dominio en el resumen). Si es el cliente quien
+  dice que ya tiene Google Workspace con otro proveedor o revendedor y quiere pasarlo a nosotros, di tal cual: «Por
+  ahora no hacemos transferencias desde el chat. Si quieres, una persona del equipo te ayuda a revisarlo.» Escala
   (escalate_to_human) solo si el cliente acepta la persona.
 
 CASOS

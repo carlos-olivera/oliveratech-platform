@@ -103,15 +103,21 @@ class WorkspaceProvisioner implements Provisioner {
   }
 }
 
-/** Eligibility reason: the domain has a suite tenant elsewhere and transfers are not offered (yet). */
-export const TRANSFER_NOT_AVAILABLE_REASON = 'transfer_not_available';
+/**
+ * Eligibility reasons of a domain whose MX points to Google (WORKSPACE_EXISTING_TENANT_MX_SUFFIXES): no automatic quote
+ * or charge, a person reviews it with the customer. DNS cannot tell whether a licence is active or who sells it (an
+ * old or abandoned account leaves the same records), so the reason names only what was seen. Replaced
+ * `transfer_not_available` + `existing_tenant_detected_transfer_required` (14 Dec 2026).
+ */
+export const GOOGLE_MX_MANUAL_REVIEW_REASON = 'google_mx_manual_review';
+export const GOOGLE_MX_DETECTED_REASON = 'google_mx_detected';
 
 export interface WorkspacePluginOptions {
   dns: DnsResolver;
   wholesaler: WorkspaceWholesaler;
   /**
-   * MX host suffixes that indicate the domain already has a tenant with the same suite; such
-   * domains need a transfer flow handled by humans.
+   * MX host suffixes of the suite's mail servers (e.g. google.com). A domain whose MX matches is not quoted
+   * automatically: a person reviews it (DNS does not show whether a licence is active, nor with whom).
    */
   existingTenantMxSuffixes?: string[];
   /** WORKSPACE_MONTHLY_ENABLED: adds the 1-month term (default false = 12 months only). */
@@ -224,13 +230,10 @@ export function createWorkspacePlugin(opts: WorkspacePluginOptions): ProductType
       // DNS label boundary: "mx.suite.test" matches suffix "suite.test", "mx.notsuite.test" does not.
       const matchesSuffix = (m: string, s: string) => m === s || m.endsWith(`.${s}`);
       if (existingSuffixes.some((s) => mxLower.some((m) => matchesSuffix(m, s)))) {
-        // The domain already has a suite tenant. Transfers from another provider are BLOCKED until a transfer flow
-        // exists (owner decision, 11 Dec 2026): not eligible — no quote, no charge. A renewal / added seats of our
-        // OWN customer's domain (whose tenant is ours) is decided by QuoteService, not here.
-        return {
-          eligible: false,
-          reasons: [TRANSFER_NOT_AVAILABLE_REASON, 'existing_tenant_detected_transfer_required'],
-        };
+        // Google mail records in the DNS: maybe an active account (ours or someone else's), maybe an old one. Not
+        // eligible for an automatic sale — no quote, no charge; a person reviews it with the customer (owner
+        // decision, 14 Dec 2026). A renewal / added seats of our OWN customer's domain is decided by QuoteService.
+        return { eligible: false, reasons: [GOOGLE_MX_MANUAL_REVIEW_REASON, GOOGLE_MX_DETECTED_REASON] };
       }
       if (mx.length === 0) reasons.push('no_mx_records_mail_setup_needed');
       return { eligible: true, reasons };

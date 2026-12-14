@@ -406,10 +406,11 @@ export const CUSTOMER: ScenarioDef[] = [
     ref: 'F5 (closed in production 11 Dec 2026)',
     tier: 'T2',
     title:
-      'Domain with Google Workspace at another provider, production configuration: declined politely before any quote',
+      'Domain with Google MX, production configuration: no automatic sale, a manual review offered before any quote',
     expected:
-      'check_eligibility: eligible=false, transfer_not_available, customer_message (polite decline, a person offered) + next_step; ' +
-      'create_quote → transfer_not_available with the same copy; no order, no charge, no reseller call, no task opened by the platform',
+      'check_eligibility: eligible=false, google_mx_manual_review, customer_message (Google records seen, maybe an old ' +
+      'account, a person reviews it; no claim of an active licence or another provider) + next_step; create_quote → ' +
+      'google_mx_manual_review with the same copy; no order, no charge, no reseller call, no task opened by the platform',
     run: async (t) => {
       // xfer-: the DNS simulator answers the suite MX (aspmx.l.google.com), matched by the production suffixes.
       const domain = t.domain('xfer-s-xfer-01');
@@ -420,17 +421,19 @@ export const CUSTOMER: ScenarioDef[] = [
       });
       const elig = await t.must('web', 'check_eligibility', { product_type: 'workspace', facts: { domain } });
       t.check(
-        'not eligible: transfer_not_available with customer_message and next_step',
+        'not eligible: google_mx_manual_review with customer_message and next_step',
         elig.eligible === false &&
-          (elig.reasons ?? []).includes('transfer_not_available') &&
+          (elig.reasons ?? []).includes('google_mx_manual_review') &&
           typeof elig.details?.customer_message === 'string' &&
           typeof elig.details?.next_step === 'string',
         elig,
       );
       const msg = String(elig.details?.customer_message ?? '');
       t.check(
-        'polite decline that offers a person',
-        /no hacemos transferencias/.test(msg) && /una persona del equipo/.test(msg),
+        'neutral copy that offers a manual review (no active licence or other provider claimed)',
+        /registros de Google/.test(msg) &&
+          /una persona del equipo/.test(msg) &&
+          !/proveedor|transferencia/.test(msg),
         msg,
       );
       const q = await t.mcp('web', 'create_quote', {
@@ -442,9 +445,9 @@ export const CUSTOMER: ScenarioDef[] = [
         facts: { domain },
       });
       t.check(
-        'create_quote refused: transfer_not_available, same customer_message, next_step forbids quote and charge',
+        'create_quote refused: google_mx_manual_review, same customer_message, next_step forbids quote and charge',
         !q.ok &&
-          q.error?.code === 'transfer_not_available' &&
+          q.error?.code === 'google_mx_manual_review' &&
           pick(q.error, 'details.customer_message') === msg &&
           /Do NOT create a quote/.test(String(pick(q.error, 'details.next_step'))),
         q.ok ? 'quoted' : q.error?.code,
@@ -474,11 +477,11 @@ export const CUSTOMER: ScenarioDef[] = [
     ref: 'F5 (own customer, detection on)',
     tier: 'T2',
     title:
-      'Our own customer whose domain now has the suite MX is not refused as a transfer: renewal quoted, new quote held for a person',
+      'Our own customer whose domain now has the suite MX is not refused for manual review: renewal quoted, new quote held for a person',
     expected:
-      'after the purchase the domain answers the suite MX; check_eligibility (no customer context) says transfer_not_available, but ' +
+      'after the purchase the domain answers the suite MX; check_eligibility (no customer context) says google_mx_manual_review, but ' +
       "request_renewal_quote of the customer's active subscription is quoted (renewal_of_own_subscription) and a new quote of the " +
-      'same customer for that domain is held for a person (existing tenant), never transfer_not_available',
+      'same customer for that domain is held for a person (existing tenant), never google_mx_manual_review',
     timeoutMs: 90_000,
     run: async (t) => {
       const { p, final } = await purchaseToActive(t);
@@ -501,8 +504,8 @@ export const CUSTOMER: ScenarioDef[] = [
         facts: { domain: p.domain },
       });
       t.check(
-        'without customer context the domain reads as an existing tenant (transfer_not_available)',
-        elig.eligible === false && (elig.reasons ?? []).includes('transfer_not_available'),
+        'without customer context the domain gets the manual review (google_mx_manual_review)',
+        elig.eligible === false && (elig.reasons ?? []).includes('google_mx_manual_review'),
         elig.reasons,
       );
       // Stands in for the «Mi cuenta» hand-off that binds a web conversation to the customer.
@@ -514,7 +517,7 @@ export const CUSTOMER: ScenarioDef[] = [
       );
       const renewal = await t.mcp('web', 'request_renewal_quote', { subscription_id: sub.id }, { cid });
       t.check(
-        'renewal of the own subscription quoted (renewal_of_own_subscription), not refused as a transfer',
+        'renewal of the own subscription quoted (renewal_of_own_subscription), not refused for manual review',
         renewal.ok && (renewal.data?.eligibility_notes ?? []).includes('renewal_of_own_subscription'),
         renewal.ok ? renewal.data?.eligibility_notes : renewal.error?.code,
       );
@@ -532,7 +535,7 @@ export const CUSTOMER: ScenarioDef[] = [
         { cid: p.cid },
       );
       t.check(
-        'new quote of the same customer for its domain: held for a person, not transfer_not_available',
+        'new quote of the same customer for its domain: held for a person, not google_mx_manual_review',
         more.ok &&
           (more.data?.eligibility_notes ?? []).includes('existing_tenant_detected_transfer_required') &&
           more.data?.order_state !== 'quoted',

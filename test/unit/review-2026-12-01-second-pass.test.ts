@@ -214,7 +214,7 @@ describe('LOW findings (second pass)', () => {
     });
     expect(await plugin.checkEligibility({ domain: 'b.test' })).toMatchObject({
       eligible: false,
-      reasons: ['transfer_not_available', 'existing_tenant_detected_transfer_required'],
+      reasons: ['google_mx_manual_review', 'google_mx_detected'],
     });
   });
 });

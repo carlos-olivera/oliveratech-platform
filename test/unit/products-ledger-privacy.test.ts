@@ -90,17 +90,19 @@ describe('multi-product', () => {
       product_type: 'workspace',
       facts: { domain: 'existing-tenant.test' },
     });
-    // Transfers from another provider are blocked (owner decision, 11 Dec 2026): not eligible, detection kept.
+    // Google MX (owner decision, 14 Dec 2026): not eligible for an automatic sale, manual review; the copy claims no
+    // active licence and no other provider (the DNS cannot tell).
     expect(t.data).toMatchObject({
       eligible: false,
-      reasons: ['transfer_not_available', 'existing_tenant_detected_transfer_required'],
+      reasons: ['google_mx_manual_review', 'google_mx_detected'],
       details: {
         customer_message:
-          'Ese dominio ya tiene Google Workspace con otro proveedor. Por ahora no hacemos transferencias desde el chat. Si quieres, una persona del equipo te ayuda a revisarlo.',
+          'Tu dominio tiene registros de Google en el DNS; puede ser una cuenta anterior. Una persona del equipo lo revisa contigo antes de activarlo. ¿Quieres que abra un caso para que te contacten?',
       },
     });
     expect(t.data.requiresHuman).toBeUndefined();
     expect(t.data.details.next_step).toMatch(/Do NOT create a quote/);
+    expect(t.data.details.customer_message).not.toMatch(/proveedor|transferencia|licencia activa/);
     expect(
       (
         await h.call('sales', 'check_eligibility', {

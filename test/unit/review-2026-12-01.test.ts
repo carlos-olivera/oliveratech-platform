@@ -601,7 +601,7 @@ describe('LOW findings', () => {
     ).toHaveLength(2);
   });
 
-  it('L2: MX suffix matches on DNS label boundaries; existing tenant elsewhere → transfer refused, nothing created', async () => {
+  it('L2: MX suffix matches on DNS label boundaries; Google MX → manual review, nothing created', async () => {
     const plugin = createWorkspacePlugin({
       dns: new StaticDnsResolver({
         'a.test': { ns: ['ns'], mx: ['mx.notsuite-provider.test'] },
@@ -613,7 +613,7 @@ describe('LOW findings', () => {
     expect((await plugin.checkEligibility({ domain: 'a.test' })).requiresHuman).toBeFalsy();
     expect(await plugin.checkEligibility({ domain: 'b.test' })).toMatchObject({
       eligible: false,
-      reasons: ['transfer_not_available', 'existing_tenant_detected_transfer_required'],
+      reasons: ['google_mx_manual_review', 'google_mx_detected'],
     });
 
     const h = await createHarness();
@@ -627,16 +627,13 @@ describe('LOW findings', () => {
       term_months: 12,
       facts: { domain: 'existing-tenant.test' },
     });
-    // Transfers are blocked (owner decision, 11 Dec 2026): refused, nothing created, nothing reserved.
+    // Google MX (owner decision, 14 Dec 2026): no automatic sale, nothing created, nothing reserved.
     expect(q.ok).toBe(false);
-    expect(q.error.code).toBe('transfer_not_available');
+    expect(q.error.code).toBe('google_mx_manual_review');
     expect(q.error.details.customer_message).toBe(
-      'Ese dominio ya tiene Google Workspace con otro proveedor. Por ahora no hacemos transferencias desde el chat. Si quieres, una persona del equipo te ayuda a revisarlo.',
+      'Tu dominio tiene registros de Google en el DNS; puede ser una cuenta anterior. Una persona del equipo lo revisa contigo antes de activarlo. ¿Quieres que abra un caso para que te contacten?',
     );
-    expect(q.error.details.reasons).toEqual([
-      'transfer_not_available',
-      'existing_tenant_detected_transfer_required',
-    ]);
+    expect(q.error.details.reasons).toEqual(['google_mx_manual_review', 'google_mx_detected']);
     expect(await h.repos.orders.listForLead(lead.data.lead_id)).toEqual([]);
     expect(await h.repos.boardTasks.listOpen()).toEqual([]);
   });

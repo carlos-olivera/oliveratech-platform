@@ -75,14 +75,18 @@ Never let a plugin accept amounts: quantities and SKUs come from the agent, mone
   entry in the active table is listed by `get_prices` as unavailable and cannot be quoted (`price_not_configured`).
 - Facts: `{ domain }` (normalized lowercase, no trailing dot, validated hostname).
 - Eligibility via a `DnsResolver` port (NS, MX, TXT): no records ⇒ `domain_not_resolvable`; MX host
-  ending with one of `WORKSPACE_EXISTING_TENANT_MX_SUFFIXES` (Google Workspace with another provider) ⇒ **transfers
-  are blocked**: `eligible: false`, reasons `[transfer_not_available, existing_tenant_detected_transfer_required]`,
-  with `details.customer_message` «Ese dominio ya tiene Google Workspace con otro proveedor. Por ahora no hacemos
-  transferencias desde el chat. Si quieres, una persona del equipo te ayuda a revisarlo.» and a `next_step` (offer a
-  person; escalate only if the customer accepts). `create_quote` refuses with `transfer_not_available` and creates
-  or reserves nothing (no order, quote, charge or balance reservation). A renewal or added seats of a domain our own
-  customer already holds with us is not a transfer: the customer's own renewal (same plan, not fewer seats, e.g. from
-  Mi cuenta) proceeds; any other quote of our own customer for that domain is held for a person as before. No MX ⇒
+  ending with one of `WORKSPACE_EXISTING_TENANT_MX_SUFFIXES` (Google mail servers) ⇒ **no automatic sale, manual
+  review**: `eligible: false`, reasons `[google_mx_manual_review, google_mx_detected]`, with
+  `details.customer_message` «Tu dominio tiene registros de Google en el DNS; puede ser una cuenta anterior. Una persona
+  del equipo lo revisa contigo antes de activarlo. ¿Quieres que abra un caso para que te contacten?» and a `next_step`
+  (open a case only if the customer accepts). The DNS cannot tell whether a licence is active or who sells it (an old
+  or abandoned account leaves the same MX and `google-site-verification` records), so the copy claims neither.
+  `create_quote` refuses with `google_mx_manual_review` and creates or reserves nothing (no order, quote, charge or
+  balance reservation). Until 14 Dec 2026 the reasons were `[transfer_not_available,
+existing_tenant_detected_transfer_required]` and the copy said the domain had Google Workspace with another provider.
+  A domain our own customer already holds with us still renews: the customer's own renewal (same plan, not fewer
+  seats, e.g. from Mi cuenta) proceeds; any other quote of our own customer for that domain is held for a person as
+  before. No MX ⇒
   eligible with `no_mx_records_mail_setup_needed`.
 - DNS resolver: `DNS_RESOLVER=node` (real DNS; required in production) or `offline`
   (`OfflineDevDnsResolver`: only reserved `.test` / `.example` domains exist, for local development).

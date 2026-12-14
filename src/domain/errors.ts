@@ -41,8 +41,11 @@ export type DomainErrorCode =
   | 'datos_contacto_invalidos'
   /** get_order_status in a customer conversation with something that is not an order of ours (ask the domain). */
   | 'order_not_found'
-  /** A domain with the suite at another provider: transfers are not offered (yet); nothing was created. */
-  | 'transfer_not_available'
+  /**
+   * A domain whose MX points to Google (not our customer's): no automatic sale, a person reviews it; nothing was
+   * created. Replaced `transfer_not_available` (14 Dec 2026): the DNS does not show an active licence or provider.
+   */
+  | 'google_mx_manual_review'
   /** New Workspace order (admin setup on): admin names or a contact e-mail outside the domain missing (no QR). */
   | 'workspace_admin_data_missing'
   /**

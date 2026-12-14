@@ -4,23 +4,30 @@ import { formatMoney } from '../domain/money.js';
 import { computePrice, defaultTermMonths } from '../domain/pricing/price-table.js';
 import { analyticsOf, type AppContext, createBoardTask } from './context.js';
 
-/** Workspace plugin reason for a domain that already has a suite tenant. */
+/**
+ * Hold reason of a quote of OUR customer for a domain whose MX points to Google (its tenant may be ours: a person
+ * checks). Unchanged value; the plugin itself reports GOOGLE_MX_MANUAL_REVIEW_REASON + GOOGLE_MX_DETECTED_REASON.
+ */
 export const EXISTING_TENANT_REASON = 'existing_tenant_detected_transfer_required';
-/** Workspace plugin reason: that tenant is with another provider and transfers are not offered (yet). */
-export const TRANSFER_NOT_AVAILABLE_REASON = 'transfer_not_available';
+/** Workspace plugin reasons: Google mail records in the DNS, no automatic sale, a person reviews it. */
+export const GOOGLE_MX_MANUAL_REVIEW_REASON = 'google_mx_manual_review';
+export const GOOGLE_MX_DETECTED_REASON = 'google_mx_detected';
 
 /**
- * A domain with Google Workspace at another provider/reseller: transfers are blocked until a transfer flow exists
- * (owner decision, 11 Dec 2026). Said word for word by the agent; a person only if the customer accepts.
+ * A domain whose MX points to Google: no automatic quote or charge, a person reviews it with the customer (owner
+ * decision, 14 Dec 2026). The DNS cannot tell whether a licence is active or who sells it (an old account leaves the
+ * same records), so the copy claims neither. Said word for word by the agent; a case only if the customer accepts.
  */
-export const TRANSFER_NOT_AVAILABLE_DETAILS = {
+export const GOOGLE_MX_MANUAL_REVIEW_DETAILS = {
   customer_message:
-    'Ese dominio ya tiene Google Workspace con otro proveedor. Por ahora no hacemos transferencias desde el chat. ' +
-    'Si quieres, una persona del equipo te ayuda a revisarlo.',
+    'Tu dominio tiene registros de Google en el DNS; puede ser una cuenta anterior. Una persona del equipo lo ' +
+    'revisa contigo antes de activarlo. ¿Quieres que abra un caso para que te contacten?',
   next_step:
     'Say customer_message word for word. Do NOT create a quote and do NOT issue a charge for this domain (create_quote ' +
-    'refuses it). Offer a person; only if the customer accepts, use escalate_to_human (or open_case) — never on your ' +
-    'own. If the customer wants another domain without Google Workspace, check_eligibility for that one.',
+    'refuses it). Never say or suggest that the domain has an active licence, an account with another provider or ' +
+    'that a transfer is needed: the DNS does not show that. Only if the customer accepts, open a case for a manual ' +
+    'review (open_case, category other, with the domain in the summary; a role without open_case uses ' +
+    'escalate_to_human) — never on your own. If the customer wants another domain, check_eligibility for that one.',
 } as const;
 import { loadOrder, transitionOrder } from './orders.js';
 import type { RcBalanceService, RcQuoteDecision } from './rc-balance-service.js';
@@ -88,8 +95,8 @@ export class QuoteService {
   async checkEligibility(productType: string, facts: Record<string, unknown>) {
     const { plugin, facts: f } = this.parseFacts(productType, facts);
     const r = await plugin.checkEligibility(f);
-    return r.reasons.includes(TRANSFER_NOT_AVAILABLE_REASON)
-      ? { ...r, details: { ...TRANSFER_NOT_AVAILABLE_DETAILS } }
+    return r.reasons.includes(GOOGLE_MX_MANUAL_REVIEW_REASON)
+      ? { ...r, details: { ...GOOGLE_MX_MANUAL_REVIEW_DETAILS } }
       : r;
   }
 
@@ -174,14 +181,16 @@ export class QuoteService {
 
     // 1. Eligibility is checked by code BEFORE any quote exists.
     let eligibility = await plugin.checkEligibility(facts);
-    const tenantOnly =
-      eligibility.reasons.includes(EXISTING_TENANT_REASON) &&
-      eligibility.reasons.every((r) => r === EXISTING_TENANT_REASON || r === TRANSFER_NOT_AVAILABLE_REASON);
-    if (tenantOnly) {
-      // The "existing tenant" may be OURS: a renewal of the customer's own active subscription (same domain, same
-      // plan, not fewer seats) is not a transfer (other holds, caps and policies apply); any other quote of our
-      // own customer for a domain it holds with us (pending subscription, fewer seats, another plan …) is held
-      // for a person as before. Only a tenant at another provider is a transfer, refused below.
+    const googleMxOnly =
+      eligibility.reasons.includes(GOOGLE_MX_MANUAL_REVIEW_REASON) &&
+      eligibility.reasons.every(
+        (r) => r === GOOGLE_MX_MANUAL_REVIEW_REASON || r === GOOGLE_MX_DETECTED_REASON,
+      );
+    if (googleMxOnly) {
+      // The Google account may be OURS: a renewal of the customer's own active subscription (same domain, same
+      // plan, not fewer seats) proceeds (other holds, caps and policies apply); any other quote of our own
+      // customer for a domain it holds with us (pending subscription, fewer seats, another plan …) is held for a
+      // person as before. Anyone else's domain with Google MX is refused below for a manual review.
       if (
         input.operation === 'renewal' &&
         input.renewalOf &&
@@ -191,12 +200,13 @@ export class QuoteService {
       else if (await this.holdsDomainWithUs(lead.id, plugin.type, facts))
         eligibility = { eligible: true, reasons: [EXISTING_TENANT_REASON], requiresHuman: true };
     }
-    if (eligibility.reasons.includes(TRANSFER_NOT_AVAILABLE_REASON) && !eligibility.eligible) {
+    if (eligibility.reasons.includes(GOOGLE_MX_MANUAL_REVIEW_REASON) && !eligibility.eligible) {
       // Nothing is created: no order, no quote, no charge, no balance reservation.
-      throw new DomainError('transfer_not_available', 'Transfers from another provider are not available', {
-        reasons: eligibility.reasons,
-        ...TRANSFER_NOT_AVAILABLE_DETAILS,
-      });
+      throw new DomainError(
+        'google_mx_manual_review',
+        'The domain has Google mail records: no automatic sale, a person reviews it',
+        { reasons: eligibility.reasons, ...GOOGLE_MX_MANUAL_REVIEW_DETAILS },
+      );
     }
     if (!eligibility.eligible) {
       throw new DomainError('not_eligible', 'Customer/product is not eligible', {

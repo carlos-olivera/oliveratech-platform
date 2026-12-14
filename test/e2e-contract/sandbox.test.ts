@@ -103,7 +103,7 @@ describe('DNS simulator conventions', () => {
     expect(mxOf('xfer-a.ejemplo-e2e.test')).toEqual([EXISTING_TENANT_MX]);
     const xfer = await plugin.checkEligibility({ domain: 'xfer-a.ejemplo-e2e.test' } as never);
     expect(xfer.eligible).toBe(false);
-    expect(xfer.reasons).toContain('transfer_not_available');
+    expect(xfer.reasons).toContain('google_mx_manual_review');
     expect((await plugin.checkEligibility({ domain: 'own-a.ejemplo-e2e.test' } as never)).eligible).toBe(
       true,
     );

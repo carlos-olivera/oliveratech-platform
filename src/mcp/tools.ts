@@ -437,9 +437,10 @@ export const TOOLS: readonly ToolDefinition[] = [
     name: 'check_eligibility',
     description:
       'Check, by code, whether a product can be sold for the customer-provided facts (e.g. domain). When the result ' +
-      'carries details (e.g. reason transfer_not_available: the domain already has Google Workspace with another ' +
-      'provider — transfers are not done from the chat), say details.customer_message word for word and follow ' +
-      'details.next_step: do not quote or charge; offer a person and escalate only if the customer accepts.',
+      'carries details (e.g. reason google_mx_manual_review: the domain has Google mail records in its DNS — maybe an ' +
+      'old account, the DNS does not show an active licence or its provider — so a person reviews it before any ' +
+      'sale), say details.customer_message word for word and follow details.next_step: do not quote or charge; ' +
+      'offer a case and open it only if the customer accepts.',
     capabilities: ['eligibility:check'],
     readOnly: true,
     input: z.strictObject({ product_type: productType, facts }),

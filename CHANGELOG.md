@@ -49,6 +49,23 @@ while the customer cannot sign in to "Mi cuenta".
   `contact-verifications-postgres.test.ts`; the test harness verifies the e-mails it uses (enforcement unchanged).
   The e2e runner verifies the e-mail before each quote.
 
+### Changed: a domain with Google MX gets a manual review, not "Google Workspace with another provider"
+
+- The DNS cannot tell whether a Google licence is active or who sells it (an old account leaves the same MX and
+  `google-site-verification` records). The workspace eligibility reasons `[transfer_not_available,
+existing_tenant_detected_transfer_required]` become `[google_mx_manual_review, google_mx_detected]`, and
+  `create_quote` refuses with the error code `google_mx_manual_review` (was `transfer_not_available`). Still no
+  automatic quote or charge; nothing is created.
+- New customer copy (`GOOGLE_MX_MANUAL_REVIEW_DETAILS`): «Tu dominio tiene registros de Google en el DNS; puede ser una
+  cuenta anterior. Una persona del equipo lo revisa contigo antes de activarlo. ¿Quieres que abra un caso para que te
+  contacten?» — the agent opens a case (or escalates) only if the customer accepts; it never claims an active licence,
+  another provider or a transfer.
+- Unchanged: our own customer's renewal of a domain it holds with us proceeds (`renewal_of_own_subscription`); other
+  quotes of our own customer for that domain are held for a person (`existing_tenant_detected_transfer_required`).
+- Agent prompts, products, customer-accounts and e2e docs, KB Workspace terms, e2e scenarios S-XFER-01/02 and tests.
+  Consumers matching the old code `transfer_not_available` (e.g. the agents repo) must switch to
+  `google_mx_manual_review`.
+
 ### Added: payment feedback and resume for the website chat widget
 
 - `GET /public/web-agent/payment-status?cid=<ElevenLabs conversation id>`: the widget polls it to learn that the QR
