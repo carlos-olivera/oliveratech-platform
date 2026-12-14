@@ -15,6 +15,7 @@ import {
   payQuote,
   TEST_RC_COSTS,
   TEST_RC_PLANS,
+  verifyLeadContact,
 } from '../helpers/harness.js';
 
 /**
@@ -84,6 +85,7 @@ describe.skipIf(!DATABASE_URL)('workspace admin setup on Postgres (integration)'
       channel: 'email',
       handle: `cliente+${run}-${++seq}@example.com`,
     });
+    await verifyLeadContact(h, lead.data.lead_id, 'sales');
     const q = await h.call('sales', 'create_quote', {
       lead_id: lead.data.lead_id,
       product_type: 'workspace',

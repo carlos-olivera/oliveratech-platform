@@ -1,9 +1,9 @@
 import type { Json, Role, TestCtx } from './context.js';
 
 /**
- * Purchase steps as the agents perform them over MCP (approved order: eligibility → quote → conditions →
- * admin e-mail + admin name → invoice → contact (set_contact_details) → QR). Each helper is a precondition: it
- * throws when a step fails, so scenarios assert only what they are about.
+ * Purchase steps as the agents perform them over MCP (approved order: eligibility → e-mail verified by a one-time
+ * code → quote → conditions → admin e-mail + admin name → invoice → contact (set_contact_details) → QR). Each helper
+ * is a precondition: it throws when a step fails, so scenarios assert only what they are about.
  */
 export interface Purchase {
   role: Role;
@@ -44,6 +44,33 @@ export interface PurchaseOptions {
   leadId?: string;
 }
 
+/**
+ * Contact verification (owner rule, 14 Dec 2026): send_contact_code, the 6 digits read from the e-mail the platform
+ * sent (simulator ledger), verify_contact_code in the same conversation. An address already verified there sends
+ * nothing.
+ */
+export async function verifyEmail(t: TestCtx, role: Role, cid: string, leadId: string, email: string) {
+  const sent = await t.must(role, 'send_contact_code', { lead_id: leadId, channel: 'email', email }, { cid });
+  if (sent.status === 'already_verified') return;
+  const mail = await t.waitFor(
+    'contact verification e-mail',
+    async () => {
+      const l = await t.ledger(
+        (e) =>
+          e.route === 'POST /emails' &&
+          e.keys.tag === 'contact_verification' &&
+          // The platform sends to the normalized (lowercase) address.
+          e.keys.to?.toLowerCase() === email.trim().toLowerCase(),
+      );
+      return l.length ? l : null;
+    },
+    8000,
+  );
+  const code = /código es (\d{6})\./.exec(JSON.stringify(mail?.at(-1)?.body ?? ''))?.[1];
+  if (!code) throw new Error('no contact verification code e-mailed');
+  await t.must(role, 'verify_contact_code', { lead_id: leadId, code }, { cid });
+}
+
 export async function startPurchase(t: TestCtx, o: PurchaseOptions = {}): Promise<Purchase> {
   const role = o.role ?? 'web';
   const cid = o.cid ?? t.conversationId();
@@ -70,6 +97,9 @@ export async function startPurchase(t: TestCtx, o: PurchaseOptions = {}): Promis
     { cid },
   );
   if (elig.eligible !== true) throw new Error(`domain not eligible: ${JSON.stringify(elig.reasons)}`);
+  // No quote before an e-mail is verified in this conversation (the contact e-mail, or another one the customer
+  // proves when the scenario records no contact e-mail).
+  await verifyEmail(t, role, cid, leadId, contactEmail ?? t.email('verificado'));
   const q = await t.must(
     role,
     'create_quote',
@@ -152,6 +182,8 @@ export async function setBilling(t: TestCtx, p: Purchase, kind: 'ci' | 'sin_fact
  */
 export async function setContact(t: TestCtx, p: Purchase, email: string | null = p.contactEmail) {
   if (!email && !p.waNumber) return null;
+  // Every e-mail is verified by a one-time code in the conversation before it is recorded.
+  if (email) await verifyEmail(t, p.role, p.cid, p.leadId, email);
   return t.must(
     p.role,
     'set_contact_details',

@@ -379,8 +379,10 @@ export class MessagingService {
   }
 
   /**
-   * Where an invoice e-mail goes: the billing identity's invoice e-mail, else the customer's verified
-   * billing contact, else its verified admin contact, else the lead's own e-mail handle.
+   * Where an invoice e-mail goes: the billing identity's invoice e-mail (verified when recorded), else the order's
+   * verified contact e-mail (the address proven by a code before the QR), else the customer's verified billing
+   * contact, else its verified admin contact, else the lead's own e-mail handle (orders before 14 Dec 2026 only:
+   * newer orders always have a verified contact e-mail).
    */
   async invoiceRecipient(orderId: string): Promise<string | null> {
     const { repos } = this.ctx;
@@ -388,6 +390,8 @@ export class MessagingService {
     if (b?.invoiceEmail) return b.invoiceEmail;
     const order = await repos.orders.get(orderId);
     if (!order) return null;
+    const contact = await repos.orderContacts.get(orderId);
+    if (contact?.email && contact.emailVerifiedAt) return contact.email;
     const customer = await repos.customers.getByLead(order.leadId);
     if (customer && !customer.erasedAt) {
       const emails = (await repos.contacts.listForCustomer(customer.id)).filter(

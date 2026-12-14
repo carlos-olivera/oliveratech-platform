@@ -13,6 +13,7 @@ import {
   quoteAndCharge,
   RecordingAnalyticsSink,
   TEST_PSEUDONYM_KEY,
+  verifyLeadContact,
 } from '../helpers/harness.js';
 
 const CONFIRM = {
@@ -31,6 +32,7 @@ async function pay(h: Harness, quoteId: string, eventId: string) {
 /** Quote only (no terms, no charge) for a fresh web-chat lead. */
 async function quoteOnly(h: Harness) {
   const lead = await h.call('sales', 'upsert_lead', { channel: 'web_chat' });
+  await verifyLeadContact(h, lead.data.lead_id);
   const q = await h.call('sales', 'create_quote', {
     lead_id: lead.data.lead_id,
     product_type: 'workspace',

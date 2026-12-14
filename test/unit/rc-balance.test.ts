@@ -18,6 +18,7 @@ import {
   payQuote,
   TEST_FINANCE_EMAIL,
   TEST_RC_CUSTOMER_ID,
+  verifyLeadContact,
 } from '../helpers/harness.js';
 
 /**
@@ -54,6 +55,7 @@ async function newQuote(
     display_name: 'Cliente Prueba',
   });
   if (!lead.ok) throw new Error(JSON.stringify(lead.error));
+  await verifyLeadContact(h, lead.data.lead_id);
   const q = await h.call('sales', 'create_quote', {
     lead_id: lead.data.lead_id,
     product_type: 'workspace',

@@ -40,6 +40,11 @@ export const CAPABILITIES = [
   'billing:write',
   /** Record the buyer's contact e-mail / mobile for the payment and activation notices (before the QR). */
   'contact:write',
+  /**
+   * Send a one-time code to a contact e-mail / typed mobile and submit the code the customer typed (contact
+   * verification). The code is never returned to the agent.
+   */
+  'contact:verify',
 ] as const;
 export type Capability = (typeof CAPABILITIES)[number];
 

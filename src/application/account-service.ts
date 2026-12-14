@@ -333,14 +333,33 @@ export class AccountService {
 
   /**
    * The contact e-mail / mobile the customer confirmed before the QR (set_contact_details) become account
-   * contacts, unverified (read back in the chat, not proven by a code), when not already present.
+   * contacts when not already present: verified when the order carries the proof (one-time code in the chat, or the
+   * lead's own WhatsApp number — owner rule, 14 Dec 2026), unverified for older orders (read back only).
    */
   private async seedOrderContact(tx: Repos, customerId: string, order: Order, now: Date) {
     const c = await tx.orderContacts.get(order.id);
     if (c?.email)
-      await this.seedContact(tx, customerId, 'email', c.email, 'admin', now, false, 'order_contact');
+      await this.seedContact(
+        tx,
+        customerId,
+        'email',
+        c.email,
+        'admin',
+        now,
+        !!c.emailVerifiedAt,
+        'order_contact',
+      );
     if (c?.phone)
-      await this.seedContact(tx, customerId, 'phone', c.phone, 'admin', now, false, 'order_contact');
+      await this.seedContact(
+        tx,
+        customerId,
+        'phone',
+        c.phone,
+        'admin',
+        now,
+        !!c.phoneVerifiedAt,
+        'order_contact',
+      );
   }
 
   /** Called when an order became `active`: pending subscription → active, vendor reference, contacts. */
@@ -409,6 +428,8 @@ export class AccountService {
     seats?: number | null;
     termMonths?: number | null;
     agentId: string;
+    /** Contact verification of the agent conversation (QuoteService.createQuote); absent for the portal session. */
+    contactGate?: (() => Promise<void>) | null;
   }) {
     const customer = await requireUsableCustomer(this.ctx.repos, input.customerId);
     const sub = await this.ctx.repos.subscriptions.get(input.subscriptionId);
@@ -434,6 +455,7 @@ export class AccountService {
       locale: null,
       agentId: input.agentId,
       renewalOf: sub.id,
+      contactGate: input.contactGate ?? null,
     });
     await auditAccount(this.ctx, {
       event: 'renewal_quote_created',

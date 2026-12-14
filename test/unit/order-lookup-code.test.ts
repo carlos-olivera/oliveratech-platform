@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { uuidIds } from '../../src/domain/clock.js';
 import type { OrderLookupCode } from '../../src/domain/order-lookup-code.js';
-import { confirmContact, createHarness, type Harness } from '../helpers/harness.js';
+import { confirmContact, createHarness, type Harness, verifyLeadContact } from '../helpers/harness.js';
 
 /**
  * send_order_lookup_code + find_my_order(lookup_code): a customer in a new chat who only remembers the contact
@@ -20,6 +20,7 @@ const chat = (h: Harness, cid: string | null) => (tool: string, args: unknown) =
 
 async function purchase(h: Harness) {
   const lead = await h.call('web_attention', 'upsert_lead', { channel: 'web_chat' });
+  await verifyLeadContact(h, lead.data.lead_id, 'web_attention');
   const q = await h.call('web_attention', 'create_quote', {
     lead_id: lead.data.lead_id,
     product_type: 'workspace',
@@ -160,16 +161,19 @@ describe('one-time code to the contact e-mail', () => {
       status: 'unavailable',
       customer_message: 'Ahora no puedo enviarte un código por correo. ¿Me das el dominio que compraste?',
     });
-    const off = await createHarness({ ids: uuidIds, accounts: { pepper: null } });
+    // The purchase needs the pepper (its contact e-mail is verified by a code); the key is removed afterwards.
+    const off = await createHarness({ ids: uuidIds });
     await purchase(off);
+    off.services.ctx.accounts!.pepper = null;
     expect((await request(off, 'conv_nokey_000000001')).data.status).toBe('unavailable');
     expect(codeMails(h)).toEqual([]);
     expect(codeMails(off)).toEqual([]);
     // An explicit ORDER_LOOKUP_CODE_KEY works without the account pepper.
-    const own = await createHarness({ ids: uuidIds, accounts: { pepper: null } });
+    const own = await createHarness({ ids: uuidIds });
     (own.services.ctx as { orderLookupCodeKey?: string }).orderLookupCodeKey =
       'fixture-order-lookup-key-not-a-real-secret-00';
     await purchase(own);
+    own.services.ctx.accounts!.pepper = null;
     expect((await request(own, 'conv_ownkey_00000001')).data.status).toBe('sent_if_found');
     expect(codeMails(own)).toHaveLength(1);
   });

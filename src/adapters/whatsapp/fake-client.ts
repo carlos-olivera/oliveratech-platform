@@ -1,5 +1,6 @@
 import { isAllowedTemplateCategory } from '../../domain/whatsapp.js';
 import type {
+  WhatsAppAuthenticationCode,
   WhatsAppClient,
   WhatsAppSendResult,
   WhatsAppTemplateInfo,
@@ -13,6 +14,7 @@ export class FakeWhatsAppClient implements WhatsAppClient {
   readonly sent: Array<
     | { to: string; type: 'text'; body: string }
     | { to: string; type: 'template'; template: WhatsAppTemplateMessage }
+    | { to: string; type: 'authentication'; auth: WhatsAppAuthenticationCode }
   > = [];
   /** Next results to return instead of success (FIFO). */
   readonly failures: Array<Extract<WhatsAppSendResult, { ok: false }>> = [];
@@ -36,6 +38,12 @@ export class FakeWhatsAppClient implements WhatsAppClient {
       return { ok: false, errorCode: null, reason: 'template_not_allowed', retriable: false };
     const r = this.next();
     if (r.ok) this.sent.push({ to, type: 'template', template });
+    return r;
+  }
+
+  async sendAuthenticationCode(to: string, auth: WhatsAppAuthenticationCode): Promise<WhatsAppSendResult> {
+    const r = this.next();
+    if (r.ok) this.sent.push({ to, type: 'authentication', auth });
     return r;
   }
 }

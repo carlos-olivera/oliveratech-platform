@@ -480,6 +480,40 @@ _Two unauthenticated routes for the website widget: `GET /public/web-agent/payme
   provider and reflect only states written by the verified webhook and fulfilment. Resume only writes a handoff
   row (and, on redemption, a conversation → lead link).
 
+### 23. Mistyped or someone else's contact e-mail / mobile (S, I, T)
+
+_Owner rule (14 Dec 2026): an e-mail is always verified by a one-time code; a mobile typed in the web chat too; only the
+WhatsApp sender's own number is trusted as is. Code: `ContactVerificationService`, `send_contact_code` /
+`verify_contact_code`, migration 014._
+
+- **Threat:** a customer mistypes the e-mail (or an agent records someone else's), pays the QR, cannot sign in to
+  "Mi cuenta" (sign-in is by e-mail code) and the invoice, payment confirmation, licence notices and account access
+  go to a stranger.
+- **Mitigation, enforced in code:** `create_quote` / `request_renewal_quote` refuse (`email_not_verified`) until an
+  e-mail is verified in the conversation (after eligibility, before anything is created); `set_contact_details` and
+  `set_billing_details invoice_email` accept only verified addresses (`email_not_verified` / `phone_not_verified`);
+  `issue_charge` refuses a contact without its verification stamp (`order_contacts.email_verified_at` /
+  `phone_verified_at`). A customer bound to the conversation by "Mi cuenta" uses its verified account contacts; the
+  portal's invoice e-mail must be one of them. Verified purchase contacts become verified account contacts, and the
+  invoice goes to the verified address.
+- **Binding:** codes and proofs are bound to the lead AND the conversation (HMAC of the `X-Correlation-Id`, else of
+  the agent identity + lead); a code or proof of one conversation does not work in another. Proofs last 24 h.
+- **The model never sees the code:** results carry status, masked address and copy only; the code travels by e-mail
+  (or WhatsApp authentication template) to the customer. Stored: HMACs only (`AUTH_CODE_PEPPER`), never the address,
+  code or conversation id; logs carry outcomes only.
+- **Guessing and flooding:** 6 digits, `AUTH_OTP_TTL_MINUTES` (10) and `AUTH_OTP_MAX_ATTEMPTS` (5) per code, attempts
+  counted atomically before comparing, single use, a new code supersedes the previous one; at most
+  `OTP_FAILURES_PER_EMAIL_DAY` (15) wrong codes per address and day; sends limited per address
+  (`AUTH_OTP_PER_EMAIL_15MIN` / `_DAY`) and per conversation (5 per hour), all counted in the database. Distinct
+  error codes (invalid, expired, attempts exceeded, rate limited, not requested).
+- **Fail closed:** without `AUTH_CODE_PEPPER` or an e-mail sender, no quote can be created
+  (`email_verification_unavailable`, warned at boot). Without an approved WhatsApp AUTHENTICATION template
+  (`WHATSAPP_CONTACT_CODE_TEMPLATE`) a typed mobile is refused (`phone_verification_unavailable`) and the web purchase
+  continues with the verified e-mail only.
+- **Residual:** the code e-mail is a direct send (like the sign-in code, no board approval); a customer can still give
+  an address they control but rarely read; the admin e-mail on the new domain is not verified by code (that mailbox
+  does not exist before activation; it is double-confirmed in writing).
+
 ## Residual risks and open items
 
 | Item                                                                                                                                                                                                  | Status                                                                                                                                                                                                                                                                                                                                                                     |

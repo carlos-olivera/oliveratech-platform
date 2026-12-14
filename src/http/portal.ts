@@ -109,6 +109,13 @@ function friendly(code: string): { status: number; text: string } {
         status: 400,
         text: 'Revisa los datos de facturación (tipo y número de documento, razón social y correo).',
       };
+    case 'email_not_verified':
+      return {
+        status: 400,
+        text:
+          'El correo para la factura tiene que ser un correo verificado de tu cuenta (por ejemplo, el que usas para ' +
+          'entrar). Déjalo vacío y la factura llega a tu correo de contacto.',
+      };
     case 'datos_facturacion_nit_invalido':
       return {
         status: 400,

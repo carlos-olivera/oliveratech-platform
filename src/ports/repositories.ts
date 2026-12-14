@@ -62,6 +62,7 @@ import type { BillingIdentity, InvoiceJob, InvoiceJobStatus, InvoiceSmokeJob } f
 import type { InboundEmail, InboundStatus } from '../domain/inbound-email.js';
 import type { OrderContact } from '../domain/order-contact.js';
 import type { OrderLookupCode } from '../domain/order-lookup-code.js';
+import type { ContactVerification, ContactVerificationChannel } from '../domain/contact-verification.js';
 
 /**
  * Persistence ports. Two adapters implement them: in-memory (unit tests / dev) and Postgres.
@@ -1000,6 +1001,53 @@ export interface AnalyticsRepo {
   purgeEmittedBefore(before: Date): Promise<number>;
 }
 
+/** One-time contact verification codes (HMACs only), bound to a lead and a conversation. */
+export interface ContactVerificationRepo {
+  insert(v: ContactVerification): Promise<void>;
+  /** Supersedes the conversation's open (not verified, not invalidated) codes of this lead and channel. */
+  invalidateOpen(
+    leadId: string,
+    conversationKeyHash: string,
+    channel: ContactVerificationChannel,
+    at: Date,
+  ): Promise<void>;
+  /** The newest code of the lead in the conversation that is neither verified nor invalidated (maybe expired). */
+  latestPending(
+    leadId: string,
+    conversationKeyHash: string,
+    channel: ContactVerificationChannel | null,
+  ): Promise<ContactVerification | null>;
+  /**
+   * Counts one attempt atomically when the code is still open (not verified/invalidated, unexpired at `now`, under
+   * its cap); returns the updated row, or null when it is not.
+   */
+  registerAttempt(id: string, now: Date): Promise<ContactVerification | null>;
+  /** Marks the code verified; false when it was already verified or invalidated (concurrent use). */
+  markVerified(id: string, at: Date, verifiedUntil: Date): Promise<boolean>;
+  /** Live verifications (verifiedUntil > now) of the lead in the conversation, optionally of one value. */
+  listVerified(
+    leadId: string,
+    conversationKeyHash: string,
+    channel: ContactVerificationChannel,
+    now: Date,
+    valueHash?: string,
+  ): Promise<ContactVerification[]>;
+  /** Codes created since `since` for this value (any lead or conversation): per-address send limit. */
+  countForValueSince(channel: ContactVerificationChannel, valueHash: string, since: Date): Promise<number>;
+  /** Codes created since `since` in this conversation: per-conversation send limit. */
+  countForConversationSince(conversationKeyHash: string, since: Date): Promise<number>;
+  /** Codes entered (attempts) for this value since `since`: the daily brake across challenges. */
+  sumAttemptsForValueSince(
+    channel: ContactVerificationChannel,
+    valueHash: string,
+    since: Date,
+  ): Promise<number>;
+  /** Erasure: every row of the lead. */
+  deleteForLead(leadId: string): Promise<void>;
+  /** Purge: rows whose code and proof both ended before `before`; returns the count. */
+  deleteExpiredBefore(before: Date): Promise<number>;
+}
+
 export interface Repos {
   leads: LeadRepo;
   consents: ConsentRepo;
@@ -1044,6 +1092,7 @@ export interface Repos {
   orderContacts: OrderContactRepo;
   orderLookupCodes: OrderLookupCodeRepo;
   workspaceSetups: WorkspaceSetupRepo;
+  contactVerifications: ContactVerificationRepo;
 }
 
 /** Runs `fn` atomically. The Postgres adapter binds all repos to one transaction. */

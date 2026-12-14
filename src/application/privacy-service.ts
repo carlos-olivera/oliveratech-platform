@@ -171,6 +171,8 @@ export class PrivacyService {
       // Purchase contacts (e-mail / mobile for the payment and activation notices) go with the subject.
       await tx.orderContacts.deleteForOrders(orders.map((o) => o.id));
       await tx.orderLookupCodes.deleteForOrders(orders.map((o) => o.id));
+      // Contact verification codes of the lead (HMACs only; they reference the lead row).
+      await tx.contactVerifications.deleteForLead(leadId);
       // Also erases the Workspace admin first/last name (confirmation values) and the domain (facts); the
       // workspace_setups rows hold no personal data and stop being watched once the domain is gone.
       for (const o of orders) await tx.orders.redactPersonalData(o.id, clock.now());
@@ -257,6 +259,11 @@ export class PrivacyService {
           orderContactsDeleted: await repos.orderContacts.deleteUpdatedBefore(cutoff),
           // find_my_order one-time codes: useless once expired (HMACs only, but no reason to keep them).
           orderLookupCodesDeleted: await repos.orderLookupCodes.deleteExpiredBefore(clock.now()),
+          // Contact verification codes: kept like sign-in codes (the per-address limits and the daily wrong-code
+          // brake read the last day), then deleted once both the code and the proof ended.
+          contactVerificationsDeleted: await repos.contactVerifications.deleteExpiredBefore(
+            new Date(clock.now().getTime() - OTP_RETENTION_HOURS * 3_600_000),
+          ),
         };
     return {
       cutoff: cutoff.toISOString(),

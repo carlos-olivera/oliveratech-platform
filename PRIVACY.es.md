@@ -64,14 +64,25 @@ un correo de contacto. Se usan solo para los avisos de pago y activación (el ch
 la confirmación del pago de una compra web se envía a ese correo; el correo confirmado es el consentimiento
 transaccional de ese aviso), los recordatorios de renovación (el correo de contacto es su destino principal; los
 correos verificados de administración/facturación solo si no hay ninguno) y el correo de pago adicional; después del
-pago verificado se copian a la cuenta del cliente como contactos **no verificados** marcados `source = order_contact`
-(si no estaban). Los agentes
+pago verificado se copian a la cuenta del cliente marcados `source = order_contact` (si no estaban): **verificados**
+cuando el pedido trae la prueba de un código de un solo uso (o es el propio número de WhatsApp del lead), no
+verificados en pedidos registrados antes del 14 dic 2026. Los agentes
 solo los ven enmascarados; nunca aparecen en logs, en la auditoría ni en analítica. `find_my_order` (un cliente que
 pregunta por una compra desde un chat nuevo) usa el correo de contacto como segundo factor y devuelve solo un estado
 general — sin correo, teléfono, nombre, NIT, monto, plan, ids ni enlaces de QR; un correo equivocado responde
 exactamente igual que un dominio desconocido, y las consultas tienen límite por conversación y por dominio. También se
 acepta la referencia visible del pedido (12 caracteres, en nuestros correos y en la descripción del pago «Pedido …»)
 junto con el dominio.
+
+**Códigos de verificación de contacto (`contact_verifications`).** Todo correo de una compra (y un celular escrito en
+el chat web) se comprueba con un código de 6 dígitos antes de usarlo (`send_contact_code` → el cliente lo escribe →
+`verify_contact_code`; regla del dueño, 14 dic 2026). Solo se guardan HMAC (con `AUTH_CODE_PEPPER`: de la dirección, del
+código ligado a la fila y de la clave de la conversación) más el id del lead, el canal, las fechas (código válido 10
+minutos, prueba 24 h) y el número de intentos — nunca la dirección, el código ni el id de la conversación. Las filas se
+borran con `pnpm privacy:purge` cuando terminaron el código y la prueba (se guardan al menos 24 h por los límites por
+dirección) y junto con el lead al borrarlo. El contacto del pedido guarda solo cuándo se verificó
+(`order_contacts.email_verified_at` / `phone_verified_at`). Los códigos de celular se envían por una plantilla de
+autenticación de WhatsApp solo si `WHATSAPP_CONTACT_CODE_TEMPLATE` está configurada.
 
 **Códigos de consulta de un solo uso (`order_lookup_codes`).** Para un cliente en un chat nuevo que solo recuerda el
 correo de contacto, `send_order_lookup_code` envía un código de 6 dígitos a esa dirección si un pedido reciente la tiene

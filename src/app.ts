@@ -11,6 +11,7 @@ import { PgPriceTable } from './adapters/postgres/price-table.js';
 import { createPgRepos, pgTx } from './adapters/postgres/repos.js';
 import { GraphWhatsAppClient } from './adapters/whatsapp/graph-client.js';
 import { GraphWhatsAppTemplateStatusReader } from './adapters/whatsapp/template-status.js';
+import { WhatsAppPhoneCodeSender } from './adapters/whatsapp/contact-code-sender.js';
 import { MetaWhatsAppWebhookVerifier } from './adapters/whatsapp/webhook.js';
 import { NoopAnalyticsSink, PostHogAnalyticsSink } from './adapters/analytics/index.js';
 import { ElevenLabsAccountClient } from './adapters/elevenlabs/account.js';
@@ -273,16 +274,17 @@ export async function buildApp(config: Config, opts: { logger?: Logger } = {}): 
           licenseActiveTemplate: config.LICENSE_ACTIVE_WA_TEMPLATE ?? null,
         },
         // Approval gate of code-sent templates (read-only Graph call, cached 10 min); only when one is configured.
-        templateStatus: config.LICENSE_ACTIVE_WA_TEMPLATE
-          ? new GraphWhatsAppTemplateStatusReader({
-              baseUrl: config.WHATSAPP_GRAPH_BASE_URL,
-              accessToken: config.WHATSAPP_ACCESS_TOKEN as string,
-              wabaId: config.WHATSAPP_WABA_ID as string,
-              graphVersion: config.WHATSAPP_GRAPH_VERSION,
-              timeoutMs: config.WHATSAPP_GRAPH_TIMEOUT_MS,
-              logger,
-            })
-          : null,
+        templateStatus:
+          config.LICENSE_ACTIVE_WA_TEMPLATE || config.WHATSAPP_CONTACT_CODE_TEMPLATE
+            ? new GraphWhatsAppTemplateStatusReader({
+                baseUrl: config.WHATSAPP_GRAPH_BASE_URL,
+                accessToken: config.WHATSAPP_ACCESS_TOKEN as string,
+                wabaId: config.WHATSAPP_WABA_ID as string,
+                graphVersion: config.WHATSAPP_GRAPH_VERSION,
+                timeoutMs: config.WHATSAPP_GRAPH_TIMEOUT_MS,
+                logger,
+              })
+            : null,
       }
     : null;
   // Analytics: PostHog only with key + host + pseudonym key (fail closed on privacy, never crash).
@@ -475,8 +477,24 @@ export async function buildApp(config: Config, opts: { logger?: Logger } = {}): 
     rc,
     invoicing,
     orderLookupCodeKey: config.ORDER_LOOKUP_CODE_KEY ?? null,
+    // Mobile verification codes (contact verification): WhatsApp AUTHENTICATION template, only when configured.
+    phoneCodes:
+      whatsapp && config.WHATSAPP_CONTACT_CODE_TEMPLATE
+        ? new WhatsAppPhoneCodeSender({
+            client: whatsapp.client,
+            templateName: config.WHATSAPP_CONTACT_CODE_TEMPLATE,
+            language: config.WHATSAPP_TEMPLATE_LANGUAGE,
+            templateStatus: whatsapp.templateStatus ?? null,
+            logger,
+          })
+        : null,
   };
   const services = createServices(ctx, verifier);
+  // Contact verification (owner rule, 14 Dec 2026): without e-mail codes no quote can be created.
+  if (!services.contactVerification.emailAvailable)
+    logger.warn(
+      'contact verification unavailable (AUTH_CODE_PEPPER and an e-mail sender are required): quotes are refused',
+    );
   const executor = new ToolExecutor(services, new RateLimiter(config.RATE_LIMIT_PER_MINUTE, clock));
   const authenticator: Authenticator =
     config.AUTH_MODE === 'jwt'

@@ -11,7 +11,9 @@
   por Resend Inbound (webhook firmado); el sistema la asocia a la solicitud, valida el PDF, lo guarda y lo envía al
   cliente. La factura también queda en "Mi cuenta" para descargar (solo PDF; no hay XML).
 - **Qué debe dar el cliente antes del QR:** "¿A nombre de quién emitimos la factura? Necesito NIT o CI y razón
-  social. Si no nos das NIT y razón social, queda en blanco." (y el correo para la factura, opcional). Ambos datos son opcionales: **si el cliente no da NIT y razón
+  social. Si no nos das NIT y razón social, queda en blanco." (y el correo para la factura, opcional: debe ser un correo
+  verificado en la conversación con un código de un solo uso —o, en el portal, un correo verificado de la cuenta—, si
+  no `email_not_verified`; sin él la factura va al correo de contacto verificado del pedido). Ambos datos son opcionales: **si el cliente no da NIT y razón
   social, no se emite factura** ("sin factura": no se pide factura al proveedor, no hay tarea, el pedido figura
   "Factura en blanco" en Mi cuenta). La elección debe quedar registrada antes del QR (datos completos o "sin factura");
   sin ninguna de las dos el QR no se emite (`datos_facturacion_faltantes`); con solo uno de los dos, error

@@ -537,6 +537,40 @@ _Dos rutas sin autenticación para el widget del sitio: `GET /public/web-agent/p
   pagos y solo reflejan estados escritos por el webhook verificado y la entrega. La reanudación solo escribe una
   fila de traspaso (y, al canjearse, un vínculo conversación → lead).
 
+### 23. Correo o celular de contacto mal escrito o ajeno (S, I, T)
+
+_Regla del dueño (14 dic 2026): un correo siempre se verifica con un código de un solo uso; un celular escrito en el
+chat web también; solo el número del remitente de WhatsApp se acepta tal cual. Código: `ContactVerificationService`,
+`send_contact_code` / `verify_contact_code`, migración 014._
+
+- **Amenaza:** el cliente escribe mal su correo (o el agente registra el de otra persona), paga el QR, no puede entrar
+  a «Mi cuenta» (el ingreso es con código por correo) y la factura, la confirmación del pago, los avisos de licencia y
+  el acceso a la cuenta le llegan a un desconocido.
+- **Mitigación, aplicada en código:** `create_quote` / `request_renewal_quote` se niegan (`email_not_verified`)
+  hasta que haya un correo verificado en la conversación (después de la elegibilidad, antes de crear nada);
+  `set_contact_details` y `invoice_email` de `set_billing_details` solo aceptan direcciones verificadas
+  (`email_not_verified` / `phone_not_verified`); `issue_charge` rechaza un contacto sin su sello de verificación
+  (`order_contacts.email_verified_at` / `phone_verified_at`). Un cliente ligado a la conversación desde «Mi cuenta»
+  usa sus contactos verificados; el correo de factura del portal debe ser uno de ellos. Los contactos verificados de
+  la compra pasan a la cuenta como verificados y la factura va a la dirección verificada.
+- **Vinculación:** códigos y pruebas quedan ligados al lead Y a la conversación (HMAC del `X-Correlation-Id`, o de la
+  identidad del agente + lead); un código o prueba de una conversación no sirve en otra. Las pruebas duran 24 h.
+- **El modelo nunca ve el código:** los resultados traen solo estado, dirección enmascarada y texto; el código viaja
+  por correo (o plantilla de autenticación de WhatsApp) al cliente. Se guardan solo HMAC (`AUTH_CODE_PEPPER`), nunca
+  la dirección, el código ni el id de conversación; los logs solo registran el resultado.
+- **Adivinanza y abuso:** 6 dígitos, `AUTH_OTP_TTL_MINUTES` (10) y `AUTH_OTP_MAX_ATTEMPTS` (5) por código, intentos
+  contados atómicamente antes de comparar, un solo uso, un código nuevo anula el anterior; como máximo
+  `OTP_FAILURES_PER_EMAIL_DAY` (15) códigos incorrectos por dirección y día; envíos limitados por dirección
+  (`AUTH_OTP_PER_EMAIL_15MIN` / `_DAY`) y por conversación (5 por hora), contados en la base de datos. Códigos de error
+  distintos (incorrecto, vencido, demasiados intentos, límite de envíos, no solicitado).
+- **Falla cerrada:** sin `AUTH_CODE_PEPPER` o sin envío de correo no se puede cotizar
+  (`email_verification_unavailable`, aviso al arrancar). Sin una plantilla AUTHENTICATION de WhatsApp aprobada
+  (`WHATSAPP_CONTACT_CODE_TEMPLATE`) un celular escrito se rechaza (`phone_verification_unavailable`) y la compra web
+  sigue solo con el correo verificado.
+- **Residual:** el correo con el código es un envío directo (como el código de ingreso, sin aprobación del directorio);
+  el cliente puede dar una dirección que controla pero casi no lee; el correo del administrador en el dominio nuevo no
+  se verifica con código (ese buzón no existe antes de la activación; se confirma dos veces por escrito).
+
 ## Riesgos residuales y puntos abiertos
 
 | Punto                                                                                                                                                                                                                                                        | Estado                                                                                                                                                                                                                                                                                                                                                                                                                                  |

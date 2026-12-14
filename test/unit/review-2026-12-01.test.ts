@@ -25,7 +25,14 @@ import {
   FakeWholesaler,
   StaticDnsResolver,
 } from '../../src/products/workspace/index.js';
-import { createHarness, kaiaWebhook, paidData, quoteAndCharge, type Harness } from '../helpers/harness.js';
+import {
+  createHarness,
+  kaiaWebhook,
+  paidData,
+  quoteAndCharge,
+  type Harness,
+  verifyLeadContact,
+} from '../helpers/harness.js';
 
 const CONFIRM = {
   values: { domain: 'example-customer.test', adminEmail: 'admin@example-customer.test' },
@@ -146,6 +153,7 @@ describe('H5 policy acceptance cannot be satisfied by repeating one policy', () 
   it('H5: accept_quote_terms with a repeated policy is rejected', async () => {
     const h = await createHarness();
     const lead = await h.call('sales', 'upsert_lead', { channel: 'web_chat' });
+    await verifyLeadContact(h, lead.data.lead_id, 'sales');
     const q = await h.call('sales', 'create_quote', {
       lead_id: lead.data.lead_id,
       product_type: 'workspace',
@@ -610,6 +618,7 @@ describe('LOW findings', () => {
 
     const h = await createHarness();
     const lead = await h.call('sales', 'upsert_lead', { channel: 'web_chat' });
+    await verifyLeadContact(h, lead.data.lead_id, 'sales');
     const q = await h.call('sales', 'create_quote', {
       lead_id: lead.data.lead_id,
       product_type: 'workspace',

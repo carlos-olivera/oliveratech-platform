@@ -16,6 +16,7 @@ import {
 import type { Order } from '../domain/model.js';
 import { PAID_OR_LATER } from '../domain/order/state-machine.js';
 import type { Repos } from '../ports/repositories.js';
+import type { ContactConversation, ContactVerificationService } from './contact-verification-service.js';
 import { type AppContext, invoicingActive, invoicingOf } from './context.js';
 import type { CrmService } from './crm-service.js';
 import { auditInvoice } from './invoice-audit.js';
@@ -33,7 +34,40 @@ export class BillingIdentityService {
   constructor(
     private readonly ctx: AppContext,
     private readonly crm: CrmService,
+    /** Invoice e-mails must be verified (owner rule, 14 Dec 2026); null only in older wiring (then always refused). */
+    private readonly verification: ContactVerificationService | null = null,
   ) {}
+
+  /**
+   * An invoice e-mail is used only when proven: unchanged from what this order already recorded, the order's verified
+   * contact e-mail, a verified contact of the customer (portal / bound conversation), or verified by a one-time code
+   * in this conversation.
+   */
+  private async invoiceEmailVerified(
+    order: Order,
+    email: string,
+    customerId: string | null,
+    conversation: ContactConversation | null,
+  ): Promise<boolean> {
+    const { repos } = this.ctx;
+    if ((await repos.billingIdentities.get(order.id))?.invoiceEmail === email) return true;
+    const contact = await repos.orderContacts.get(order.id);
+    if (contact?.email === email && contact.emailVerifiedAt) return true;
+    if (customerId) {
+      const customer = await repos.customers.get(customerId);
+      if (
+        customer &&
+        customer.leadId === order.leadId &&
+        (await repos.contacts.listForCustomer(customer.id)).some(
+          (c) => c.kind === 'email' && !c.removedAt && c.verifiedAt !== null && c.value === email,
+        )
+      )
+        return true;
+    }
+    return (
+      !!this.verification && (await this.verification.isVerified(order.leadId, conversation, 'email', email))
+    );
+  }
 
   private async orderContext(orderId: string, customerId: string | null) {
     const { repos } = this.ctx;
@@ -89,6 +123,8 @@ export class BillingIdentityService {
     actor: string;
     source: Exclude<BillingIdentitySource, 'board' | 'customer_record'>;
     customerId?: string | null;
+    /** Agent calls: the conversation where an invoice e-mail may have been verified. */
+    conversation?: ContactConversation | null;
   }) {
     const { repos, clock } = this.ctx;
     const { order, locked } = await this.orderContext(input.orderId, input.customerId ?? null);
@@ -129,6 +165,30 @@ export class BillingIdentityService {
       source = 'customer_record';
     }
     const n = normalizeBillingIdentity(data);
+    if (
+      n.invoiceEmail &&
+      !(await this.invoiceEmailVerified(
+        order,
+        n.invoiceEmail,
+        input.customerId ?? null,
+        input.conversation ?? null,
+      ))
+    ) {
+      if (input.source === 'portal')
+        throw new DomainError(
+          'email_not_verified',
+          'The invoice e-mail is not a verified e-mail of the account',
+          {
+            field: 'invoice_email',
+          },
+        );
+      throw (
+        this.verification?.notVerifiedError('email', 'invoice_email') ??
+        new DomainError('email_not_verified', 'The invoice e-mail was not verified', {
+          field: 'invoice_email',
+        })
+      );
+    }
     let nitVerification: BillingIdentity['nitVerification'] = 'not_checked';
     const provider = invoicingOf(this.ctx).provider;
     if (

@@ -72,6 +72,7 @@ import type {
   ResellerProviderClient,
 } from '../../src/ports/reseller-provider.js';
 import type { WorkspaceWholesaler } from '../../src/products/workspace/index.js';
+import { WhatsAppPhoneCodeSender } from '../../src/adapters/whatsapp/contact-code-sender.js';
 
 /** Fixture secret for HMAC tests only — not a real secret of any system. */
 export const TEST_WEBHOOK_SECRET = 'whsec_test_fixture_not_a_real_secret';
@@ -261,6 +262,12 @@ export async function createHarness(
     prices?: PriceTable;
     /** WORKSPACE_MONTHLY_ENABLED (default false: annual only). */
     workspaceMonthly?: boolean;
+    /**
+     * WHATSAPP_CONTACT_CODE_TEMPLATE: mobile verification codes by WhatsApp (needs `whatsapp`); the template is
+     * registered APPROVED / AUTHENTICATION in the fake WhatsApp Manager unless `phoneCodesApproved: false`.
+     */
+    phoneCodesTemplate?: string;
+    phoneCodesApproved?: boolean;
   } = {},
 ): Promise<Harness> {
   const clock = opts.clock ?? new ManualClock('2026-03-10T12:00:00.000Z');
@@ -325,6 +332,8 @@ export async function createHarness(
     pepper: TEST_AUTH_PEPPER,
     email,
     storage,
+    // Many purchases share a fixture e-mail in one test: contact-code send limits are lifted unless a test sets them.
+    contactCodes: { perValue15m: 1000, perValueDay: 1000, perConversationHour: 1000 },
     ...opts.accounts,
     otp: { ...DEFAULT_ACCOUNT_SETTINGS.otp, ...opts.accounts?.otp },
     session: { ...DEFAULT_ACCOUNT_SETTINGS.session, ...opts.accounts?.session },
@@ -434,6 +443,17 @@ export async function createHarness(
           }
         : null,
     ...(invoicing ? { invoicing } : {}),
+    ...(wa && opts.phoneCodesTemplate
+      ? {
+          phoneCodes: new WhatsAppPhoneCodeSender({
+            client: wa,
+            templateName: opts.phoneCodesTemplate,
+            language: 'es',
+            templateStatus: waTemplates,
+            logger,
+          }),
+        }
+      : {}),
     ...(opts.analyticsSink
       ? {
           analytics: new AnalyticsEmitter(
@@ -454,6 +474,8 @@ export async function createHarness(
     sleep: async () => undefined,
   });
   const executor = new ToolExecutor(services, new RateLimiter(opts.ratePerMinute ?? 10_000, clock));
+  if (waTemplates && opts.phoneCodesTemplate && opts.phoneCodesApproved !== false)
+    waTemplates.set(opts.phoneCodesTemplate, 'APPROVED', 'AUTHENTICATION');
   // Stored FX rate (memory, or a shared database that has none yet); `rc.seedFx: false` = env fallback only.
   if (opts.rc && opts.rc.seedFx !== false && !(await repos.rc.getFxRate(TEST_FX.pair)))
     await seedTestFxRate(repos, clock.now());
@@ -612,6 +634,12 @@ export async function quoteAndCharge(
     direction: 'inbound',
     summary: 'Hola, quiero cotizar',
   });
+  // Contact verification before the quote: the e-mail the contact step will record (see confirmContact).
+  const contactEmail =
+    typeof o.contact?.contact_email === 'string'
+      ? o.contact.contact_email
+      : defaultContactEmail(o.lead?.channel ?? 'whatsapp', o.lead?.handle ?? '+59100000000', o.facts?.domain);
+  await verifyContactEmail(h, leadId, contactEmail);
   const quote = await h.call('sales', 'create_quote', {
     lead_id: leadId,
     product_type: o.productType ?? 'workspace',
@@ -631,6 +659,8 @@ export async function quoteAndCharge(
   });
   if (!acc.ok) throw new Error(JSON.stringify(acc.error));
   if (o.billing !== null) {
+    const invoiceEmail = (o.billing ?? { invoice_email: 'cliente@example.com' }).invoice_email;
+    if (typeof invoiceEmail === 'string') await verifyContactEmail(h, leadId, invoiceEmail);
     const b = await h.call('sales', 'set_billing_details', {
       order_id: orderId,
       ...(o.billing ?? {
@@ -649,6 +679,111 @@ export async function quoteAndCharge(
 
 /** Fictitious contact e-mail used by confirmContact for leads without an e-mail handle. */
 export const TEST_CONTACT_EMAIL = 'contacto.cliente@example.com';
+
+/** The contact e-mail confirmContact uses by default: the lead's e-mail handle (not on the new domain), else the fixture. */
+function defaultContactEmail(channel: string, handle: string | null, domain: unknown): string {
+  const d = typeof domain === 'string' ? domain : 'example-customer.test';
+  return channel === 'email' && handle && !emailOnDomain(handle, d) ? handle : TEST_CONTACT_EMAIL;
+}
+
+type CallResult = { ok: boolean; data?: any; error?: any };
+let verifySeq = 0;
+
+/** One tool call in a given conversation (X-Correlation-Id `cid`; null = the agent identity, as `h.call`). */
+export function callIn(h: Harness, role: AgentRole, cid: string | null, agentId?: string) {
+  return (tool: string, args: unknown) =>
+    h.executor.execute(
+      h.as(role, agentId),
+      tool,
+      args,
+      `test-verify-${++verifySeq}`,
+      cid,
+    ) as Promise<CallResult>;
+}
+
+/** The 6 digits of the latest contact-verification e-mail sent to `to` (the code only travels by e-mail). */
+export function lastContactCode(h: Harness, to: string): string {
+  const m = [...h.email.sent].reverse().find((x) => x.tag === 'contact_verification' && x.to === to);
+  const code = m ? /\b(\d{6})\b/.exec(m.text)?.[1] : undefined;
+  if (!code) throw new Error('no contact verification e-mail');
+  return code;
+}
+
+/** The 6 digits of the latest WhatsApp authentication code sent to `to` (E.164 or digits). */
+export function lastPhoneCode(h: Harness, to: string): string {
+  const digits = to.replace(/\D/g, '');
+  const m = [...(h.wa?.sent ?? [])]
+    .reverse()
+    .find((x) => x.type === 'authentication' && x.to.replace(/\D/g, '') === digits);
+  if (!m || m.type !== 'authentication') throw new Error('no WhatsApp contact code');
+  return m.auth.code;
+}
+
+/**
+ * Contact verification as the customer does it: send_contact_code, read the code from the e-mail, verify_contact_code
+ * in the same conversation. Idempotent (an already verified e-mail sends nothing).
+ */
+export async function verifyContactEmail(
+  h: Harness,
+  leadId: string,
+  email: string,
+  role: AgentRole = 'sales',
+  cid: string | null = null,
+  agentId?: string,
+) {
+  const chat = callIn(h, role, cid, agentId);
+  const sent = await chat('send_contact_code', { lead_id: leadId, channel: 'email', email });
+  if (!sent.ok) throw new Error(JSON.stringify(sent.error));
+  if (sent.data.status === 'already_verified') return sent;
+  const v = await chat('verify_contact_code', {
+    lead_id: leadId,
+    code: lastContactCode(h, email.trim().toLowerCase()),
+  });
+  if (!v.ok) throw new Error(JSON.stringify(v.error));
+  return v;
+}
+
+/**
+ * Before a create_quote in a test: verifies, in the conversation, the e-mail confirmContact will use by default for this
+ * lead (its e-mail handle unless on `domain`, else TEST_CONTACT_EMAIL).
+ */
+export async function verifyLeadContact(
+  h: Harness,
+  leadId: string,
+  role: AgentRole = 'sales',
+  o: { cid?: string | null; domain?: string; agentId?: string } = {},
+) {
+  const lead = await h.repos.leads.get(leadId);
+  const email = defaultContactEmail(
+    lead?.contactChannel ?? 'web_chat',
+    lead?.contactHandle ?? null,
+    o.domain,
+  );
+  return verifyContactEmail(h, leadId, email, role, o.cid ?? null, o.agentId);
+}
+
+/** Same for a typed mobile (WhatsApp authentication code; the harness needs `phoneCodesTemplate`). */
+export async function verifyContactPhone(
+  h: Harness,
+  leadId: string,
+  phone: string,
+  role: AgentRole = 'web_attention',
+  cid: string | null = null,
+) {
+  const chat = callIn(h, role, cid);
+  const sent = await chat('send_contact_code', { lead_id: leadId, channel: 'phone', phone });
+  if (!sent.ok) throw new Error(JSON.stringify(sent.error));
+  if (sent.data.status !== 'code_sent') return sent;
+  const digits = phone.replace(/\D/g, '');
+  const e164 = /^[67]\d{7}$/.test(digits) ? `+591${digits}` : `+${digits}`;
+  const v = await chat('verify_contact_code', {
+    lead_id: leadId,
+    code: lastPhoneCode(h, e164),
+    channel: 'phone',
+  });
+  if (!v.ok) throw new Error(JSON.stringify(v.error));
+  return v;
+}
 
 /**
  * The contact step before issue_charge (set_contact_details, customer_confirmed): a WhatsApp lead confirms its
@@ -674,6 +809,13 @@ export async function confirmContact(
             contact_email: handle && !(domain && emailOnDomain(handle, domain)) ? handle : TEST_CONTACT_EMAIL,
           };
   }
+  // Every e-mail is verified by a one-time code in the conversation before it is recorded (no-op when it already is).
+  const order = await h.repos.orders.get(orderId);
+  if (order && typeof a.contact_email === 'string')
+    await verifyContactEmail(h, order.leadId, a.contact_email, role);
+  // A typed mobile too (WhatsApp authentication code; needs `phoneCodesTemplate`).
+  if (order && typeof a.contact_phone === 'string')
+    await verifyContactPhone(h, order.leadId, a.contact_phone, role);
   const r = await h.call(role, 'set_contact_details', { order_id: orderId, ...a, customer_confirmed: true });
   if (!r.ok) throw new Error(JSON.stringify(r.error));
   return r;

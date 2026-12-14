@@ -18,6 +18,7 @@ import {
   quoteAndCharge,
   RecordingAnalyticsSink,
   cancelSubscriptionsOfLead,
+  verifyLeadContact,
 } from '../helpers/harness.js';
 
 /**
@@ -118,6 +119,7 @@ describe.skipIf(!DATABASE_URL)('analytics on Postgres (integration)', () => {
     });
     await quoteAndCharge(h); // QR issued, never paid
     const lead = await h.call('sales', 'upsert_lead', { channel: 'web_chat' });
+    await verifyLeadContact(h, lead.data.lead_id, 'sales');
     await h.call('sales', 'create_quote', {
       lead_id: lead.data.lead_id,
       product_type: 'workspace',

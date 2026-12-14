@@ -12,6 +12,7 @@ import {
   type AppContext,
   createBoardTask,
   invoicingOf,
+  phoneVerificationAvailable,
   waRequireContactEmail,
 } from './context.js';
 import { isOrderPaid, loadOrder, transitionOrder } from './orders.js';
@@ -242,8 +243,12 @@ export class ChargeService {
     if (invoicingOf(this.ctx).requireBillingIdentity) await assertBillingReady(repos, order);
     // Contact details (asked after the invoice choice): where we tell the customer that the payment was confirmed
     // and the licence is active. Web: e-mail; WhatsApp: the confirmed number (+ e-mail while
-    // OT_WA_REQUIRE_CONTACT_EMAIL=true). Fail closed, no provider call.
-    await assertContactReady(repos, order, { requireWaEmail: waRequireContactEmail(this.ctx) });
+    // OT_WA_REQUIRE_CONTACT_EMAIL=true). Every e-mail and typed mobile must be verified by a one-time code (owner
+    // rule, 14 Dec 2026): email_not_verified / phone_not_verified. Fail closed, no provider call.
+    await assertContactReady(repos, order, {
+      requireWaEmail: waRequireContactEmail(this.ctx),
+      phoneVerification: phoneVerificationAvailable(this.ctx),
+    });
     // New Workspace order with the admin setup on: admin names and a contact e-mail outside the domain (the
     // stored contact e-mail first). After the contact check, so the questions keep the approved order.
     await assertWorkspaceAdminReady(this.ctx, order);

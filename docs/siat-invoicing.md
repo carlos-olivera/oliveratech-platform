@@ -11,7 +11,9 @@
   Resend Inbound (signed webhook); the system matches it to the request, validates the PDF, stores it and sends it
   to the customer. The invoice is also available for download in "Mi cuenta" (PDF only; there is no XML).
 - **What the customer must give before the QR:** "¿A nombre de quién emitimos la factura? Necesito NIT o CI y razón
-  social. Si no nos das NIT y razón social, queda en blanco." (and the invoice e-mail, optional). Both data are optional: **if the customer gives no NIT and razón
+  social. Si no nos das NIT y razón social, queda en blanco." (and the invoice e-mail, optional: it must be an e-mail
+  verified in the conversation by a one-time code — or, in the portal, a verified e-mail of the account — else
+  `email_not_verified`; without it the invoice goes to the order's verified contact e-mail). Both data are optional: **if the customer gives no NIT and razón
   social, no invoice is issued** ("sin factura": no invoice is requested from the provider, there is no task, the
   order shows "Factura en blanco" in Mi cuenta). The choice must be recorded before the QR (complete data or "sin
   factura"); with neither of the two the QR is not issued (`datos_facturacion_faltantes`); with only one of the

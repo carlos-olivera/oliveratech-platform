@@ -29,6 +29,12 @@ const CUSTOMER_ACCOUNT = [
  */
 const BILLING = ['get_billing_details', 'set_billing_details'] as const;
 
+/**
+ * Contact verification (owner rule, 14 Dec 2026): a 6-digit code to the e-mail / typed mobile, typed back by the
+ * customer. Every role that records contacts, invoice e-mails or quotes holds both tools.
+ */
+const CONTACT_VERIFICATION = ['send_contact_code', 'verify_contact_code'] as const;
+
 /** Customer attention common to the WhatsApp (attention) and web (web_attention) agents. */
 const ATTENTION_CORE = [
   ...CUSTOMER_FACING_READ,
@@ -45,6 +51,8 @@ const ATTENTION_CORE = [
   ...BILLING,
   // Contact details for the payment/activation notices, recorded before the QR.
   'set_contact_details',
+  // Contact verification: every e-mail (and a typed mobile) is proven by a one-time code before it is used.
+  ...CONTACT_VERIFICATION,
 ] as const;
 
 export const ROLE_TOOLS: Readonly<Record<AgentRole, readonly string[]>> = {
@@ -99,6 +107,7 @@ export const ROLE_TOOLS: Readonly<Record<AgentRole, readonly string[]>> = {
     // issue_charge refuses without a billing identity, so the agent that issues QRs can record it.
     ...BILLING,
     'set_contact_details',
+    ...CONTACT_VERIFICATION,
     'issue_charge',
     'confirm_provisioning_data',
     'escalate_to_human',

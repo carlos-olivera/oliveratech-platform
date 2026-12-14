@@ -57,6 +57,7 @@ import type { OrderState } from '../../domain/order/state-machine.js';
 import { qrLinkKey } from '../../domain/order/customer-status.js';
 import type { OrderContact } from '../../domain/order-contact.js';
 import type { OrderLookupCode } from '../../domain/order-lookup-code.js';
+import type { ContactVerification } from '../../domain/contact-verification.js';
 import type { WorkspaceSetup } from '../../domain/workspace-setup.js';
 import type {
   RcLedgerEntry,
@@ -367,6 +368,7 @@ export function createMemoryRepos(): MemoryRepos {
   const notices = new Table<OrderNotice>();
   const orderContacts = new Table<OrderContact>();
   const lookupCodes = new Table<OrderLookupCode>();
+  const contactCodes = new Table<ContactVerification>();
   const setups = new Table<WorkspaceSetup>();
   const webhookDeliveries = new Map<string, Date>();
   const conflict = (what: string) => new DomainError('conflict', `Duplicate record (${what})`);
@@ -379,6 +381,7 @@ export function createMemoryRepos(): MemoryRepos {
   };
   const byCreated = <T extends { createdAt: Date; id: string }>(a: T, b: T) =>
     a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id);
+  const byCreatedDesc = <T extends { createdAt: Date; id: string }>(a: T, b: T) => byCreated(b, a);
 
   /** Same join as the Postgres read model: quote ⋈ order ⋈ lead ⟕ charge. */
   const quoteFacts = (): QuoteFactRow[] => {
@@ -463,6 +466,7 @@ export function createMemoryRepos(): MemoryRepos {
       orderContacts: orderContacts.all(),
       orderLookupCodes: lookupCodes.all(),
       workspaceSetups: setups.all(),
+      contactVerifications: contactCodes.all(),
     }),
     leads: {
       insert: async (l) => leads.put(l.id, l),
@@ -1637,6 +1641,103 @@ export function createMemoryRepos(): MemoryRepos {
         return n;
       },
       deleteForOrders: async (ids) => lookupCodes.deleteWhere((c) => ids.includes(c.orderId)),
+    },
+    contactVerifications: {
+      insert: async (v) => {
+        const open = (x: ContactVerification) =>
+          x.leadId === v.leadId &&
+          x.conversationKeyHash === v.conversationKeyHash &&
+          x.channel === v.channel &&
+          x.verifiedAt === null &&
+          x.invalidatedAt === null;
+        // Same as the Postgres partial unique index: one open code per lead, conversation and channel.
+        if (v.verifiedAt === null && v.invalidatedAt === null && contactCodes.all().some(open))
+          throw conflict('contact_verifications open code');
+        contactCodes.put(v.id, v);
+      },
+      invalidateOpen: async (leadId, conv, channel, at) => {
+        for (const x of contactCodes.all())
+          if (
+            x.leadId === leadId &&
+            x.conversationKeyHash === conv &&
+            x.channel === channel &&
+            x.verifiedAt === null &&
+            x.invalidatedAt === null
+          )
+            contactCodes.patch(x.id, { invalidatedAt: at });
+      },
+      latestPending: async (leadId, conv, channel) =>
+        contactCodes
+          .all()
+          .filter(
+            (x) =>
+              x.leadId === leadId &&
+              x.conversationKeyHash === conv &&
+              (channel === null || x.channel === channel) &&
+              x.verifiedAt === null &&
+              x.invalidatedAt === null,
+          )
+          .sort(byCreatedDesc)[0] ?? null,
+      registerAttempt: async (id, now) => {
+        const x = contactCodes.get(id);
+        if (
+          !x ||
+          x.verifiedAt !== null ||
+          x.invalidatedAt !== null ||
+          x.expiresAt.getTime() <= now.getTime() ||
+          x.attempts >= x.maxAttempts
+        )
+          return null;
+        contactCodes.patch(id, { attempts: x.attempts + 1 });
+        return contactCodes.get(id);
+      },
+      markVerified: async (id, at, until) => {
+        const x = contactCodes.get(id);
+        if (!x || x.verifiedAt !== null || x.invalidatedAt !== null) return false;
+        contactCodes.patch(id, { verifiedAt: at, verifiedUntil: until });
+        return true;
+      },
+      listVerified: async (leadId, conv, channel, now, valueHash) =>
+        contactCodes
+          .all()
+          .filter(
+            (x) =>
+              x.leadId === leadId &&
+              x.conversationKeyHash === conv &&
+              x.channel === channel &&
+              x.verifiedUntil !== null &&
+              x.verifiedUntil.getTime() > now.getTime() &&
+              (valueHash === undefined || x.valueHash === valueHash),
+          )
+          .sort(byCreatedDesc),
+      countForValueSince: async (channel, valueHash, since) =>
+        contactCodes
+          .all()
+          .filter(
+            (x) =>
+              x.channel === channel && x.valueHash === valueHash && x.createdAt.getTime() >= since.getTime(),
+          ).length,
+      countForConversationSince: async (conv, since) =>
+        contactCodes
+          .all()
+          .filter((x) => x.conversationKeyHash === conv && x.createdAt.getTime() >= since.getTime()).length,
+      sumAttemptsForValueSince: async (channel, valueHash, since) =>
+        contactCodes
+          .all()
+          .filter(
+            (x) =>
+              x.channel === channel && x.valueHash === valueHash && x.createdAt.getTime() >= since.getTime(),
+          )
+          .reduce((n, x) => n + x.attempts, 0),
+      deleteForLead: async (leadId) => contactCodes.deleteWhere((x) => x.leadId === leadId),
+      deleteExpiredBefore: async (before) => {
+        const ended = (x: ContactVerification) =>
+          x.expiresAt.getTime() < before.getTime() &&
+          (x.verifiedUntil === null || x.verifiedUntil.getTime() < before.getTime());
+        const n = contactCodes.all().filter(ended).length;
+        contactCodes.deleteWhere(ended);
+        return n;
+      },
     },
     orderNotices: {
       insertIfNew: async (n) => {

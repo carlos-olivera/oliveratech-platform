@@ -15,6 +15,7 @@ import {
   paidData,
   payQuote,
   quoteAndCharge,
+  verifyLeadContact,
 } from '../helpers/harness.js';
 
 /**
@@ -98,6 +99,8 @@ describe.skipIf(!DATABASE_URL)('order contacts and order lookup on Postgres (int
       phone: null,
       phoneSource: null,
       confirmedAt: t0,
+      emailVerifiedAt: t0,
+      phoneVerifiedAt: null,
       createdAt: t0,
       updatedAt: t0,
     });
@@ -108,6 +111,8 @@ describe.skipIf(!DATABASE_URL)('order contacts and order lookup on Postgres (int
       phone: '+59170000000',
       phoneSource: 'customer',
       confirmedAt: t1,
+      emailVerifiedAt: t0,
+      phoneVerifiedAt: t1,
       createdAt: t1,
       updatedAt: t1,
     });
@@ -117,6 +122,8 @@ describe.skipIf(!DATABASE_URL)('order contacts and order lookup on Postgres (int
       phone: '+59170000000',
       phoneSource: 'customer',
       confirmedAt: t1,
+      emailVerifiedAt: t0,
+      phoneVerifiedAt: t1,
       createdAt: t0,
       updatedAt: t1,
     });
@@ -177,6 +184,7 @@ describe.skipIf(!DATABASE_URL)('order contacts and order lookup on Postgres (int
 
   it('end to end on Postgres: contact → QR → payment → find_my_order (QR link, then domain + contact e-mail)', async () => {
     const lead = await h.call('web_attention', 'upsert_lead', { channel: 'web_chat' });
+    await verifyLeadContact(h, lead.data.lead_id, 'web_attention');
     const q = await h.call('web_attention', 'create_quote', {
       lead_id: lead.data.lead_id,
       product_type: 'workspace',
@@ -195,12 +203,8 @@ describe.skipIf(!DATABASE_URL)('order contacts and order lookup on Postgres (int
     expect((await h.call('web_attention', 'issue_charge', { quote_id: quoteId })).error.code).toBe(
       'datos_contacto_faltantes',
     );
-    await confirmContact(
-      h,
-      orderId,
-      { contact_email: 'pg.final@example.com', contact_phone: '7000 0001' },
-      'web_attention',
-    );
+    // E-mail only: a typed mobile needs a WhatsApp authentication code, not configured in this harness (unit-tested).
+    await confirmContact(h, orderId, { contact_email: 'pg.final@example.com' }, 'web_attention');
     const issued = await h.call('web_attention', 'issue_charge', { quote_id: quoteId });
     expect(issued.ok).toBe(true);
     await payQuote(h, quoteId);

@@ -9,6 +9,8 @@ import {
   kaiaWebhook,
   paidData,
   payQuote,
+  verifyContactEmail,
+  verifyLeadContact,
 } from '../helpers/harness.js';
 import { TEST_BOB_PRICES } from '../helpers/invoicing.js';
 
@@ -42,6 +44,9 @@ async function chargedOrder(h: Harness, billing: Record<string, unknown> | null 
     channel: 'email',
     handle: `cliente+inv${++seq}@example.com`,
   });
+  await verifyLeadContact(h, lead.data.lead_id);
+  // The NIT buyer's invoice e-mail is verified in the conversation too.
+  await verifyContactEmail(h, lead.data.lead_id, NIT_BUYER.invoice_email);
   const q = await h.call('sales', 'create_quote', {
     lead_id: lead.data.lead_id,
     product_type: 'workspace',
@@ -204,6 +209,9 @@ async function pendingQuote(h: Harness) {
     channel: 'email',
     handle: `cliente+ntc${++seq}@example.com`,
   });
+  await verifyLeadContact(h, lead.data.lead_id);
+  // The NIT buyer's invoice e-mail is verified in the conversation too.
+  await verifyContactEmail(h, lead.data.lead_id, NIT_BUYER.invoice_email);
   const q = await h.call('sales', 'create_quote', {
     lead_id: lead.data.lead_id,
     product_type: 'workspace',
@@ -301,6 +309,9 @@ describe('Reseller provider pending-balance notice × invoice choice (billing id
     const order = await h.repos.orders.get(first.orderId);
     const customer = await h.repos.customers.getByLead(order!.leadId);
     h.rcClient?.setBalance(0);
+    await verifyLeadContact(h, order!.leadId);
+    // The NIT buyer's invoice e-mail is verified in the conversation too.
+    await verifyContactEmail(h, order!.leadId, NIT_BUYER.invoice_email);
     const q = await h.call('sales', 'create_quote', {
       lead_id: order!.leadId,
       product_type: 'workspace',

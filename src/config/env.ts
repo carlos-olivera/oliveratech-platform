@@ -521,6 +521,18 @@ const schema = z
         .regex(/^[a-z0-9_]{1,512}$/, 'WhatsApp template names are lowercase letters, digits and _')
         .optional(),
     ),
+    /**
+     * Approved WhatsApp AUTHENTICATION template (copy-code button) that delivers the one-time code verifying a mobile
+     * typed in the web chat (contact verification). Empty = typed mobiles cannot be verified: the web flow continues
+     * with the verified e-mail only (phone_verification_unavailable). Sent only while WhatsApp Manager reports it
+     * APPROVED with category AUTHENTICATION; needs WHATSAPP_ENABLED=true.
+     */
+    WHATSAPP_CONTACT_CODE_TEMPLATE: unsetIfEmpty(
+      z
+        .string()
+        .regex(/^[a-z0-9_]{1,512}$/, 'WhatsApp template names are lowercase letters, digits and _')
+        .optional(),
+    ),
 
     // Wholesaler (reseller provider) balance gate — docs/reseller-provider-balance.md. Inert unless OT_RC_ENABLED=true.
     OT_RC_ENABLED: bool.default(false),
@@ -777,6 +789,8 @@ const schema = z
       req(!!c.EMBEDDINGS_API_KEY, 'EMBEDDINGS_API_KEY', 'required for openai-compatible embeddings');
       req(!!c.EMBEDDINGS_MODEL, 'EMBEDDINGS_MODEL', 'required for openai-compatible embeddings');
     }
+    if (c.WHATSAPP_CONTACT_CODE_TEMPLATE)
+      req(c.WHATSAPP_ENABLED, 'WHATSAPP_CONTACT_CODE_TEMPLATE', 'requires WHATSAPP_ENABLED=true');
     if (c.WHATSAPP_ENABLED) {
       for (const k of [
         'WHATSAPP_VERIFY_TOKEN',

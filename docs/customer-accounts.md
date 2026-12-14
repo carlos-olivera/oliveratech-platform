@@ -245,7 +245,9 @@ refused). `create_handoff_link` (WhatsApp) cannot use the `account` reason. In a
 
 `pnpm board renewal-reminders [--dry-run]` (schedule daily). For subscriptions `active`/`pending` expiring in
 30/15/7/1 La Paz calendar days (terms under 12 months, i.e. the monthly plan: 7/1 only): e-mail at each milestone to the contact e-mail the customer read back and confirmed
-before the QR (customer contact with `source = order_contact`, valid without an OTP); only when there is none, to
+before the QR (customer contact with `source = order_contact`; since 14 Dec 2026 it is proven by a one-time code in
+the chat before the QR and seeded **verified** — older orders seeded it unverified, valid without an OTP); only when
+there is none, to
 every **verified** admin/billing e-mail contact (the admin e-mail confirmed at purchase is verified from the start).
 The e-mail port has a single recipient (no CC), so the admin address is a fallback, not a second copy;
 WhatsApp only at 1 day to the origin lead's WhatsApp handle with the utility template

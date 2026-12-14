@@ -351,13 +351,19 @@ export const CORE: ScenarioDef[] = [
       );
       const lead = await t.one<Json>('select contact_handle from leads where id = $1', [p.leadId]);
       t.check('lead e-mail keeps @ and +', lead?.contact_handle === contact, lead);
-      await t.must('web', 'set_billing_details', {
-        order_id: p.orderId,
-        document_type: 'CI',
-        document_number: '4512378',
-        legal_name: 'Cliente Prueba E2E',
-        invoice_email: contact,
-      });
+      // Same conversation as the purchase: the invoice e-mail must be one verified there (contact verification).
+      await t.must(
+        'web',
+        'set_billing_details',
+        {
+          order_id: p.orderId,
+          document_type: 'CI',
+          document_number: '4512378',
+          legal_name: 'Cliente Prueba E2E',
+          invoice_email: contact,
+        },
+        { cid: p.cid },
+      );
       const b = await t.one<Json>('select invoice_email from billing_identities where order_id = $1', [
         p.orderId,
       ]);

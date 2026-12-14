@@ -47,6 +47,7 @@ import type { WorkspaceSetup } from '../../domain/workspace-setup.js';
 import type { InvoiceJobPatch, Repos, TransactionRunner } from '../../ports/repositories.js';
 import type { OrderContact } from '../../domain/order-contact.js';
 import type { OrderLookupCode } from '../../domain/order-lookup-code.js';
+import type { ContactVerification } from '../../domain/contact-verification.js';
 import type { Queryable } from './db.js';
 
 /* eslint-disable @typescript-eslint/no-explicit-any -- row mappers convert untyped pg rows */
@@ -469,8 +470,26 @@ const toOrderContact = (r: Row): OrderContact => ({
   phone: r.phone,
   phoneSource: r.phone_source,
   confirmedAt: d(r.confirmed_at),
+  emailVerifiedAt: dn(r.email_verified_at),
+  phoneVerifiedAt: dn(r.phone_verified_at),
   createdAt: d(r.created_at),
   updatedAt: d(r.updated_at),
+});
+
+const toContactVerification = (r: Row): ContactVerification => ({
+  id: r.id,
+  leadId: r.lead_id,
+  conversationKeyHash: r.conversation_key_hash,
+  channel: r.channel,
+  valueHash: r.value_hash,
+  codeHash: r.code_hash,
+  createdAt: d(r.created_at),
+  expiresAt: d(r.expires_at),
+  attempts: Number(r.attempts),
+  maxAttempts: Number(r.max_attempts),
+  verifiedAt: dn(r.verified_at),
+  verifiedUntil: dn(r.verified_until),
+  invalidatedAt: dn(r.invalidated_at),
 });
 
 const toWorkspaceSetup = (r: Row): WorkspaceSetup => ({
@@ -3167,11 +3186,24 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
       get: (orderId) => one('SELECT * FROM order_contacts WHERE order_id = $1', [orderId], toOrderContact),
       async upsert(c) {
         await q(
-          `INSERT INTO order_contacts (order_id, email, phone, phone_source, confirmed_at, created_at, updated_at)
-           VALUES ($1,$2,$3,$4,$5,$6,$7)
+          `INSERT INTO order_contacts (order_id, email, phone, phone_source, confirmed_at, email_verified_at,
+             phone_verified_at, created_at, updated_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
            ON CONFLICT (order_id) DO UPDATE SET email = EXCLUDED.email, phone = EXCLUDED.phone,
-             phone_source = EXCLUDED.phone_source, confirmed_at = EXCLUDED.confirmed_at, updated_at = EXCLUDED.updated_at`,
-          [c.orderId, c.email, c.phone, c.phoneSource, c.confirmedAt, c.createdAt, c.updatedAt],
+             phone_source = EXCLUDED.phone_source, confirmed_at = EXCLUDED.confirmed_at,
+             email_verified_at = EXCLUDED.email_verified_at, phone_verified_at = EXCLUDED.phone_verified_at,
+             updated_at = EXCLUDED.updated_at`,
+          [
+            c.orderId,
+            c.email,
+            c.phone,
+            c.phoneSource,
+            c.confirmedAt,
+            c.emailVerifiedAt,
+            c.phoneVerifiedAt,
+            c.createdAt,
+            c.updatedAt,
+          ],
         );
       },
       async deleteForOrders(ids) {
@@ -3189,6 +3221,113 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
           [email, since],
         );
         return r.rows[0] ? String(r.rows[0].id) : null;
+      },
+    },
+    contactVerifications: {
+      async insert(v) {
+        try {
+          await q(
+            `INSERT INTO contact_verifications (id, lead_id, conversation_key_hash, channel, value_hash, code_hash,
+               created_at, expires_at, attempts, max_attempts, verified_at, verified_until, invalidated_at)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+            [
+              v.id,
+              v.leadId,
+              v.conversationKeyHash,
+              v.channel,
+              v.valueHash,
+              v.codeHash,
+              v.createdAt,
+              v.expiresAt,
+              v.attempts,
+              v.maxAttempts,
+              v.verifiedAt,
+              v.verifiedUntil,
+              v.invalidatedAt,
+            ],
+          );
+        } catch (e) {
+          if (isUniqueViolation(e)) throw new DomainError('conflict', 'Duplicate record (contact code)');
+          throw e;
+        }
+      },
+      async invalidateOpen(leadId, conv, channel, at) {
+        await q(
+          `UPDATE contact_verifications SET invalidated_at = $4
+           WHERE lead_id = $1 AND conversation_key_hash = $2 AND channel = $3
+             AND verified_at IS NULL AND invalidated_at IS NULL`,
+          [leadId, conv, channel, at],
+        );
+      },
+      latestPending: (leadId, conv, channel) =>
+        one(
+          `SELECT * FROM contact_verifications
+           WHERE lead_id = $1 AND conversation_key_hash = $2 AND ($3::text IS NULL OR channel = $3::text)
+             AND verified_at IS NULL AND invalidated_at IS NULL
+           ORDER BY created_at DESC, id DESC LIMIT 1`,
+          [leadId, conv, channel],
+          toContactVerification,
+        ),
+      registerAttempt: (id, now) =>
+        one(
+          `UPDATE contact_verifications SET attempts = attempts + 1
+           WHERE id = $1 AND verified_at IS NULL AND invalidated_at IS NULL AND expires_at > $2
+             AND attempts < max_attempts
+           RETURNING *`,
+          [id, now],
+          toContactVerification,
+        ),
+      async markVerified(id, at, until) {
+        const r = await q(
+          `UPDATE contact_verifications SET verified_at = $2, verified_until = $3
+           WHERE id = $1 AND verified_at IS NULL AND invalidated_at IS NULL`,
+          [id, at, until],
+        );
+        return (r.rowCount ?? 0) === 1;
+      },
+      listVerified: (leadId, conv, channel, now, valueHash) =>
+        many(
+          `SELECT * FROM contact_verifications
+           WHERE lead_id = $1 AND conversation_key_hash = $2 AND channel = $3 AND verified_until > $4
+             AND ($5::text IS NULL OR value_hash = $5::text)
+           ORDER BY created_at DESC, id DESC`,
+          [leadId, conv, channel, now, valueHash ?? null],
+          toContactVerification,
+        ),
+      async countForValueSince(channel, valueHash, since) {
+        const r = await q(
+          `SELECT count(*)::int AS n FROM contact_verifications
+           WHERE channel = $1 AND value_hash = $2 AND created_at >= $3`,
+          [channel, valueHash, since],
+        );
+        return Number(r.rows[0]?.n ?? 0);
+      },
+      async countForConversationSince(conv, since) {
+        const r = await q(
+          `SELECT count(*)::int AS n FROM contact_verifications
+           WHERE conversation_key_hash = $1 AND created_at >= $2`,
+          [conv, since],
+        );
+        return Number(r.rows[0]?.n ?? 0);
+      },
+      async sumAttemptsForValueSince(channel, valueHash, since) {
+        const r = await q(
+          `SELECT coalesce(sum(attempts), 0)::int AS n FROM contact_verifications
+           WHERE channel = $1 AND value_hash = $2 AND created_at >= $3`,
+          [channel, valueHash, since],
+        );
+        return Number(r.rows[0]?.n ?? 0);
+      },
+      async deleteForLead(leadId) {
+        await q('DELETE FROM contact_verifications WHERE lead_id = $1', [leadId]);
+      },
+      async deleteExpiredBefore(before) {
+        const r = await q(
+          `DELETE FROM contact_verifications
+           WHERE expires_at < $1 AND (verified_until IS NULL OR verified_until < $1)`,
+          [before],
+        );
+        return r.rowCount ?? 0;
       },
     },
     orderLookupCodes: {

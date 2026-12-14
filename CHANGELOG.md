@@ -7,6 +7,48 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+### Added: contact verification by one-time code (owner rule, 14 Dec 2026)
+
+«Un correo siempre se verifica por OTP. Un celular que se ingresa desde la web se verifica por OTP. Solo el celular que
+se ingresa desde WhatsApp no se verifica.» Prevents a mistyped e-mail from receiving the invoice and purchase data
+while the customer cannot sign in to "Mi cuenta".
+
+- New MCP tools `send_contact_code` (e-mail, or a typed mobile) and `verify_contact_code` for `attention`,
+  `web_attention` and `sales` (capability `contact:verify`). The 6-digit code goes only to the customer (e-mail, or a
+  WhatsApp AUTHENTICATION template for mobiles); tool results never carry the code or its hash. Distinct errors:
+  `contact_code_invalid` (with `attempts_left`), `contact_code_expired`, `contact_code_attempts_exceeded` (`locked`
+  when the address hit `OTP_FAILURES_PER_EMAIL_DAY` today), `contact_code_not_requested`, `contact_code_rate_limited`,
+  `contact_code_send_failed`, `email_verification_unavailable`, `phone_verification_unavailable`; each with
+  `customer_message` (neutral Spanish, tú) and `next_step`.
+- Enforced in code: `create_quote` / `request_renewal_quote` refuse with `email_not_verified` until an e-mail is
+  verified in the conversation (checked after eligibility, price and policies, before anything is created; not needed
+  on WhatsApp with `OT_WA_REQUIRE_CONTACT_EMAIL=false`); `set_contact_details` accepts only verified e-mails and
+  verified typed mobiles (`email_not_verified` / `phone_not_verified`), the lead's own WhatsApp number is trusted (also
+  when typed out); `set_billing_details invoice_email` must be verified (portal: a verified e-mail of the account);
+  `issue_charge` refuses a contact without its verification stamp, even an optional mobile.
+- Binding: codes and proofs are bound to the lead and the conversation (`X-Correlation-Id`, else the agent identity +
+  lead); a proof lasts 24 h. A customer bound by "Mi cuenta" uses its verified account contacts. Reuses the portal OTP
+  machinery (`AUTH_CODE_PEPPER` HMACs, `otpCodeHash`, `AUTH_OTP_TTL_MINUTES`, `AUTH_OTP_MAX_ATTEMPTS`,
+  `AUTH_OTP_PER_EMAIL_15MIN` / `_DAY`, the daily wrong-code brake, the e-mail sender); plus 5 codes per conversation
+  per hour. All limits are counted in the database.
+- Migration `014_contact_verifications.sql`: table `contact_verifications` (HMACs only; one open code per lead,
+  conversation and channel) and `order_contacts.email_verified_at` / `phone_verified_at`. Erasure deletes the lead's
+  rows; `pnpm privacy:purge` deletes rows whose code and proof ended (kept ≥ 24 h).
+- Verified purchase contacts are seeded into the account as **verified** contacts; the invoice goes to the order's
+  verified contact e-mail when no invoice e-mail was given (before the account contacts and the lead handle).
+- Mobile codes: port `PhoneCodeSender` with a WhatsApp adapter that sends the AUTHENTICATION template
+  `WHATSAPP_CONTACT_CODE_TEMPLATE` (new, optional, needs `WHATSAPP_ENABLED`; checked APPROVED/AUTHENTICATION before
+  each send). Unset (default): typed mobiles answer `phone_verification_unavailable`, the web contact request no
+  longer offers a mobile (`CONTACT_REQUEST_WEB_EMAIL_ONLY_ES`) and the purchase continues with the verified e-mail.
+- Without `AUTH_CODE_PEPPER` or an e-mail sender no quote can be created (`email_verification_unavailable`); a warning
+  is logged at boot.
+- Agent prompts (sales, attention, support, ElevenLabs web), KB examples (how to buy, sales script, Workspace terms),
+  README, ARCHITECTURE, PRIVACY, threat model §23, channel, WhatsApp, deployment, invoicing and customer-account docs.
+- Tests: new `contact-verification.test.ts` (code → verify → quote → QR → verified payment → invoice e-mailed to the
+  verified address → "Mi cuenta" sign-in with that address; every refusal path), integration test
+  `contact-verifications-postgres.test.ts`; the test harness verifies the e-mails it uses (enforcement unchanged).
+  The e2e runner verifies the e-mail before each quote.
+
 ### Added: payment feedback and resume for the website chat widget
 
 - `GET /public/web-agent/payment-status?cid=<ElevenLabs conversation id>`: the widget polls it to learn that the QR

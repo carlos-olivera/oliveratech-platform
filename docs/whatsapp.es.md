@@ -230,6 +230,14 @@ pnpm board whatsapp-usage 2026-12
 El agente web (rol `web_attention`) no tiene ninguna de las herramientas de la cola de trabajo; ve una
 conversación de WhatsApp solo mediante un token de traspaso válido (`resume_handoff`).
 
+Verificación de contacto (regla del dueño, 14 dic 2026): el número de WhatsApp de la conversación se acepta tal cual
+(`use_whatsapp_number=true`, sin código); todo correo se verifica con un código de 6 dígitos enviado a ese correo
+(`send_contact_code` → `verify_contact_code`), y cualquier otro celular que escriba el cliente, con un código enviado
+por la plantilla AUTHENTICATION `WHATSAPP_CONTACT_CODE_TEMPLATE` (categoría AUTHENTICATION, botón para copiar el
+código, aprobada en WhatsApp Manager; se comprueba APPROVED antes de cada envío). Mientras no esté configurada o
+aprobada, un celular escrito responde `phone_verification_unavailable` y la compra sigue con el número de WhatsApp y el
+correo verificado.
+
 ### Traspaso a la web (ahorrar mensajes de WhatsApp, ofrecer voz)
 
 WhatsApp es el canal de soporte; el panel web (chat + voz) es el principal. Traspasa la conversación cuando se

@@ -99,8 +99,9 @@ describe('customer at the first paid order', () => {
       addMonthsLaPaz(r.subscription!.startsAt, 12).toISOString(),
     );
     const contacts = await h.repos.contacts.listForCustomer(r.customer.id);
-    expect(contacts.map((c) => [c.kind, c.value, c.role, c.verifiedAt])).toEqual([
-      ['email', 'cliente@example.com', 'admin', null],
+    // The purchase contact e-mail was proven by a one-time code before the QR (owner rule, 14 Dec 2026): verified.
+    expect(contacts.map((c) => [c.kind, c.value, c.role, c.verifiedAt !== null])).toEqual([
+      ['email', 'cliente@example.com', 'admin', true],
     ]);
     const docs = await h.repos.invoices.listForCustomer(r.customer.id);
     expect(docs.map((d) => d.kind)).toEqual(['receipt']);
@@ -155,8 +156,9 @@ describe('customer at the first paid order', () => {
       ['email', TEST_CONTACT_EMAIL, 'order_contact'],
       ['email', 'admin@example-customer.test', null],
     ]);
-    // The admin e-mail confirmed at purchase counts as verified; the purchase contacts are confirmed, not verified.
-    expect(contacts.map((c) => c.verifiedAt !== null)).toEqual([false, false, true]);
+    // The admin e-mail confirmed at purchase counts as verified; the purchase contacts are verified too: the WhatsApp
+    // number by WhatsApp itself, the e-mail by a one-time code (owner rule, 14 Dec 2026).
+    expect(contacts.map((c) => c.verifiedAt !== null)).toEqual([true, true, true]);
   });
 
   it('a payment held for review creates the customer only; the board applies it explicitly', async () => {
@@ -657,13 +659,13 @@ describe('owner decisions of 6 Dec 2026', () => {
     expect(conf.ok).toBe(true);
   }
 
-  it('5: the admin e-mail confirmed at purchase is verified; a lead handle that is not it stays unverified', async () => {
+  it('5: the admin e-mail confirmed at purchase is verified; so is the contact e-mail proven by a code', async () => {
     const h = await createHarness();
     const r = await paidCustomer(h, { handle: 'cliente@example.com' });
     await confirmAdmin(h, r.orderId, 'Admin@example-customer.test');
     const contacts = await h.repos.contacts.listForCustomer(r.customer.id);
     expect(contacts.map((c) => [c.value, c.verifiedAt !== null])).toEqual([
-      ['cliente@example.com', false],
+      ['cliente@example.com', true],
       ['admin@example-customer.test', true],
     ]);
   });
@@ -675,10 +677,10 @@ describe('owner decisions of 6 Dec 2026', () => {
     await confirmAdmin(h, r.orderId, 'admin@example-customer.test');
     const contacts = await h.repos.contacts.listForCustomer(r.customer.id);
     // The handle is on the new domain, so the purchase contact (set_contact_details) is another address: it is
-    // seeded unverified next to it.
+    // seeded next to it, verified (proven by a one-time code before the QR).
     expect(contacts.map((c) => [c.value, c.verifiedAt !== null])).toEqual([
       ['admin@example-customer.test', true],
-      [TEST_CONTACT_EMAIL, false],
+      [TEST_CONTACT_EMAIL, true],
     ]);
   });
 

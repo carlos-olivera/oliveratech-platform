@@ -63,13 +63,23 @@ WhatsApp number and, while `OT_WA_REQUIRE_CONTACT_EMAIL=true` (default), also ne
 payment/activation notices (the web chat has no outbound push, so the payment confirmation of a web purchase is
 e-mailed to it; the confirmed e-mail is the transactional opt-in for that notice), the renewal reminders (the contact
 e-mail is their primary target; the verified admin/billing e-mails only when there is none) and the extra-payment
-e-mail; after the verified payment they are copied to the customer account as **unverified** contacts marked
-`source = order_contact` (if not already there). Agents only ever see them masked;
+e-mail; after the verified payment they are copied to the customer account marked `source = order_contact` (if not
+already there), **verified** when the order carries the proof of a one-time code (or it is the lead's own WhatsApp
+number), unverified for orders recorded before 14 Dec 2026. Agents only ever see them masked;
 they never appear in logs, the audit trail or analytics. `find_my_order` (a customer asking about a purchase from a
 new chat) uses the contact e-mail as a second factor and returns only a coarse status — no e-mail, phone, name, NIT,
 amount, plan, ids or QR links; a wrong e-mail answers exactly like an unknown domain, and lookups are rate-limited
 per conversation and per domain. The visible order reference (12 characters, in our e-mails and the payment
 description «Pedido …») plus the domain is also accepted.
+
+**Contact verification codes (`contact_verifications`).** Every e-mail of a purchase (and a mobile typed in the web
+chat) is proven by a 6-digit code before it is used (`send_contact_code` → the customer types it → `verify_contact_code`;
+owner rule, 14 Dec 2026). Only HMACs are stored (with `AUTH_CODE_PEPPER`: of the address, of the code bound to the row,
+of the conversation key) plus the lead id, channel, times (code valid 10 minutes, proof 24 h) and attempt count — never
+the address, the code or the conversation id. Rows are deleted by `pnpm privacy:purge` once both the code and the proof
+ended (kept at least 24 h for the per-address limits) and with the lead on erasure. The order contact keeps only when it
+was verified (`order_contacts.email_verified_at` / `phone_verified_at`). Mobile codes go by a WhatsApp authentication
+template only when `WHATSAPP_CONTACT_CODE_TEMPLATE` is configured.
 
 **One-time lookup codes (`order_lookup_codes`).** For a customer in a new chat who only remembers the contact e-mail,
 `send_order_lookup_code` e-mails a 6-digit code to that address if a recent order has it as confirmed contact e-mail;

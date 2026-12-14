@@ -259,7 +259,9 @@ cliente.
 
 `pnpm board renewal-reminders [--dry-run]` (programarlo a diario). Para suscripciones `active`/`pending` que vencen
 en 30/15/7/1 días calendario de La Paz (plazos menores a 12 meses, es decir el plan mensual: solo 7/1): correo en cada hito al correo de contacto que el cliente
-leyó de vuelta y confirmó antes del QR (contacto del cliente con `source = order_contact`, válido sin OTP); solo si no
+leyó de vuelta y confirmó antes del QR (contacto del cliente con `source = order_contact`; desde el 14 dic 2026 se
+comprueba con un código de un solo uso en el chat antes del QR y se guarda **verificado** — los pedidos anteriores lo
+guardaron sin verificar, válido sin OTP); solo si no
 hay ninguno, a cada contacto de correo admin/billing **verificado** (el correo de administración confirmado en la
 compra está verificado desde el inicio). El puerto de correo tiene un solo destinatario (sin CC), así que la
 dirección del administrador es un respaldo, no una segunda copia; WhatsApp solo a 1 día, al identificador de WhatsApp del lead de origen, con la

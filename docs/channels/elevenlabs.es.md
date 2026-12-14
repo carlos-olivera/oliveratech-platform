@@ -45,8 +45,8 @@ ElevenLabs.
 `web_attention` = `attention` **sin** la cola de trabajo de WhatsApp (`list_pending_conversations`,
 `read_conversation`, `mark_conversation_handled`) y sin `create_handoff_link`, **más** `resume_handoff` y el
 camino de compra con dinero (`create_quote`, `get_quote`, `accept_quote_terms`, `accept_activation_notice`,
-`issue_charge`, `confirm_provisioning_data`; como `attention` tiene `set_contact_details`, `find_my_order` y
-`send_order_lookup_code`) y las herramientas de cuenta de cliente (`get_customer_account`,
+`issue_charge`, `confirm_provisioning_data`; como `attention` tiene `set_contact_details`, `send_contact_code`,
+`verify_contact_code`, `find_my_order` y `send_order_lookup_code`) y las herramientas de cuenta de cliente (`get_customer_account`,
 `list_subscriptions`, `request_renewal_quote`, `request_account_change`), que funcionan solo en una conversación
 abierta desde Mi cuenta mediante un traspaso con alcance de cliente
 ([../customer-accounts.es.md](../customer-accounts.es.md)). Por lo tanto, el agente web nunca puede explorar
@@ -263,3 +263,17 @@ web) y cuenta como `sent` solo si el proveedor de correo lo aceptó; si no, qued
 A un cliente que vuelve en un chat nuevo después de pagar se le responde con `find_my_order` (enlace del QR del
 contexto de la visita, referencia del pedido + dominio, dominio + correo de contacto, o un código de un solo uso
 enviado por correo con `send_order_lookup_code`; el código queda ligado al `X-Correlation-Id` de la conversación).
+
+## Verificación de contacto (regla del dueño, 14 dic 2026)
+
+Antes de `create_quote` el agente web verifica el correo del cliente en la conversación: `send_contact_code` envía un
+código de 6 dígitos por correo (nunca se devuelve al agente), el cliente lo escribe en el chat (o lo dicta en una
+llamada) y `verify_contact_code` lo comprueba. El código y la prueba quedan ligados al lead y al `X-Correlation-Id` de
+esta conversación: un chat nuevo (también al reabrir con `web_resume`) verifica de nuevo antes de otra cotización; un
+pedido cuyo contacto ya se verificó conserva su sello. `create_quote`, `set_contact_details`, un `invoice_email` e
+`issue_charge` rechazan direcciones sin verificar (`email_not_verified`); un celular escrito necesita su propio código
+(`phone_not_verified`) y, mientras no haya una plantilla de autenticación de WhatsApp configurada
+(`WHATSAPP_CONTACT_CODE_TEMPLATE`), el agente sigue solo con el correo (`phone_verification_unavailable`). Los errores
+son distintos (`contact_code_invalid`, `contact_code_expired`, `contact_code_attempts_exceeded`,
+`contact_code_rate_limited`, `contact_code_not_requested`, `contact_code_send_failed`) y cada uno trae
+`customer_message` + `next_step`.

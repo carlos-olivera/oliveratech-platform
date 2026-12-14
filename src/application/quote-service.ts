@@ -47,6 +47,12 @@ export interface CreateQuoteInput {
    * subscription is the lead's own active one for the same domain.
    */
   renewalOf?: string | null;
+  /**
+   * Internal only (the MCP tools, never an argument): contact verification of the conversation (owner rule,
+   * 14 Dec 2026) — run after eligibility, term and price checks and before anything is created, so a domain that is
+   * not sellable gets its own answer first. Throws (email_not_verified …) to refuse.
+   */
+  contactGate?: (() => Promise<void>) | null;
 }
 
 /**
@@ -214,6 +220,10 @@ export class QuoteService {
       plugin.type,
       input.locale ?? lead.locale,
     );
+
+    // 4. The customer's e-mail must be verified in this conversation before a quote exists (nothing created
+    // otherwise). Last of the read-only checks, so a domain or product that cannot be sold gets its own answer first.
+    if (input.contactGate) await input.contactGate();
 
     const now = clock.now();
     const orderId = ids.next('ord');

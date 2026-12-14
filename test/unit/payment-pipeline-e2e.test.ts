@@ -20,6 +20,8 @@ import {
   createHarness,
   type Harness,
   kaiaWebhook,
+  lastContactCode,
+  lastPhoneCode,
   paidCustomer,
   paidData,
   RecordingAnalyticsSink,
@@ -39,6 +41,8 @@ const CONTACT_EMAIL = 'cliente.contacto@example.com';
 const CONTACT_PHONE_TYPED = '7000-0000';
 const CONTACT_PHONE = '+59170000000';
 const TEMPLATE = 'service_activated';
+/** WhatsApp AUTHENTICATION template of the mobile verification code (WHATSAPP_CONTACT_CODE_TEMPLATE). */
+const CODE_TEMPLATE = 'contact_code';
 const PAY_THEN_TELL = 'Cuando pagues, escríbeme "ya pagué" y te confirmo.';
 const PAY_THEN_TELL_WEB =
   'Cuando pagues, te confirmo aquí mismo. Si no ves la confirmación en unos minutos, escríbeme "ya pagué".';
@@ -61,13 +65,29 @@ async function webHarness() {
     analyticsSink: analytics,
     // Production-shaped ids (`ord_<uuid>`): the visible order reference is their last 12 characters.
     ids: uuidIds,
+    // A typed mobile is verified by a WhatsApp authentication code.
+    phoneCodesTemplate: CODE_TEMPLATE,
   });
   h.waTemplates?.set(TEMPLATE, 'APPROVED');
   return { h, analytics };
 }
 
-/** Starter, 1 month, the example domain: lead → prices → eligibility → quote → policies → admin e-mail → billing. */
+/** The customer's e-mail verified in THIS conversation: code e-mailed, typed back in the chat (owner rule, 14 Dec). */
+async function verifyEmailInChat(h: Harness, chat: ReturnType<typeof conversation>, leadId: string) {
+  const sent = await chat('send_contact_code', { lead_id: leadId, channel: 'email', email: CONTACT_EMAIL });
+  expect(sent.ok).toBe(true);
+  if (sent.data.status === 'already_verified') return;
+  expect(sent.data.status).toBe('code_sent');
+  const v = await chat('verify_contact_code', { lead_id: leadId, code: lastContactCode(h, CONTACT_EMAIL) });
+  expect(v.data?.status).toBe('verified');
+}
+
+/**
+ * Starter, 1 month, the example domain: lead → prices → eligibility → e-mail verified by a code → quote → policies →
+ * admin e-mail → billing.
+ */
 async function startPurchase(
+  h: Harness,
   chat: ReturnType<typeof conversation>,
   o: { channel?: string; handle?: string } = {},
 ) {
@@ -81,6 +101,7 @@ async function startPurchase(
   expect(prices.data.items.length).toBeGreaterThan(0);
   const elig = await chat('check_eligibility', { product_type: 'workspace', facts: { domain: DOMAIN } });
   expect(elig.ok).toBe(true);
+  await verifyEmailInChat(h, chat, lead.data.lead_id);
   const q = await chat('create_quote', {
     lead_id: lead.data.lead_id,
     product_type: 'workspace',
@@ -180,7 +201,7 @@ describe('payment pipeline end to end (web agent, incident 2026-12-11)', () => {
   it('contact before the QR → payment → «ya pagué» in the same and in a new chat; notices to the contact; no PII anywhere', async () => {
     const { h, analytics } = await webHarness();
     const chat = conversation(h, 'conv_web_purchase_0001');
-    const p = await startPurchase(chat);
+    const p = await startPurchase(h, chat);
 
     // Questions in order: admin e-mail → invoice → contact. The QR waits for the contact.
     const refused = await chat('issue_charge', { quote_id: p.quoteId });
@@ -223,6 +244,27 @@ describe('payment pipeline end to end (web agent, incident 2026-12-11)', () => {
     });
     expect(unconfirmed.error.code).toBe('invalid_input');
 
+    // The typed mobile needs its own code (WhatsApp authentication template): refused until verified.
+    const unverifiedPhone = await chat('set_contact_details', {
+      order_id: p.orderId,
+      contact_email: CONTACT_EMAIL,
+      contact_phone: CONTACT_PHONE_TYPED,
+      customer_confirmed: true,
+    });
+    expect(unverifiedPhone.error.code).toBe('phone_not_verified');
+    const phoneSent = await chat('send_contact_code', {
+      lead_id: p.leadId,
+      channel: 'phone',
+      phone: CONTACT_PHONE_TYPED,
+    });
+    expect(phoneSent.data).toMatchObject({ status: 'code_sent', phone_masked: '+59…00' });
+    const phoneOk = await chat('verify_contact_code', {
+      lead_id: p.leadId,
+      channel: 'phone',
+      code: lastPhoneCode(h, CONTACT_PHONE),
+    });
+    expect(phoneOk.data.status).toBe('verified');
+
     const saved = await chat('set_contact_details', {
       order_id: p.orderId,
       contact_email: ` ${CONTACT_EMAIL.toUpperCase()} `,
@@ -232,7 +274,13 @@ describe('payment pipeline end to end (web agent, incident 2026-12-11)', () => {
     expect(saved.ok).toBe(true);
     expect(saved.data).toEqual({
       status: 'saved',
-      contact: { email_masked: 'c***@example.com', phone_masked: '+59…00', phone_source: 'customer' },
+      contact: {
+        email_masked: 'c***@example.com',
+        phone_masked: '+59…00',
+        phone_source: 'customer',
+        email_verified: true,
+        phone_verified: true,
+      },
       next_step: `Call issue_charge with quote_id ${p.quoteId}.`,
     });
     expect(JSON.stringify(saved)).not.toContain(CONTACT_EMAIL);
@@ -294,13 +342,13 @@ describe('payment pipeline end to end (web agent, incident 2026-12-11)', () => {
     const wa = (h.wa?.sent ?? []).filter((m) => m.type === 'template');
     expect(wa).toHaveLength(1);
     expect(wa[0]?.to).toBe(CONTACT_PHONE);
-    // The account now knows the contact (unverified): renewals and reminders reach it.
+    // The account now knows the contact, verified (both proven by a code): renewals, reminders and sign-in reach it.
     const customer = (await h.repos.customers.getByLead(p.leadId))!;
     const contacts = await h.repos.contacts.listForCustomer(customer.id);
     expect(contacts.map((c) => [c.kind, c.value, c.verifiedAt !== null])).toEqual(
       expect.arrayContaining([
-        ['email', CONTACT_EMAIL, false],
-        ['phone', CONTACT_PHONE, false],
+        ['email', CONTACT_EMAIL, true],
+        ['phone', CONTACT_PHONE, true],
       ]),
     );
 
@@ -421,7 +469,7 @@ describe('payment pipeline end to end (web agent, incident 2026-12-11)', () => {
   it('a legacy order (no stored contact) is found by domain only', async () => {
     const { h } = await webHarness();
     const chat = conversation(h, 'conv_web_legacy_00001');
-    const p = await startPurchase(chat);
+    const p = await startPurchase(h, chat);
     await confirmContact(h, p.orderId, { contact_email: CONTACT_EMAIL }, 'web_attention');
     expect((await chat('issue_charge', { quote_id: p.quoteId })).ok).toBe(true);
     // Orders created before contact details existed have no order_contacts row.
@@ -477,7 +525,7 @@ describe('payment pipeline end to end (web agent, incident 2026-12-11)', () => {
   it('WhatsApp lead, OT_WA_REQUIRE_CONTACT_EMAIL=true (default): the QR waits for the confirmed number AND a contact e-mail', async () => {
     const { h } = await webHarness();
     const chat = conversation(h, 'conv_wa_sales_0000001', 'sales');
-    const p = await startPurchase(chat, { channel: 'whatsapp', handle: '+59170000001' });
+    const p = await startPurchase(h, chat, { channel: 'whatsapp', handle: '+59170000001' });
     const refused = await chat('issue_charge', { quote_id: p.quoteId });
     expect(refused.error.code).toBe('datos_contacto_faltantes');
     expect(refused.error.details).toMatchObject({
@@ -518,6 +566,9 @@ describe('payment pipeline end to end (web agent, incident 2026-12-11)', () => {
       email_masked: expect.stringMatching(/^c.*@example\.com$/),
       phone_masked: '+59…01',
       phone_source: 'whatsapp',
+      email_verified: true,
+      // The WhatsApp sender's own number is trusted as is (no code).
+      phone_verified: true,
     });
     expect((await chat('issue_charge', { quote_id: p.quoteId })).ok).toBe(true);
   });
@@ -530,7 +581,7 @@ describe('payment pipeline end to end (web agent, incident 2026-12-11)', () => {
       rules: { waRequireContactEmail: false },
     });
     const chat = conversation(h, 'conv_wa_sales_0000002', 'sales');
-    const p = await startPurchase(chat, { channel: 'whatsapp', handle: '+59170000001' });
+    const p = await startPurchase(h, chat, { channel: 'whatsapp', handle: '+59170000001' });
     const refused = await chat('issue_charge', { quote_id: p.quoteId });
     expect(refused.error.details).toMatchObject({
       channel: 'whatsapp',
@@ -545,14 +596,20 @@ describe('payment pipeline end to end (web agent, incident 2026-12-11)', () => {
       use_whatsapp_number: true,
       customer_confirmed: true,
     });
-    expect(ok.data.contact).toEqual({ email_masked: null, phone_masked: '+59…01', phone_source: 'whatsapp' });
+    expect(ok.data.contact).toEqual({
+      email_masked: null,
+      phone_masked: '+59…01',
+      phone_source: 'whatsapp',
+      email_verified: false,
+      phone_verified: true,
+    });
     expect((await chat('issue_charge', { quote_id: p.quoteId })).ok).toBe(true);
   });
 
   it('web: the mobile is optional (e-mail alone passes), the e-mail is required; WhatsApp-only flags are refused', async () => {
     const { h } = await webHarness();
     const chat = conversation(h, 'conv_web_variant_00001');
-    const p = await startPurchase(chat);
+    const p = await startPurchase(h, chat);
     const phoneOnly = await chat('set_contact_details', {
       order_id: p.orderId,
       contact_phone: '70000000',
@@ -586,6 +643,8 @@ describe('payment pipeline end to end (web agent, incident 2026-12-11)', () => {
       email_masked: 'c***@example.com',
       phone_masked: null,
       phone_source: null,
+      email_verified: true,
+      phone_verified: false,
     });
     expect((await chat('issue_charge', { quote_id: p.quoteId })).ok).toBe(true);
   });
@@ -608,7 +667,7 @@ describe('payment pipeline end to end (web agent, incident 2026-12-11)', () => {
   it('get_order_status: a quote id resolves; garbage gives order_not_found with a customer_message (no ids talk)', async () => {
     const { h } = await webHarness();
     const chat = conversation(h, 'conv_web_status_000001');
-    const p = await startPurchase(chat);
+    const p = await startPurchase(h, chat);
     const byQuote = await chat('get_order_status', { order_id: p.quoteId });
     expect(byQuote.ok).toBe(true);
     expect(byQuote.data.order_id).toBe(p.orderId);
@@ -648,7 +707,7 @@ describe('payment pipeline end to end (web agent, incident 2026-12-11)', () => {
   it('expired QR: get_order_status and find_my_order say expired', async () => {
     const { h } = await webHarness();
     const chat = conversation(h, 'conv_web_expired_00001');
-    const p = await startPurchase(chat);
+    const p = await startPurchase(h, chat);
     await confirmContact(h, p.orderId, { contact_email: CONTACT_EMAIL }, 'web_attention');
     const issued = await chat('issue_charge', { quote_id: p.quoteId });
     expect(issued.ok).toBe(true);

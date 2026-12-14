@@ -27,6 +27,7 @@ import {
   payQuote,
   TEST_FINANCE_EMAIL,
   TEST_FX,
+  verifyLeadContact,
 } from '../helpers/harness.js';
 
 /**
@@ -70,6 +71,7 @@ const rejects = async (p: Promise<unknown>, code: string, status?: number) => {
 let seq = 0;
 async function quote(h: Harness, o: { sku?: string; quantity?: number; termMonths?: number } = {}) {
   const lead = await h.call('sales', 'upsert_lead', { channel: 'email', handle: `c+${++seq}@example.com` });
+  await verifyLeadContact(h, lead.data.lead_id);
   return h.call('sales', 'create_quote', {
     lead_id: lead.data.lead_id,
     product_type: 'workspace',

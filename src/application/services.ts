@@ -10,6 +10,7 @@ import { ChannelUsageService } from './channel-usage-service.js';
 import { ChargeService, type ChargeServiceOptions } from './charge-service.js';
 import type { AppContext } from './context.js';
 import { CrmService } from './crm-service.js';
+import { ContactVerificationService } from './contact-verification-service.js';
 import { CustomerAuthService } from './customer-auth-service.js';
 import { FinanceService } from './finance-service.js';
 import { FulfillmentService } from './fulfillment-service.js';
@@ -69,6 +70,8 @@ export interface Services {
   orderContacts: OrderContactService;
   /** Coarse customer status of an order (find_my_order, get_order_status). */
   orderLookup: OrderLookupService;
+  /** One-time codes that prove a contact e-mail / typed mobile before it is used (owner rule, 14 Dec 2026). */
+  contactVerification: ContactVerificationService;
 }
 
 export function createServices(
@@ -107,7 +110,8 @@ export function createServices(
   const quotes = new QuoteService(ctx, rc);
   const charges = new ChargeService(ctx, chargeOpts, rc);
   const handoffs = new HandoffService(ctx);
-  const billing = new BillingIdentityService(ctx, crm);
+  const contactVerification = new ContactVerificationService(ctx);
+  const billing = new BillingIdentityService(ctx, crm, contactVerification);
   accounts = new AccountService(ctx, quotes, charges, handoffs, billing, rc);
   const invoicing = new InvoiceIssuanceService(ctx, accounts, messaging, billing);
   accounts.beforeManualInvoice = (chargeId, actor) => invoicing.prepareManualRecord(chargeId, actor);
@@ -146,7 +150,8 @@ export function createServices(
     invoicing,
     invoiceInbound,
     invoiceSmoke,
-    orderContacts: new OrderContactService(ctx),
+    orderContacts: new OrderContactService(ctx, contactVerification),
     orderLookup: new OrderLookupService(ctx),
+    contactVerification,
   };
 }

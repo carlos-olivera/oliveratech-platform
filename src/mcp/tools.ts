@@ -42,6 +42,8 @@ import {
   CONTACT_REQUEST_WHATSAPP_EMAIL_REQUIRED_ES,
 } from '../domain/order-contact.js';
 import { ORDER_STATUS_UNRESOLVED_MESSAGE_ES } from '../domain/order/customer-status.js';
+import type { ContactConversation } from '../application/contact-verification-service.js';
+import { EMAIL_CODE_SENT_ES, EMAIL_VERIFICATION_REQUEST_ES } from '../domain/contact-verification.js';
 
 /** Returned by confirm_provisioning_data: the invoice question is asked (verbatim) and answered before any record. */
 export const CONFIRMED_DATA_NEXT_STEP =
@@ -183,6 +185,19 @@ function sendNextStep(status: OutboxStatus): { next_step?: string } {
     default:
       return {};
   }
+}
+
+/**
+ * The conversation of a tool call for contact verification: the client's X-Correlation-Id (web conversation), else
+ * the agent identity, plus the customer bound to it by a "Mi cuenta" handoff (its verified contacts need no new code).
+ */
+async function contactConversation(c: ToolCallContext, s: Services): Promise<ContactConversation> {
+  const bound = await s.accounts.findBoundCustomer(c.identity, c.clientCorrelationId ?? null);
+  return {
+    agentId: c.identity.agentId,
+    clientCorrelationId: c.clientCorrelationId ?? null,
+    boundCustomerId: bound?.id ?? null,
+  };
 }
 
 const ORDER_ID_RE = /^ord_[A-Za-z0-9-]{1,76}$/;
@@ -459,7 +474,11 @@ export const TOOLS: readonly ToolDefinition[] = [
     name: 'create_quote',
     description:
       'Create a quote. Code checks eligibility, computes the amount from the price table, applies caps and attaches the ' +
-      'policies that must be disclosed. Inputs never include amounts. term_months defaults to the SKU default term (12 ' +
+      'policies that must be disclosed. Inputs never include amounts. BEFORE it, the customer e-mail must be verified in ' +
+      'THIS conversation (send_contact_code → the customer types the 6 digits → verify_contact_code); otherwise it ' +
+      'refuses with email_not_verified (say error.details.customer_message word for word: "' +
+      EMAIL_VERIFICATION_REQUEST_ES +
+      '"). term_months defaults to the SKU default term (12 ' +
       'for workspace); term_months=1 is the monthly plan, only when get_prices lists it (paid in advance each month by ' +
       'QR, no automatic debit, not refundable). operation=renewal: after payment a person completes the renewal (it is ' +
       'never activated automatically).',
@@ -476,7 +495,10 @@ export const TOOLS: readonly ToolDefinition[] = [
       locale: locale.optional(),
     }),
     handler: async (i, c, s) => {
+      const conversation = await contactConversation(c, s);
       const r = await s.quotes.createQuote({
+        // Owner rule (14 Dec 2026): no quote before the customer's e-mail is proven by a code in this conversation.
+        contactGate: () => s.contactVerification.assertQuoteReady(i.lead_id, conversation),
         leadId: i.lead_id,
         productType: i.product_type,
         sku: i.sku,
@@ -655,7 +677,9 @@ export const TOOLS: readonly ToolDefinition[] = [
       'Record the invoice choice BEFORE issue_charge (the QR is refused until it is recorded). Ask exactly this, as ' +
       'ONE message: "¿A nombre de quién emitimos la factura? Necesito NIT o CI y razón social. Si no nos das NIT y ' +
       'razón social, queda en blanco." Do not add any other sentence about not issuing an invoice. Then EITHER ' +
-      'document_type + document_number + legal_name (+ invoice_email optional): NIT, CI (complement only for CI, ' +
+      'document_type + document_number + legal_name (+ invoice_email optional — it must be an e-mail verified in this ' +
+      'conversation, else email_not_verified; omit it and the invoice goes to the verified contact e-mail): NIT, CI ' +
+      '(complement only for CI, ' +
       'e.g. 1A), CEX, PAS or OD (OD with 99001 for a foreign company without a Bolivian registration); OR, if the ' +
       'customer leaves both blank, omits them or says they do not want an invoice, invoice_requested=false with no ' +
       'document or name (never block the purchase on it). Customer-facing wording is only «queda en blanco»: never ' +
@@ -677,7 +701,7 @@ export const TOOLS: readonly ToolDefinition[] = [
       use_customer_record: z.boolean().optional(),
     }),
     handler: async (i, c, s) => {
-      const bound = await s.accounts.findBoundCustomer(c.identity, c.clientCorrelationId ?? null);
+      const conversation = await contactConversation(c, s);
       const gate = s.rc ? await s.rc.getGate(i.order_id) : null;
       const previousNotice = gate && s.rc ? await s.rc.noticeFor(gate) : null;
       const r = await s.billing.set({
@@ -693,7 +717,8 @@ export const TOOLS: readonly ToolDefinition[] = [
         useCustomerRecord: i.use_customer_record ?? false,
         actor: c.identity.agentId,
         source: 'agent',
-        customerId: bound?.id ?? null,
+        customerId: conversation.boundCustomerId,
+        conversation,
       });
       // Pending-balance order: the activation notice is worded from this choice (invoice sentence or not).
       if (!s.rc || gate?.mode !== 'pending_balance' || r.status === 'locked_case_opened') return r;
@@ -731,7 +756,11 @@ export const TOOLS: readonly ToolDefinition[] = [
       'after the customer says yes, with customer_confirmed=true. Can be called again before the QR to correct (omitted ' +
       'fields keep their value). On error say error.details.customer_message word for word and follow ' +
       'error.details.next_step (problems: contact_email_on_new_domain, invalid:contact_email, invalid:contact_phone, ' +
-      'missing:contact_email, missing:contact_phone, use_whatsapp_number_not_whatsapp_lead, locked). Never escalate or ' +
+      'missing:contact_email, missing:contact_phone, use_whatsapp_number_not_whatsapp_lead, locked). VERIFICATION: ' +
+      'contact_email must be an e-mail verified in THIS conversation (usually the one verified before the quote) and ' +
+      'a typed contact_phone too (send_contact_code channel phone); otherwise email_not_verified / phone_not_verified ' +
+      '(verify it, then call again) or phone_verification_unavailable (call again WITHOUT contact_phone: the e-mail ' +
+      'is enough). The WhatsApp number of the conversation (use_whatsapp_number=true) needs no code. Never escalate or ' +
       'open a case because of these errors. Returns masked values only.',
     capabilities: ['contact:write'],
     readOnly: false,
@@ -743,15 +772,79 @@ export const TOOLS: readonly ToolDefinition[] = [
       customer_confirmed: z.literal(true),
     }),
     handler: async (i, c, s) => {
-      const bound = await s.accounts.findBoundCustomer(c.identity, c.clientCorrelationId ?? null);
+      const conversation = await contactConversation(c, s);
       return s.orderContacts.set({
         orderId: i.order_id,
         contactEmail: i.contact_email ?? null,
         contactPhone: i.contact_phone ?? null,
         useWhatsAppNumber: i.use_whatsapp_number ?? false,
-        customerId: bound?.id ?? null,
+        customerId: conversation.boundCustomerId,
+        conversation,
       });
     },
+  }),
+  define({
+    name: 'send_contact_code',
+    description:
+      'Contact verification (owner rule: an e-mail is ALWAYS verified by a one-time code; a mobile typed by the ' +
+      'customer too; only the WhatsApp number of a WhatsApp conversation is not). Sends a 6-digit code to the e-mail ' +
+      '(channel email) or, for a typed mobile, by WhatsApp (channel phone). Ask for the e-mail BEFORE create_quote, ' +
+      'read it back ("Anoto: correo {correo}. ¿Es correcto?") and call this after the yes. Then say ' +
+      'customer_message word for word (e.g. "' +
+      EMAIL_CODE_SENT_ES +
+      '"), wait for the customer to type the code and call verify_contact_code with it. The code is never in this ' +
+      'result and you never see it: never invent one. If the customer says the address is wrong or the code did not ' +
+      'arrive, call this again with the corrected address (the previous code stops working). Errors: ' +
+      'contact_code_rate_limited, contact_code_attempts_exceeded (locked), contact_code_send_failed, ' +
+      'datos_contacto_invalidos, email_verification_unavailable, phone_verification_unavailable (continue with the ' +
+      'e-mail only): say error.details.customer_message word for word and follow error.details.next_step. Status ' +
+      'not_needed (the WhatsApp number of this conversation) or already_verified: no code is sent. Never escalate or ' +
+      'open a case because of these answers.',
+    capabilities: ['contact:verify'],
+    readOnly: false,
+    input: z
+      .strictObject({
+        lead_id: id('lead'),
+        channel: z.enum(['email', 'phone']),
+        email: z.string().trim().min(3).max(254).optional(),
+        phone: z.string().trim().min(6).max(32).optional(),
+      })
+      .refine((v) => (v.channel === 'email' ? !!v.email && !v.phone : !!v.phone && !v.email), {
+        message: 'channel email needs email (only); channel phone needs phone (only)',
+      }),
+    handler: async (i, c, s) =>
+      s.contactVerification.sendCode({
+        leadId: i.lead_id,
+        conversation: await contactConversation(c, s),
+        channel: i.channel,
+        value: (i.channel === 'email' ? i.email : i.phone) ?? '',
+      }),
+  }),
+  define({
+    name: 'verify_contact_code',
+    description:
+      'Submit the 6-digit code the customer typed after send_contact_code, in THIS conversation (a code from another ' +
+      'conversation never works). Pass exactly what the customer typed (spaces or dashes are fine); never invent, ' +
+      'guess or repeat a code. status verified: the e-mail (or mobile) can now be used in this conversation — continue ' +
+      '(create_quote, set_contact_details with exactly that address). Errors (distinct codes): contact_code_invalid ' +
+      '(wrong code, details.attempts_left), contact_code_expired (send a new one), contact_code_attempts_exceeded (too ' +
+      'many wrong codes; details.locked=true: that address cannot be verified today), contact_code_not_requested (no ' +
+      'code pending: send_contact_code first). Say error.details.customer_message word for word and follow ' +
+      'error.details.next_step. Never escalate or open a case because of these errors.',
+    capabilities: ['contact:verify'],
+    readOnly: false,
+    input: z.strictObject({
+      lead_id: id('lead'),
+      code: z.string().trim().min(1).max(20),
+      channel: z.enum(['email', 'phone']).optional(),
+    }),
+    handler: async (i, c, s) =>
+      s.contactVerification.verifyCode({
+        leadId: i.lead_id,
+        conversation: await contactConversation(c, s),
+        code: i.code,
+        channel: i.channel ?? null,
+      }),
   }),
   define({
     name: 'get_order_status',
@@ -1157,12 +1250,15 @@ export const TOOLS: readonly ToolDefinition[] = [
     }),
     handler: async (i, c, s) => {
       const customer = await s.accounts.requireBoundCustomer(c.identity, c.clientCorrelationId ?? null);
+      const conversation = await contactConversation(c, s);
       const r = await s.accounts.createRenewalQuote({
         customerId: customer.id,
         subscriptionId: i.subscription_id,
         seats: i.seats ?? null,
         termMonths: i.term_months ?? null,
         agentId: c.identity.agentId,
+        // The bound customer's verified e-mail counts; otherwise an e-mail is verified in this conversation first.
+        contactGate: () => s.contactVerification.assertQuoteReady(customer.leadId, conversation),
       });
       return presentCreatedQuote(r, r.rcGate && s.rc ? await s.rc.noticeFor(r.rcGate) : null);
     },

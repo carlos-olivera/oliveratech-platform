@@ -6,8 +6,8 @@ import {
   CONTACT_EMAIL_ON_NEW_DOMAIN_ES,
   CONTACT_LOCKED_ES,
   CONTACT_PHONE_INVALID_ES,
-  CONTACT_REQUEST_WEB_ES,
   type ContactChannelRule,
+  contactRequestWebEs,
   contactRequestWhatsAppEs,
   emailOnDomain,
   normalizeContactPhone,
@@ -16,6 +16,7 @@ import {
 import { PAID_OR_LATER } from '../domain/order/state-machine.js';
 import type { Repos } from '../ports/repositories.js';
 import { BILLING_QUESTION_ES } from './billing-identity-service.js';
+import type { ContactConversation, ContactVerificationService } from './contact-verification-service.js';
 import { type AppContext, invoicingOf, waRequireContactEmail } from './context.js';
 
 /** The lead's WhatsApp number (E.164) when the purchase comes from a WhatsApp lead; else null (web rule). */
@@ -28,13 +29,19 @@ export function contactRuleOf(lead: Lead | null): ContactChannelRule {
   return whatsappNumberOf(lead) ? 'whatsapp' : 'web';
 }
 
+/** Every e-mail (and a typed mobile) must be verified in the conversation before set_contact_details takes it. */
+const VERIFY_FIRST =
+  'The e-mail must be one verified in this conversation (send_contact_code → verify_contact_code; the one verified ' +
+  'before the quote is fine); a typed mobile too. ';
+
 function contactNextStep(rule: ContactChannelRule, requireEmail: boolean): string {
   if (rule === 'web')
     return (
       'Say customer_message to the customer word for word and wait for the answer. Read the data back ("Anoto: ' +
       'correo {correo}[, celular {celular}]. ¿Es correcto?") and, only after the customer says yes, call ' +
-      'set_contact_details with contact_email (and contact_phone if given) and customer_confirmed=true. Then call ' +
-      'issue_charge again with the same quote_id. Do not open a case or escalate because of this.'
+      'set_contact_details with contact_email (and contact_phone if given) and customer_confirmed=true. ' +
+      VERIFY_FIRST +
+      'Then call issue_charge again with the same quote_id. Do not open a case or escalate because of this.'
     );
   return (
     'Say customer_message to the customer word for word and wait for the answer. If the customer accepts the ' +
@@ -44,7 +51,9 @@ function contactNextStep(rule: ContactChannelRule, requireEmail: boolean): strin
         '{correo}. ¿Es correcto?") and send it as contact_email. '
       : 'Add contact_email only if the customer gave one, read back first ("Anoto: correo {correo}. ¿Es correcto?"). ') +
     'Call set_contact_details with customer_confirmed=true only after the yes, then issue_charge again with the ' +
-    'same quote_id. Do not open a case or escalate because of this.'
+    'same quote_id. ' +
+    VERIFY_FIRST +
+    'Do not open a case or escalate because of this.'
   );
 }
 
@@ -54,6 +63,8 @@ export function presentOrderContact(c: OrderContact | null) {
     email_masked: c?.email ? maskEmail(c.email) : null,
     phone_masked: c?.phone ? maskPhone(c.phone) : null,
     phone_source: c?.phoneSource ?? null,
+    email_verified: !!c?.email && !!c.emailVerifiedAt,
+    phone_verified: !!c?.phone && !!c.phoneVerifiedAt,
   };
 }
 
@@ -63,7 +74,10 @@ export function presentOrderContact(c: OrderContact | null) {
  * logged, audited or sent to analytics; agents only see them masked.
  */
 export class OrderContactService {
-  constructor(private readonly ctx: AppContext) {}
+  constructor(
+    private readonly ctx: AppContext,
+    private readonly verification: ContactVerificationService,
+  ) {}
 
   async set(input: {
     orderId: string;
@@ -72,6 +86,11 @@ export class OrderContactService {
     useWhatsAppNumber: boolean;
     /** Customer-scoped conversation ("Mi cuenta"): only that customer's orders. */
     customerId?: string | null;
+    /**
+     * The conversation of the call: an e-mail (and a typed mobile) is taken only when verified in it. Null = nothing
+     * new can be verified (only the WhatsApp number and values already stamped on the order are kept).
+     */
+    conversation: ContactConversation | null;
   }) {
     const { repos, clock } = this.ctx;
     const order = await repos.orders.get(input.orderId);
@@ -102,6 +121,7 @@ export class OrderContactService {
     };
     const domain = typeof order.facts.domain === 'string' ? order.facts.domain : null;
     let email: string | null = previous?.email ?? null;
+    let emailVerifiedAt: Date | null = previous?.emailVerifiedAt ?? null;
     if (input.contactEmail !== null) {
       email = normalizeEmail(input.contactEmail);
       if (!email) fail('invalid:contact_email', CONTACT_EMAIL_INVALID_ES);
@@ -113,20 +133,23 @@ export class OrderContactService {
     }
     let phone: string | null = previous?.phone ?? null;
     let phoneSource: OrderContact['phoneSource'] = previous?.phoneSource ?? null;
+    let phoneVerifiedAt: Date | null = previous?.phoneVerifiedAt ?? null;
+    const wa = whatsappNumberOf(lead);
     if (input.useWhatsAppNumber) {
-      const wa = whatsappNumberOf(lead);
-      if (!wa) fail('use_whatsapp_number_not_whatsapp_lead', CONTACT_REQUEST_WEB_ES);
+      if (!wa)
+        fail('use_whatsapp_number_not_whatsapp_lead', contactRequestWebEs(this.verification.phoneAvailable));
       else {
         phone = wa;
         phoneSource = 'whatsapp';
       }
     } else if (input.contactPhone !== null) {
       phone = normalizeContactPhone(input.contactPhone);
-      phoneSource = phone ? 'customer' : null;
+      // The WhatsApp sender's own number typed out is still that number (trusted as is).
+      phoneSource = phone ? (phone === wa ? 'whatsapp' : 'customer') : null;
       if (!phone) fail('invalid:contact_phone', CONTACT_PHONE_INVALID_ES);
     }
     if (problems.length === 0 && rule === 'web' && !email)
-      fail('missing:contact_email', CONTACT_REQUEST_WEB_ES);
+      fail('missing:contact_email', contactRequestWebEs(this.verification.phoneAvailable));
     const requireEmail = waRequireContactEmail(this.ctx);
     if (problems.length === 0 && rule === 'whatsapp' && !phone)
       fail('missing:contact_phone', contactRequestWhatsAppEs(requireEmail));
@@ -143,13 +166,33 @@ export class OrderContactService {
       });
     }
 
+    // Owner rule (14 Dec 2026): every e-mail and every typed mobile is proven by a one-time code in this conversation;
+    // only the WhatsApp sender's own number is trusted as is. An unchanged, already stamped value keeps its stamp.
     const now = clock.now();
+    if (email && !(email === previous?.email && previous.emailVerifiedAt)) {
+      if (!(await this.verification.isVerified(order.leadId, input.conversation, 'email', email)))
+        throw this.verification.notVerifiedError('email', 'contact_email');
+      emailVerifiedAt = now;
+    }
+    if (!email) emailVerifiedAt = null;
+    if (phone && phoneSource === 'whatsapp') {
+      phoneVerifiedAt =
+        previous?.phone === phone && previous.phoneVerifiedAt ? previous.phoneVerifiedAt : now;
+    } else if (phone && !(phone === previous?.phone && previous.phoneVerifiedAt)) {
+      if (!(await this.verification.isVerified(order.leadId, input.conversation, 'phone', phone)))
+        throw this.verification.notVerifiedError('phone', 'contact_phone');
+      phoneVerifiedAt = now;
+    }
+    if (!phone) phoneVerifiedAt = null;
+
     const contact: OrderContact = {
       orderId: order.id,
       email,
       phone,
       phoneSource,
       confirmedAt: now,
+      emailVerifiedAt,
+      phoneVerifiedAt,
       createdAt: previous?.createdAt ?? now,
       updatedAt: now,
     };
@@ -194,27 +237,52 @@ export class OrderContactService {
 
 /**
  * issue_charge (ChargeService, after the billing check, before any provider call): refuses the QR until the
- * channel's contact is recorded — web: e-mail; WhatsApp: the confirmed number and, with
- * OT_WA_REQUIRE_CONTACT_EMAIL=true (`requireWaEmail`), an e-mail too. A renewal for a customer whose account
- * already has the contact (an e-mail / phone contact) passes ("Mi cuenta" renewals).
+ * channel's contact is recorded AND verified — web: e-mail; WhatsApp: the confirmed number and, with
+ * OT_WA_REQUIRE_CONTACT_EMAIL=true (`requireWaEmail`), an e-mail too. Every recorded e-mail and typed mobile must
+ * carry its verification stamp (owner rule, 14 Dec 2026): `email_not_verified` / `phone_not_verified` otherwise. A
+ * renewal for a customer whose account already has a VERIFIED contact (an e-mail / phone contact; for a mobile, also
+ * the lead's own WhatsApp number) passes ("Mi cuenta" renewals).
  */
 export async function assertContactReady(
   repos: Repos,
   order: Order,
-  opts: { requireWaEmail: boolean },
+  opts: { requireWaEmail: boolean; phoneVerification?: boolean },
 ): Promise<void> {
   const lead = await repos.leads.get(order.leadId);
   const rule = contactRuleOf(lead);
   const needed: Array<'email' | 'phone'> =
     rule === 'web' ? ['email'] : opts.requireWaEmail ? ['phone', 'email'] : ['phone'];
   const contact = await repos.orderContacts.get(order.id);
+  const verifyAgain = (kind: 'email' | 'phone') =>
+    new DomainError(
+      kind === 'email' ? 'email_not_verified' : 'phone_not_verified',
+      `The recorded contact ${kind === 'email' ? 'e-mail' : 'mobile'} is not verified; QR not issued`,
+      {
+        channel: rule,
+        field: kind === 'email' ? 'contact_email' : 'contact_phone',
+        charged: false,
+        next_step:
+          `Verify the ${kind === 'email' ? 'contact e-mail' : 'typed mobile'} first: send_contact_code (channel ${kind}) ` +
+          'with it, wait for the 6 digits, verify_contact_code, then set_contact_details again with the same value ' +
+          '(customer_confirmed=true) and issue_charge again with the same quote_id' +
+          (kind === 'phone'
+            ? ' (or set_contact_details without contact_phone: the mobile is optional on the web).'
+            : '.') +
+          ' Do not open a case or escalate because of this.',
+      },
+    );
+  // An unverified value on the order is never used (even an optional mobile).
+  if (contact?.email && !contact.emailVerifiedAt) throw verifyAgain('email');
+  if (contact?.phone && !contact.phoneVerifiedAt) throw verifyAgain('phone');
   const has = new Set<'email' | 'phone'>();
   if (contact?.email) has.add('email');
   if (contact?.phone) has.add('phone');
   if (needed.some((k) => !has.has(k))) {
     const customer = await repos.customers.getByLead(order.leadId);
+    const wa = whatsappNumberOf(lead);
     if (customer && !customer.erasedAt)
-      for (const c of await repos.contacts.listForCustomer(customer.id)) if (!c.removedAt) has.add(c.kind);
+      for (const c of await repos.contacts.listForCustomer(customer.id))
+        if (!c.removedAt && (c.verifiedAt || (c.kind === 'phone' && c.value === wa))) has.add(c.kind);
   }
   const missing = needed.filter((k) => !has.has(k));
   if (missing.length === 0) return;
@@ -225,7 +293,9 @@ export async function assertContactReady(
       channel: rule,
       missing: missing.map((k) => (k === 'email' ? 'contact_email' : 'contact_phone')),
       customer_message:
-        rule === 'web' ? CONTACT_REQUEST_WEB_ES : contactRequestWhatsAppEs(opts.requireWaEmail),
+        rule === 'web'
+          ? contactRequestWebEs(opts.phoneVerification ?? false)
+          : contactRequestWhatsAppEs(opts.requireWaEmail),
       next_step: contactNextStep(rule, opts.requireWaEmail),
     },
   );

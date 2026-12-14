@@ -26,6 +26,8 @@ import {
   type Harness,
   payQuote,
   TEST_CONTACT_EMAIL,
+  verifyContactEmail,
+  verifyLeadContact,
 } from '../helpers/harness.js';
 
 /**
@@ -84,6 +86,7 @@ async function prepare(
     display_name: 'Cliente Prueba',
   });
   if (!lead.ok) throw new Error(JSON.stringify(lead.error));
+  await verifyLeadContact(h, lead.data.lead_id, 'sales', { domain: DOMAIN });
   const q = await h.call('sales', 'create_quote', {
     lead_id: lead.data.lead_id,
     product_type: 'workspace',
@@ -100,6 +103,9 @@ async function prepare(
     quote_id: quoteId,
     accepted_policies: q.data.quote.policies_to_disclose,
   });
+  // An invoice e-mail is verified by a one-time code in the conversation first.
+  if (typeof o.billing?.invoice_email === 'string')
+    await verifyContactEmail(h, lead.data.lead_id, o.billing.invoice_email);
   const b = await h.call('sales', 'set_billing_details', {
     order_id: orderId,
     ...(o.billing ?? { document_type: 'NIT', document_number: '1000000010', legal_name: LEGAL }),
@@ -385,6 +391,8 @@ describe('pre-charge validation (issue_charge, admin setup on)', () => {
       phone: null,
       phoneSource: null,
       confirmedAt: now,
+      emailVerifiedAt: now,
+      phoneVerifiedAt: null,
       createdAt: now,
       updatedAt: now,
     });
@@ -441,6 +449,8 @@ describe('pre-charge validation (issue_charge, admin setup on)', () => {
       phone: null,
       phoneSource: null,
       confirmedAt: now,
+      emailVerifiedAt: now,
+      phoneVerifiedAt: null,
       createdAt: now,
       updatedAt: now,
     });
@@ -742,8 +752,11 @@ describe('admin setup after the reseller provider order', () => {
 
   it('notice e-mail down: admin created once, notice retried by the sweep and counted only when accepted', async () => {
     const { h } = await setupHarness();
+    // The notice e-mail is down after the purchase (the contact e-mail was verified by a code before the QR).
+    const r = await prepare(h);
     h.email.fail = true;
-    const r = await buyAndPay(h);
+    await payQuote(h, r.quoteId);
+    await h.services.rc?.flush();
     expect(await setupRow(h, r.orderId)).toMatchObject({
       status: 'admin_created',
       noticeSentAt: null,

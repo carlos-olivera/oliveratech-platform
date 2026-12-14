@@ -173,8 +173,11 @@ describe('licence-active notice: one shared, exactly-once path', () => {
 
   it('e-mail failure: never blocks the activation, retried by the sweep with back-off, WhatsApp not repeated', async () => {
     const h = await createHarness({ rc: { balanceMinor: 100_00 } });
+    // The e-mail provider fails after the purchase (the contact was verified by e-mail before the QR).
+    const r = await paidWorkspaceOrder(h, { pay: false });
     h.email.fail = true;
-    const r = await paidWorkspaceOrder(h);
+    await payQuote(h, r.quoteId);
+    await h.services.rc?.flush();
     expect(await state(h, r.orderId)).toBe('active');
     let n = await notice(h, r.orderId);
     expect(n).toMatchObject({
@@ -199,8 +202,11 @@ describe('licence-active notice: one shared, exactly-once path', () => {
 
   it('gives up after the maximum attempts with an escalation task for a human', async () => {
     const h = await createHarness({ rc: { balanceMinor: 100_00 } });
+    // The e-mail provider fails after the purchase (the contact was verified by e-mail before the QR).
+    const r = await paidWorkspaceOrder(h, { pay: false });
     h.email.fail = true;
-    const r = await paidWorkspaceOrder(h);
+    await payQuote(h, r.quoteId);
+    await h.services.rc?.flush();
     for (let i = 1; i < LICENSE_NOTICE_MAX_ATTEMPTS; i++) {
       h.clock.advanceMs(61 * 60_000);
       await h.services.licenseNotices?.sweep();

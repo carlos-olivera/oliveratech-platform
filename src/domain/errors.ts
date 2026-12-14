@@ -44,7 +44,29 @@ export type DomainErrorCode =
   /** A domain with the suite at another provider: transfers are not offered (yet); nothing was created. */
   | 'transfer_not_available'
   /** New Workspace order (admin setup on): admin names or a contact e-mail outside the domain missing (no QR). */
-  | 'workspace_admin_data_missing';
+  | 'workspace_admin_data_missing'
+  /**
+   * Contact verification (owner rule, 14 Dec 2026): an e-mail / a typed mobile is used (quote, contact, invoice
+   * e-mail, QR) only after a one-time code proved it in this conversation (send_contact_code → verify_contact_code).
+   */
+  | 'email_not_verified'
+  | 'phone_not_verified'
+  /** verify_contact_code: wrong code (attempts left). */
+  | 'contact_code_invalid'
+  /** verify_contact_code: the code expired; send a new one. */
+  | 'contact_code_expired'
+  /** verify_contact_code: too many wrong codes (this code, or this address today). */
+  | 'contact_code_attempts_exceeded'
+  /** verify_contact_code: no code was sent in this conversation (or it was superseded). */
+  | 'contact_code_not_requested'
+  /** send_contact_code: per-address or per-conversation send limit reached. */
+  | 'contact_code_rate_limited'
+  /** send_contact_code: the e-mail / WhatsApp provider did not take the code; nothing to verify. */
+  | 'contact_code_send_failed'
+  /** E-mail codes cannot be sent (no AUTH_CODE_PEPPER or e-mail sender): no purchase can proceed. */
+  | 'email_verification_unavailable'
+  /** Typed mobiles cannot be verified (no WhatsApp authentication template): continue with the e-mail only. */
+  | 'phone_verification_unavailable';
 
 export class DomainError extends Error {
   constructor(

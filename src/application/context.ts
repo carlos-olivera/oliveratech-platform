@@ -20,6 +20,7 @@ import type { BusinessCalendar } from '../domain/business-calendar.js';
 import type { RcCostTable } from '../domain/rc-balance.js';
 import type { Repos, TransactionRunner } from '../ports/repositories.js';
 import type { ElevenLabsAccount, PostCallWebhookVerifier } from '../ports/web-agent.js';
+import { NOT_CONFIGURED_PHONE_CODES, type PhoneCodeSender } from '../ports/contact-verification.js';
 import { type AnalyticsEmitter, disabledAnalytics } from './analytics.js';
 import type { KbService } from './kb-service.js';
 import type { WhatsAppChannel } from './whatsapp-outbound.js';
@@ -108,6 +109,11 @@ export interface AccountSettings {
   trustProxy: boolean;
   /** Minimum response time of "send me a code" (hides whether the e-mail has an account). */
   otpMinResponseMs: number;
+  /**
+   * Send limits of contact verification codes (send_contact_code). Absent = the portal's: AUTH_OTP_PER_EMAIL_15MIN /
+   * _DAY per address and CONTACT_CODES_PER_CONVERSATION_HOUR per conversation (tests override them).
+   */
+  contactCodes?: { perValue15m: number; perValueDay: number; perConversationHour: number };
 }
 
 export const DEFAULT_ACCOUNT_SETTINGS: AccountSettings = {
@@ -323,6 +329,20 @@ export interface AppContext {
    * pepper (AUTH_CODE_PEPPER); neither → code recovery disabled.
    */
   orderLookupCodeKey?: string | null;
+  /**
+   * Delivery of mobile verification codes (WhatsApp authentication template, WHATSAPP_CONTACT_CODE_TEMPLATE).
+   * Absent/null = not configured: a mobile typed in the web chat cannot be verified (phone_verification_unavailable).
+   */
+  phoneCodes?: PhoneCodeSender | null;
+}
+
+export function phoneCodesOf(ctx: AppContext): PhoneCodeSender {
+  return ctx.phoneCodes ?? NOT_CONFIGURED_PHONE_CODES;
+}
+
+/** A typed mobile can be verified: a phone-code adapter is configured and the code pepper exists. */
+export function phoneVerificationAvailable(ctx: AppContext): boolean {
+  return phoneCodesOf(ctx).configured && !!accountsOf(ctx).pepper;
 }
 
 export function invoicingOf(ctx: AppContext): InvoicingSettings {

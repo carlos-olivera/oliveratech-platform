@@ -1,7 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import { chargeIdempotencyKey } from '../../src/application/charge-service.js';
 import { ProviderError } from '../../src/ports/payments.js';
-import { confirmContact, createHarness, kaiaWebhook, paidData, quoteAndCharge } from '../helpers/harness.js';
+import {
+  confirmContact,
+  createHarness,
+  kaiaWebhook,
+  paidData,
+  quoteAndCharge,
+  verifyLeadContact,
+} from '../helpers/harness.js';
 
 describe('money path: quote', () => {
   it('computes the amount by code from the price table (FX + buffer), never from input', async () => {
@@ -49,6 +56,7 @@ describe('money path: quote', () => {
   it('checks eligibility before any quote exists', async () => {
     const h = await createHarness();
     const lead = await h.call('sales', 'upsert_lead', { channel: 'web_chat' });
+    await verifyLeadContact(h, lead.data.lead_id, 'sales');
     const r = await h.call('sales', 'create_quote', {
       lead_id: lead.data.lead_id,
       product_type: 'workspace',
@@ -65,6 +73,7 @@ describe('money path: quote', () => {
   it('caps (quantity/amount) put the order in awaiting_human and escalate', async () => {
     const h = await createHarness({ rules: { caps: { maxQuantity: 5, maxAmountMinor: 500_000 } } });
     const lead = await h.call('sales', 'upsert_lead', { channel: 'web_chat' });
+    await verifyLeadContact(h, lead.data.lead_id, 'sales');
     const r = await h.call('sales', 'create_quote', {
       lead_id: lead.data.lead_id,
       product_type: 'workspace',
@@ -86,6 +95,7 @@ describe('money path: quote', () => {
   it('fails closed when a required policy is not published', async () => {
     const h = await createHarness({ seedKb: false });
     const lead = await h.call('sales', 'upsert_lead', { channel: 'web_chat' });
+    await verifyLeadContact(h, lead.data.lead_id, 'sales');
     const r = await h.call('sales', 'create_quote', {
       lead_id: lead.data.lead_id,
       product_type: 'workspace',
@@ -102,6 +112,7 @@ describe('money path: charge', () => {
   it('issues a charge only after terms are accepted, and stores the accepted policy versions', async () => {
     const h = await createHarness();
     const lead = await h.call('sales', 'upsert_lead', { channel: 'web_chat' });
+    await verifyLeadContact(h, lead.data.lead_id, 'sales');
     const q = await h.call('sales', 'create_quote', {
       lead_id: lead.data.lead_id,
       product_type: 'workspace',
@@ -157,6 +168,7 @@ describe('money path: charge', () => {
   it('an expired quote cannot be charged (and the order expires)', async () => {
     const h = await createHarness();
     const lead = await h.call('sales', 'upsert_lead', { channel: 'web_chat' });
+    await verifyLeadContact(h, lead.data.lead_id, 'sales');
     const q = await h.call('sales', 'create_quote', {
       lead_id: lead.data.lead_id,
       product_type: 'workspace',
@@ -459,6 +471,7 @@ describe('money path: web_attention', () => {
     expect(smuggled.ok).toBe(false);
     expect(smuggled.error.code).toBe('invalid_input');
 
+    await verifyLeadContact(h, lead.data.lead_id, 'web_attention');
     const q = await h.call('web_attention', 'create_quote', base);
     expect(q.ok).toBe(true);
     expect(q.data.quote.amount_minor).toBe(19115);
@@ -521,6 +534,7 @@ describe('money path: web_attention', () => {
   it('confirm_provisioning_data: both keys together; an admin e-mail outside the domain is refused with the real reason', async () => {
     const h = await createHarness();
     const lead = await h.call('web_attention', 'upsert_lead', { channel: 'web_chat' });
+    await verifyLeadContact(h, lead.data.lead_id, 'web_attention');
     const q = await h.call('web_attention', 'create_quote', {
       lead_id: lead.data.lead_id,
       product_type: 'workspace',

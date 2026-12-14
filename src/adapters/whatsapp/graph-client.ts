@@ -1,6 +1,11 @@
 import { isAllowedTemplateCategory } from '../../domain/whatsapp.js';
 import type { Logger } from '../../observability/logger.js';
-import type { WhatsAppClient, WhatsAppSendResult, WhatsAppTemplateMessage } from '../../ports/whatsapp.js';
+import type {
+  WhatsAppAuthenticationCode,
+  WhatsAppClient,
+  WhatsAppSendResult,
+  WhatsAppTemplateMessage,
+} from '../../ports/whatsapp.js';
 
 /**
  * WhatsApp Cloud API (Meta Graph API) outbound adapter — direct integration, no BSP.
@@ -83,6 +88,31 @@ export class GraphWhatsAppClient implements WhatsAppClient {
               ],
             }
           : {}),
+      },
+    });
+  }
+
+  /**
+   * AUTHENTICATION template with a copy-code button: the code is the body parameter and the URL-button parameter
+   * (Meta's documented shape for one-time passwords). Only 6 digits are ever sent.
+   */
+  async sendAuthenticationCode(to: string, c: WhatsAppAuthenticationCode): Promise<WhatsAppSendResult> {
+    if (!/^\d{6}$/.test(c.code))
+      return { ok: false, errorCode: null, reason: 'template_not_allowed', retriable: false };
+    const recipient = GraphWhatsAppClient.recipient(to);
+    if (!recipient) return GraphWhatsAppClient.INVALID_RECIPIENT;
+    return this.post({
+      messaging_product: 'whatsapp',
+      recipient_type: 'individual',
+      to: recipient,
+      type: 'template',
+      template: {
+        name: c.name,
+        language: { code: c.language },
+        components: [
+          { type: 'body', parameters: [{ type: 'text', text: c.code }] },
+          { type: 'button', sub_type: 'url', index: '0', parameters: [{ type: 'text', text: c.code }] },
+        ],
       },
     });
   }

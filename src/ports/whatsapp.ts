@@ -32,10 +32,24 @@ export type WhatsAppSendResult =
       retriable: boolean;
     };
 
+/**
+ * A one-time code in an AUTHENTICATION template (Meta's fixed text + copy-code button): the code is both the body
+ * parameter and the button parameter. The only non-utility category this system ever sends.
+ */
+export interface WhatsAppAuthenticationCode {
+  /** Template name as approved in WhatsApp Manager (category AUTHENTICATION). */
+  name: string;
+  language: string;
+  /** The 6 digits. Never logged. */
+  code: string;
+}
+
 export interface WhatsAppClient {
   /** `to`: the customer's WhatsApp id/phone (digits, optional +). Never logged by implementations. */
   sendText(to: string, body: string): Promise<WhatsAppSendResult>;
   sendTemplate(to: string, template: WhatsAppTemplateMessage): Promise<WhatsAppSendResult>;
+  /** Contact verification of a mobile typed in the web chat (WHATSAPP_CONTACT_CODE_TEMPLATE). */
+  sendAuthenticationCode(to: string, code: WhatsAppAuthenticationCode): Promise<WhatsAppSendResult>;
 }
 
 // ---------------------------------------------------------------- inbound (webhook)

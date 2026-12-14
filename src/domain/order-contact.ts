@@ -2,7 +2,9 @@ import { normalizePhone } from './accounts.js';
 
 /**
  * Contact details of a purchase (order_contacts), captured and read back BEFORE the QR so the customer hears
- * from us when the payment is confirmed and the licence is active. Channel rules (owner decisions):
+ * from us when the payment is confirmed and the licence is active. Every e-mail is verified by a one-time code, and so
+ * is a typed mobile; only the WhatsApp sender's own number is trusted as is (owner rule, 14 Dec 2026; see
+ * contact-verification.ts). Channel rules (owner decisions):
  *  - web (any lead that is not a WhatsApp lead): contact e-mail required, mobile optional;
  *  - WhatsApp: the WhatsApp number is confirmed as the contact mobile (required) AND, while
  *    OT_WA_REQUIRE_CONTACT_EMAIL=true (default: the licence-active WhatsApp template is not approved, so the
@@ -22,6 +24,18 @@ export interface OrderContact {
   phoneSource: ContactPhoneSource | null;
   /** Read back to and confirmed by the customer (customer_confirmed=true). */
   confirmedAt: Date;
+  /**
+   * When `email` was proven by a one-time code (verify_contact_code) or is a verified contact of the customer bound
+   * to the conversation ("Mi cuenta"). Null = not verified: issue_charge refuses (email_not_verified). Rows written
+   * before 14 Dec 2026 have null.
+   */
+  emailVerifiedAt: Date | null;
+  /**
+   * When `phone` was proven: a typed mobile by a one-time code; the lead's own WhatsApp number (phoneSource
+   * `whatsapp`) is trusted as is (WhatsApp already proved it) and stamped when recorded. Null with a phone =
+   * issue_charge refuses (phone_not_verified).
+   */
+  phoneVerifiedAt: Date | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -30,6 +44,15 @@ export interface OrderContact {
 export const CONTACT_REQUEST_WEB_ES =
   'Antes de generar el QR necesito un correo de contacto para avisarte cuando se confirme el pago y se active tu ' +
   'licencia. Si quieres, también puedes dejarme un celular. Solo los usamos para esos avisos.';
+/** Web, while a typed mobile cannot be verified (no WhatsApp authentication template): no mobile is offered. */
+export const CONTACT_REQUEST_WEB_EMAIL_ONLY_ES =
+  'Antes de generar el QR necesito un correo de contacto para avisarte cuando se confirme el pago y se active tu ' +
+  'licencia. Solo lo usamos para esos avisos.';
+
+/** The web request for the current phone-verification availability. */
+export function contactRequestWebEs(phoneVerification: boolean): string {
+  return phoneVerification ? CONTACT_REQUEST_WEB_ES : CONTACT_REQUEST_WEB_EMAIL_ONLY_ES;
+}
 /**
  * WhatsApp, OT_WA_REQUIRE_CONTACT_EMAIL=true (owner-approved wording, 11 Dec 2026). Never promises a WhatsApp
  * notice: the payment/licence confirmation goes by e-mail until the WhatsApp licence-active template is approved.

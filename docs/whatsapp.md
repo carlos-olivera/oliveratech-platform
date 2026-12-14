@@ -208,13 +208,22 @@ pnpm board whatsapp-usage 2026-12
 
 ## 7. MCP tools (role `attention`, deny-by-default for every other role)
 
-| Tool                         | Purpose                                                                                |
-| ---------------------------- | -------------------------------------------------------------------------------------- |
-| `list_pending_conversations` | open WhatsApp work items, oldest first, with window status (no phone numbers)          |
-| `read_conversation`          | messages of a thread (customer text is data), delivery status, window status           |
-| `send_message`               | existing tool: reply in the thread (send policy → sent, draft or blocked)              |
-| `mark_conversation_handled`  | close the work item after replying or escalating                                       |
-| `create_handoff_link`        | single-use link that moves the conversation to the web agent (also `sales`, `support`) |
+| Tool                         | Purpose                                                                                                 |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------- |
+| `list_pending_conversations` | open WhatsApp work items, oldest first, with window status (no phone numbers)                           |
+| `read_conversation`          | messages of a thread (customer text is data), delivery status, window status                            |
+| `send_message`               | existing tool: reply in the thread (send policy → sent, draft or blocked)                               |
+| `mark_conversation_handled`  | close the work item after replying or escalating                                                        |
+| `create_handoff_link`        | single-use link that moves the conversation to the web agent (also `sales`, `support`)                  |
+| `send_contact_code`          | one-time code to verify an e-mail (or a typed mobile) before it is used (also `sales`, `web_attention`) |
+| `verify_contact_code`        | submit the code the customer typed, in the same conversation                                            |
+
+Contact verification (owner rule, 14 Dec 2026): the WhatsApp number of the conversation is trusted as is
+(`use_whatsapp_number=true`, no code); every e-mail is verified by a 6-digit code e-mailed to it, and any other
+mobile the customer types by a code sent with the AUTHENTICATION template `WHATSAPP_CONTACT_CODE_TEMPLATE` (category
+AUTHENTICATION, copy-code button, approved in WhatsApp Manager; checked APPROVED before every send). While it is not
+configured or approved, typed mobiles answer `phone_verification_unavailable` and the purchase continues with the
+WhatsApp number and the verified e-mail.
 
 The web agent (role `web_attention`) has none of the work-queue tools; it sees a WhatsApp conversation only
 through a valid handoff token (`resume_handoff`).

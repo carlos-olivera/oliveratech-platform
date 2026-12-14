@@ -44,7 +44,7 @@ ElevenLabs.
 `read_conversation`, `mark_conversation_handled`) and without `create_handoff_link`, **plus**
 `resume_handoff` and the purchase money path (`create_quote`, `get_quote`, `accept_quote_terms`,
 `accept_activation_notice`, `issue_charge`, `confirm_provisioning_data`; like `attention` it has `set_contact_details`,
-`find_my_order` and `send_order_lookup_code`) and the customer-account tools
+`send_contact_code`, `verify_contact_code`, `find_my_order` and `send_order_lookup_code`) and the customer-account tools
 (`get_customer_account`, `list_subscriptions`, `request_renewal_quote`, `request_account_change`), which work
 only in a conversation opened from Mi cuenta through a customer-scoped handoff
 ([../customer-accounts.md](../customer-accounts.md)). The web agent can therefore never browse WhatsApp
@@ -250,3 +250,16 @@ provider's code). Any other message on the web channel fails with `channel_not_s
 renewal e-mails also go to that contact e-mail first. A customer who comes back in a new chat after paying is
 answered with `find_my_order` (QR link from the visit context, order reference + domain, domain + contact e-mail, or
 a one-time code e-mailed by `send_order_lookup_code`; the code is bound to the conversation's `X-Correlation-Id`).
+
+## Contact verification (owner rule, 14 Dec 2026)
+
+Before `create_quote` the web agent verifies the customer's e-mail in the conversation: `send_contact_code` e-mails a
+6-digit code (never returned to the agent), the customer types it in the chat (or dictates it in a voice call) and
+`verify_contact_code` checks it. The code and the proof are bound to the lead and to this conversation's
+`X-Correlation-Id` — a new chat (including a `web_resume` reopen) verifies again before a new quote; an order whose
+contact was already verified keeps its stamp. `create_quote`, `set_contact_details`, an `invoice_email` and
+`issue_charge` refuse unverified addresses (`email_not_verified`); a typed mobile needs its own code
+(`phone_not_verified`), and while no WhatsApp authentication template is configured (`WHATSAPP_CONTACT_CODE_TEMPLATE`)
+the agent continues with the e-mail only (`phone_verification_unavailable`). Errors are distinct
+(`contact_code_invalid`, `contact_code_expired`, `contact_code_attempts_exceeded`, `contact_code_rate_limited`,
+`contact_code_not_requested`, `contact_code_send_failed`) and each carries `customer_message` + `next_step`.

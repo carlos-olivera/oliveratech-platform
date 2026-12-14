@@ -1,7 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import { UnconfiguredEmailSender } from '../../src/adapters/email/index.js';
 import type { OutboxMessage } from '../../src/domain/model.js';
-import { confirmContact, createHarness, type Harness, payQuote } from '../helpers/harness.js';
+import {
+  confirmContact,
+  createHarness,
+  type Harness,
+  payQuote,
+  verifyLeadContact,
+} from '../helpers/harness.js';
 
 /**
  * The web chat has no outbound push (the widget only shows replies inside a live conversation), and a log line is
@@ -15,6 +21,7 @@ const CONTACT = 'contacto.web@example.com';
 async function webOrder(h: Harness, o: { contact: boolean }) {
   const lead = await h.call('web_attention', 'upsert_lead', { channel: 'web_chat' });
   const leadId = lead.data.lead_id as string;
+  await verifyLeadContact(h, leadId, 'web_attention');
   const q = await h.call('web_attention', 'create_quote', {
     lead_id: leadId,
     product_type: 'workspace',
@@ -90,8 +97,10 @@ describe('web chat/voice notices go by e-mail, never "sent" after a log line', (
     expect((await confirmationOutbox(h, leadId)).map((m) => m.status)).toEqual(['failed']);
     expect(h.logLines.some((l) => l.includes('fake_failure'))).toBe(true);
 
-    const h2 = await createHarness({ accounts: { email: new UnconfiguredEmailSender() } });
+    // The purchase verified its contact e-mail by a code; the e-mail sender is unconfigured afterwards.
+    const h2 = await createHarness();
     const o2 = await webOrder(h2, { contact: true });
+    h2.services.ctx.accounts!.email = new UnconfiguredEmailSender();
     await payQuote(h2, o2.quoteId);
     expect((await confirmationOutbox(h2, o2.leadId)).map((m) => m.status)).toEqual(['failed']);
     expect(h2.logLines.some((l) => l.includes('email_not_configured'))).toBe(true);

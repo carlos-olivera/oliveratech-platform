@@ -435,7 +435,7 @@ function billingFields(m: QuotePageModel): string {
 <input id="complement" name="complement" maxlength="5" autocomplete="off" value="${esc(c?.complement ?? '')}">
 <label for="legal_name">Razón social o nombre</label>
 <input id="legal_name" name="legal_name" maxlength="200" autocomplete="organization" value="${esc(c?.legalName ?? '')}">
-<label for="invoice_email">Correo para la factura (opcional)</label>
+<label for="invoice_email">Correo para la factura (opcional; un correo verificado de tu cuenta)</label>
 <input id="invoice_email" name="invoice_email" type="email" maxlength="254" autocomplete="email" value="${esc(c?.invoiceEmail ?? '')}">
 </fieldset>`;
 }

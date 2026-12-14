@@ -36,7 +36,7 @@ import {
   FakeWholesaler,
   type WorkspaceSubscriptionRequest,
 } from '../../src/products/workspace/index.js';
-import { createHarness, paidCustomer } from '../helpers/harness.js';
+import { createHarness, paidCustomer, verifyLeadContact } from '../helpers/harness.js';
 import { jobOf, providerReply, requested } from '../helpers/invoicing.js';
 
 /**
@@ -241,6 +241,7 @@ describe('get_prices with the monthly term', () => {
       quantity: 2,
       facts: { domain: 'example-customer.test' },
     };
+    await verifyLeadContact(h, lead.data.lead_id);
     const m = await h.call('sales', 'create_quote', { ...base, term_months: 1 });
     expect(m.ok).toBe(true);
     const mq = await h.repos.quotes.get(m.data.quote.quote_id);

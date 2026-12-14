@@ -129,9 +129,10 @@ describe('renewal reminders (30/15/7/1 days, approval by default)', () => {
     expect(await h.repos.sessions.listForCustomer(c.customer.id)).toEqual([]);
     const contacts = await h.repos.contacts.listForCustomer(c.customer.id);
     const admin = contacts.find((x) => x.value === 'admin@example-customer.test')!;
-    // The lead's e-mail, read back as the contact e-mail before the QR: unverified, but confirmed.
+    // The lead's e-mail, read back as the contact e-mail before the QR and proven by a one-time code: verified.
     const contact = contacts.find((x) => x.value === 'cliente@example.com')!;
-    expect(contact).toMatchObject({ verifiedAt: null, source: 'order_contact' });
+    expect(contact).toMatchObject({ source: 'order_contact' });
+    expect(contact.verifiedAt).not.toBeNull();
     const sub = (await h.repos.subscriptions.get(c.subscription!.id))!;
     for (const n of [30, 15]) {
       daysBefore(h, sub.expiresAt, n);
