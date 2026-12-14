@@ -432,7 +432,7 @@ export const CUSTOMER: ScenarioDef[] = [
       t.check(
         'neutral copy that offers a manual review (no active licence or other provider claimed)',
         /registros de Google/.test(msg) &&
-          /una persona del equipo/.test(msg) &&
+          /una persona del equipo/i.test(msg) &&
           !/proveedor|transferencia/.test(msg),
         msg,
       );
