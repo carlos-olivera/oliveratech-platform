@@ -45,6 +45,7 @@ import { ORDER_STATUS_UNRESOLVED_MESSAGE_ES } from '../domain/order/customer-sta
 import type { ContactConversation } from '../application/contact-verification-service.js';
 import { EMAIL_CODE_SENT_ES, EMAIL_VERIFICATION_REQUEST_ES } from '../domain/contact-verification.js';
 import { DISCOUNT_QUESTION_ES } from '../domain/discount-code.js';
+import { TERMS_LINKS_MESSAGE_ES } from '../domain/customer-copy.js';
 
 /** Returned by confirm_provisioning_data: the invoice question is asked (verbatim) and answered before any record. */
 export const CONFIRMED_DATA_NEXT_STEP =
@@ -105,6 +106,15 @@ function define<S extends z.ZodObject>(def: ToolDefinition<S>): ToolDefinition {
 }
 
 /**
+ * Terms step of create_quote's next_step: the fixed links message, no policy summary (owner request, 17 Dec 2026);
+ * acceptance is still recorded with accept_quote_terms after an explicit yes.
+ */
+const TERMS_STEP =
+  `Terms: send the customer this text word for word (do not summarize the policies; answer questions about them with ` +
+  `get_policy / search_knowledge): «${TERMS_LINKS_MESSAGE_ES}» Only after an explicit yes, record acceptance with ` +
+  'accept_quote_terms echoing policies_to_disclose exactly.';
+
+/**
  * create_quote / request_renewal_quote result: figures computed by code only. `notice` is the pending-balance
  * notice (RcBalanceService.noticeFor): null while the invoice choice that decides its wording is missing.
  */
@@ -138,12 +148,12 @@ function presentCreatedQuote(r: CreateQuoteResult, notice: string | null) {
       r.order.state !== 'quoted'
         ? 'Order held for human review; tell the customer a team member will follow up.'
         : pending
-          ? 'Disclose the policies (get_policy) and record acceptance with accept_quote_terms. Record the invoice choice ' +
+          ? `${TERMS_STEP} Record the invoice choice ` +
             '(set_billing_details) BEFORE the notice: activation_notice is worded from it (null until then) and ' +
             'set_billing_details returns it. Then READ activation_notice to the customer word for word and ask whether ' +
             'they want to continue; only after an explicit yes call accept_activation_notice, then issue_charge. ' +
             'Never promise an earlier activation.'
-          : 'Disclose the policies (get_policy) and record acceptance with accept_quote_terms before issue_charge.',
+          : `${TERMS_STEP} Then issue_charge.`,
   };
 }
 

@@ -255,7 +255,9 @@ describe('Reseller provider gate disabled (OT_RC_ENABLED=false): previous behavi
     expect(h.services.rc).toBeNull();
     const q = await newQuote(h);
     expect(q.data).not.toHaveProperty('fulfillment_mode');
-    expect(q.data.next_step).toMatch(/accept_quote_terms before issue_charge/);
+    expect(q.data.next_step).toMatch(
+      /accept_quote_terms echoing policies_to_disclose exactly\. Then issue_charge\./,
+    );
     expect((await charge(h, q.quoteId)).ok).toBe(true);
     await confirmData(h, q.orderId);
     await payQuote(h, q.quoteId);

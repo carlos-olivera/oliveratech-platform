@@ -7,6 +7,19 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+### Changed: terms step sends the links instead of a policy summary (owner request, 17 Dec 2026)
+
+- `create_quote` / `request_renewal_quote` `next_step` no longer says «Disclose the policies (get_policy)»: it tells
+  the agent to send the fixed message `TERMS_LINKS_MESSAGE_ES` (`src/domain/customer-copy.ts`) word for word — the
+  links to Olivera Tech's service conditions and to the Google Workspace terms, and «¿Aceptas nuestras condiciones
+  del servicio para continuar?» — without summarizing the policies (questions are answered with `get_policy` /
+  `search_knowledge`), and to call `accept_quote_terms` echoing `policies_to_disclose` exactly only after an explicit
+  yes. Acceptance and its enforcement (`terms_not_accepted`) are unchanged.
+- Agent templates `docs/agents/sales.md` and `docs/agents/elevenlabs-web.md` (new CONDICIONES rule) and the example
+  sales script (`kb/examples/global/script-sales.es.md`) describe the same step.
+- The send policy needed no change: the message is `auto` as a WhatsApp reply in a customer thread (URLs are already
+  ignored by the price lint; no paid/active, money/legal or amount match). Tests in `test/unit/terms-links.test.ts`.
+
 ### Added: one-time discount codes (owner request, 16 Dec 2026)
 
 «Crea la funcionalidad de código de descuento, que debe preguntar antes de cobrar. Los códigos serán de un solo uso,

@@ -50,6 +50,17 @@ export const POLICY_NAMES_ES: Readonly<Record<string, string>> = {
   'policy.refunds.en': 'Reembolsos',
 };
 
+/**
+ * Fixed message of the agents' terms step (owner request, 17 Dec 2026): links to the service conditions and an explicit
+ * acceptance question, instead of a summary of each policy. Agents record the acceptance with accept_quote_terms only
+ * after an explicit yes. Mirrored in oliveratech-agents (`src/agents/terms-copy.ts`).
+ */
+export const TERMS_LINKS_MESSAGE_ES =
+  'Antes de pagar, lee nuestras condiciones del servicio: https://oliveratech.com/terminos/\n' +
+  'También aplican las condiciones de Google Workspace: https://workspace.google.com/terms/premier_terms/?hl=es\n' +
+  '\n' +
+  '¿Aceptas nuestras condiciones del servicio para continuar?';
+
 /** Generic name when neither the KB nor POLICY_NAMES_ES knows the document. */
 export const POLICY_NAME_DEFAULT_ES = 'Condiciones';
 
