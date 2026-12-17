@@ -7,6 +7,7 @@ import {
   ADMIN_LAST_NAME,
   acceptTerms,
   confirmAdmin,
+  declineDiscount,
   issueCharge,
   orderRow,
   pay,
@@ -140,6 +141,7 @@ export const CORE: ScenarioDef[] = [
         !!contact && !JSON.stringify(contact).includes(p.contactEmail as string),
         contact,
       );
+      await declineDiscount(t, p);
       const c = await issueCharge(t, p);
       t.check(
         'issue_charge → charge_issued',
@@ -302,6 +304,7 @@ export const CORE: ScenarioDef[] = [
       t.check('nothing recorded by default (billing=null)', view.billing === null, view.billing);
       await setBilling(t, p, 'sin_factura');
       await setContact(t, p);
+      await declineDiscount(t, p);
       const ok = await issueCharge(t, p);
       t.check('QR issued after the explicit blank answer', ok.ok, ok.error);
       const b = await t.one<Json>('select invoice_requested from billing_identities where order_id = $1', [
@@ -413,6 +416,7 @@ export const CORE: ScenarioDef[] = [
         onDomain.error,
       );
       await setContact(t, p, t.email('contacto2'));
+      await declineDiscount(t, p);
       const ok = await issueCharge(t, p);
       t.check('with a contact e-mail the QR is issued', ok.ok, ok.error);
     },
@@ -457,6 +461,7 @@ export const CORE: ScenarioDef[] = [
         const calls = await t.ledger((e) => e.route === 'POST /v1/charges' && e.keys.quoteId === p.quoteId);
         t.check(`${role}: no provider call`, calls.length === 0, calls.length);
         await confirmAdmin(t, p);
+        await declineDiscount(t, p);
         const ok = await issueCharge(t, p);
         t.check(`${role}: QR issued once the admin data is confirmed`, ok.ok, ok.error);
       }
