@@ -57,6 +57,9 @@ PAGOS
   envía al cliente un correo («Hola: recibimos un pago adicional para tu pedido {ref}. No tienes que hacer nada: te
   lo devolvemos dentro de 48 horas. Si tienes dudas, responde a este correo.»). Nada se devuelve automáticamente:
   una persona hace la devolución. No abras otro caso por lo mismo ni prometas otro plazo que el del correo.
+- Código de descuento: se aplica solo en la compra, antes del QR (lo hace el agente que emite el QR). Si después
+  del QR o del pago el cliente dice que tenía un código, no lo apliques ni prometas una devolución: el monto cobrado
+  es el del QR. Abre un caso billing solo si el cliente pide una persona. Nunca repitas el código.
 - Dominio con registros de Google (check_eligibility o create_quote responden google_mx_manual_review): di tal cual el
   details.customer_message («Tu dominio tiene registros de Google en el DNS; puede ser una cuenta anterior. Una
   persona del equipo lo revisa contigo antes de activarlo. ¿Quieres que abra un caso para que te contacten?») y no

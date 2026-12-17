@@ -571,6 +571,43 @@ chat web también; solo el número del remitente de WhatsApp se acepta tal cual.
   el cliente puede dar una dirección que controla pero casi no lee; el correo del administrador en el dominio nuevo no
   se verifica con código (ese buzón no existe antes de la activación; se confirma dos veces por escrito).
 
+### 24. Códigos de descuento de un solo uso: adivinar, enumerar, doble uso, alterar el precio (S, T, I, E)
+
+_Pedido del dueño (16 dic 2026): códigos alfanuméricos de un solo uso creados por el dueño, cada uno asociado a una
+compra exacta y a un total final fijo. Código: `DiscountCodeService`, `apply_discount_code` / `remove_discount_code`,
+endpoint de administración `/admin/discount-codes`, migración 015._
+
+- **Amenaza — adivinar / enumerar:** un cliente (o un agente con inyección de instrucciones) prueba códigos hasta que
+  uno funcione, o usa las respuestas para saber cuáles existen. **Mitigación:** los códigos desconocidos, mal formados
+  y desactivados comparten un error y un texto (`discount_code_invalid`); cada fallo (incluidos «usado» y «otra
+  compra») es un evento `rejected` contado en la base de datos y se rechaza después de 5 por pedido o conversación y
+  10 por lead en 24 h (`discount_code_rate_limited`, también para un código válido); el agente nunca ve una lista de
+  códigos ni repite uno. Residual: `discount_code_does_not_match_purchase` confirma que el código existe (pedido: el
+  cliente debe saber para qué compra es); cuenta como fallo.
+- **Amenaza — doble uso / carreras:** dos clientes aplican el mismo código, o el mismo código se paga dos veces.
+  **Mitigación:** cada cambio de estado es una actualización condicional (`active → reserved` solo desde `active`,
+  `→ used` solo por el pedido que lo reservó o con el código aún activo, dentro de la transacción del pago
+  verificado); un índice único parcial permite una sola reserva viva por pedido; aplicaciones concurrentes tienen un
+  solo ganador (tests unitarios con `Promise.all`, test de integración en Postgres). Un código reservado por un pedido
+  abierto se rechaza para cualquier otro cliente.
+- **Amenaza — alterar el precio:** un agente pasa un monto, o se aplica un código después del QR y el monto pagado no
+  coincide con la cotización. **Mitigación:** la herramienta recibe solo el id de la cotización y el código (ningún
+  monto); el total fijo sale de la fila creada por el administrador; la cotización cambia solo mientras no tiene cobro
+  (bloqueo de fila + `NOT EXISTS charges`) e `issue_charge` relee la cotización después de insertar su cobro, así el
+  QR, la verificación del monto del webhook (cotización = cobro = pago), la factura y el libro coinciden. Después del
+  QR: `discount_code_charge_already_issued`.
+- **Amenaza — reservas trabadas o robadas:** una cotización abandonada retiene un código para siempre.
+  **Mitigación:** un pedido que vence, se cancela o queda retenido por un cobro fallido libera su código en la misma
+  transacción; un barrido cada 5 minutos libera las reservas de cotizaciones/QR vencidos; otra cotización del mismo
+  lead sin QR toma el código. Un pedido pagado cuyo código se liberó lo recupera si sigue activo; si no, evento
+  `use_conflict` y tarea `payment_review` (el pago nunca se rechaza).
+- **Amenaza — filtrar códigos:** **Mitigación:** los valores se guardan normalizados en `discount_codes` y solo los
+  muestra el endpoint de administración protegido (token propio `OT_DISCOUNT_ADMIN_TOKEN`, comparación en tiempo
+  constante, límite antes de autenticar, cuerpos estrictos, valores nunca repetidos en errores); nunca en logs,
+  auditoría, tareas del directorio, analítica ni resultados de herramientas (el resultado lee montos, no el código);
+  los eventos guardan un sha256 de la clave de conversación y nunca el valor intentado. El `GET` de administración
+  acepta el id (`dsc_…`) para no poner valores en URLs.
+
 ## Riesgos residuales y puntos abiertos
 
 | Punto                                                                                                                                                                                                                                                        | Estado                                                                                                                                                                                                                                                                                                                                                                                                                                  |

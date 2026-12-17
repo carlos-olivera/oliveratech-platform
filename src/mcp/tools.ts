@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { presentCharge } from '../application/charge-service.js';
+import { discountView, presentCharge } from '../application/charge-service.js';
 import type { Services } from '../application/services.js';
 import { DomainError } from '../domain/errors.js';
 import { formatMoney } from '../domain/money.js';
@@ -44,6 +44,7 @@ import {
 import { ORDER_STATUS_UNRESOLVED_MESSAGE_ES } from '../domain/order/customer-status.js';
 import type { ContactConversation } from '../application/contact-verification-service.js';
 import { EMAIL_CODE_SENT_ES, EMAIL_VERIFICATION_REQUEST_ES } from '../domain/contact-verification.js';
+import { DISCOUNT_QUESTION_ES } from '../domain/discount-code.js';
 
 /** Returned by confirm_provisioning_data: the invoice question is asked (verbatim) and answered before any record. */
 export const CONFIRMED_DATA_NEXT_STEP =
@@ -531,6 +532,7 @@ export const TOOLS: readonly ToolDefinition[] = [
         amount_minor: q.amountMinor,
         currency: q.currency,
         display: formatMoney(q),
+        ...discountView(q),
         valid_until: q.validUntil.toISOString(),
         expired: s.ctx.clock.now() >= q.validUntil,
         policies_to_disclose: q.policyRefs.map((p) => ({
@@ -597,6 +599,45 @@ export const TOOLS: readonly ToolDefinition[] = [
     },
   }),
   define({
+    name: 'apply_discount_code',
+    description:
+      'One-time discount code the CUSTOMER gives, applied to the quote BEFORE the QR. Right before issue_charge (after ' +
+      'the admin data, the invoice choice and the contact details) ask exactly: "' +
+      DISCOUNT_QUESTION_ES +
+      '" Only if the customer says yes and types or dictates a code, call this with quote_id and code = exactly what ' +
+      'the customer gave (spaces, dashes and letter case do not matter). Never suggest, guess, invent or reveal a ' +
+      'code, never ask for one again after a no, and never say or repeat the code. On success say customer_message ' +
+      'word for word (new total vs. the previous one, VAT included) and then call issue_charge with the same quote_id: ' +
+      'the QR charges the new total. Codes are single use and bound to one exact purchase (plan, term and number of ' +
+      'users). Errors (say error.details.customer_message word for word and follow error.details.next_step): ' +
+      'discount_code_invalid (not valid; the customer may retype it), discount_code_used, ' +
+      'discount_code_does_not_match_purchase (details.applies_to: plan, term_months, seats), ' +
+      'discount_code_rate_limited (stop trying codes), discount_code_charge_already_issued (the QR exists: no code), ' +
+      'discount_code_already_applied, discount_code_no_saving. After any error the purchase continues with ' +
+      'issue_charge at the quote total unless the customer has another code. Never escalate or open a case for these.',
+    capabilities: ['discount:apply'],
+    readOnly: false,
+    input: z.strictObject({ quote_id: id('quo'), code: z.string().trim().min(1).max(100) }),
+    handler: async (i, c, s) =>
+      s.discountCodes.apply({
+        quoteId: i.quote_id,
+        code: i.code,
+        conversation: { agentId: c.identity.agentId, clientCorrelationId: c.clientCorrelationId ?? null },
+        actor: c.identity.agentId,
+      }),
+  }),
+  define({
+    name: 'remove_discount_code',
+    description:
+      'Removes the discount code applied to a quote, BEFORE the QR, only when the customer asks for it (e.g. to use ' +
+      'another code): the quote gets its original total back. Say customer_message word for word. Refused with ' +
+      'discount_code_charge_already_issued once the QR exists.',
+    capabilities: ['discount:apply'],
+    readOnly: false,
+    input: z.strictObject({ quote_id: id('quo') }),
+    handler: async (i, c, s) => s.discountCodes.remove({ quoteId: i.quote_id, actor: c.identity.agentId }),
+  }),
+  define({
     name: 'issue_charge',
     description:
       'Issue the payment QR for a valid, accepted quote (amount from code). Order of questions before it: admin ' +
@@ -610,6 +651,9 @@ export const TOOLS: readonly ToolDefinition[] = [
       'New Google Workspace order: then workspace_admin_data_missing (no charge) lists missing admin first/last name or ' +
       'a missing/invalid contact e-mail (it must not end in @<domain>); say error.details.customer_message word for ' +
       'word, follow error.details.next_step, then call issue_charge again with the same quote_id. ' +
+      'Right before this call ask "' +
+      DISCOUNT_QUESTION_ES +
+      '" (apply_discount_code if the customer gives one; the QR then charges the discounted total). ' +
       'Idempotent per quote. Pass through the returned QR link exactly; never build or edit QR links. Payment is ' +
       'confirmed only by the provider webhook. On error, if error.details.retryable is true, say ' +
       'error.details.customer_message word for word and call issue_charge again (same quote_id) only after the customer ' +

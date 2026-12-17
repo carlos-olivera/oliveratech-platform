@@ -310,6 +310,15 @@ export class ChargeService {
         }
         throw e;
       }
+      // A discount code applied while this row was being inserted (apply_discount_code holds the quote row lock, so
+      // the insert waited for it): nothing went to the provider yet, the charge takes the quote's amount as it is now.
+      // Once the row exists no code can change the quote any more.
+      const current = await repos.quotes.get(quote.id);
+      if (current && current.amountMinor !== charge.amountMinor) {
+        if (!(await repos.charges.repriceCreating(charge.id, current.amountMinor, now)))
+          throw retryLater('charge_in_progress', 'A charge for this quote is being created; retry shortly');
+        charge = { ...charge, amountMinor: current.amountMinor };
+      }
     } else if (charge.status === 'failed') {
       // New attempt after a definitive rejection: new key, same row (one charge row per quote).
       const nextKey = chargeIdempotencyKey(quote.id, chargeAttemptOf(charge) + 1);
@@ -591,6 +600,7 @@ export class ChargeService {
             amount_minor: quote.amountMinor,
             currency: quote.currency,
             display: formatMoney(quote),
+            ...discountView(quote),
             valid_until: quote.validUntil.toISOString(),
             expired: this.ctx.clock.now() >= quote.validUntil,
           }
@@ -603,6 +613,19 @@ export class ChargeService {
       ...(providerStatus ? { provider_poll: providerStatus } : {}),
     };
   }
+}
+
+/**
+ * A quote repriced by a one-time discount code: `amount_minor` / `display` are already the discounted total (what the
+ * QR charges); this adds the original price-table total. Never the code itself. Empty without a code.
+ */
+export function discountView(q: Pick<Quote, 'discountCodeId' | 'originalAmountMinor' | 'currency'>) {
+  if (!q.discountCodeId || typeof q.originalAmountMinor !== 'number') return {};
+  return {
+    discount_applied: true,
+    original_amount_minor: q.originalAmountMinor,
+    original_display: formatMoney({ amountMinor: q.originalAmountMinor, currency: q.currency }),
+  };
 }
 
 /** Pass-through of provider QR data, exactly as returned. */

@@ -48,6 +48,7 @@ import type { InvoiceJobPatch, Repos, TransactionRunner } from '../../ports/repo
 import type { OrderContact } from '../../domain/order-contact.js';
 import type { OrderLookupCode } from '../../domain/order-lookup-code.js';
 import type { ContactVerification } from '../../domain/contact-verification.js';
+import type { DiscountCode, DiscountCodeEvent } from '../../domain/discount-code.js';
 import type { Queryable } from './db.js';
 
 /* eslint-disable @typescript-eslint/no-explicit-any -- row mappers convert untyped pg rows */
@@ -747,6 +748,45 @@ const toQuote = (r: Row): Quote => ({
   policyRefs: r.policy_refs,
   validUntil: d(r.valid_until),
   createdAt: d(r.created_at),
+  discountCodeId: r.discount_code_id ?? null,
+  originalAmountMinor:
+    r.original_amount_minor === null || r.original_amount_minor === undefined
+      ? null
+      : num(r.original_amount_minor),
+});
+
+const toDiscountCode = (r: Row): DiscountCode => ({
+  id: r.id,
+  code: r.code,
+  productType: r.product_type,
+  planSku: r.plan_sku,
+  termMonths: num(r.term_months),
+  seats: num(r.seats),
+  finalAmountMinor: num(r.final_amount_minor),
+  currency: r.currency,
+  status: r.status,
+  reservedOrderId: r.reserved_order_id,
+  reservedQuoteId: r.reserved_quote_id,
+  reservedAt: dn(r.reserved_at),
+  usedOrderId: r.used_order_id,
+  usedAt: dn(r.used_at),
+  disabledAt: dn(r.disabled_at),
+  note: r.note,
+  createdBy: r.created_by,
+  createdAt: d(r.created_at),
+  updatedAt: d(r.updated_at),
+});
+
+const toDiscountEvent = (r: Row): DiscountCodeEvent => ({
+  id: r.id,
+  codeId: r.code_id,
+  kind: r.kind,
+  orderId: r.order_id,
+  leadId: r.lead_id,
+  conversationKeyHash: r.conversation_key_hash,
+  reason: r.reason,
+  actor: r.actor,
+  at: d(r.at),
 });
 
 const toCharge = (r: Row): Charge => ({
@@ -1620,6 +1660,28 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
         );
       },
       get: (id) => one('SELECT * FROM quotes WHERE id = $1', [id], toQuote),
+      async applyDiscount(id, codeId, amountMinor, originalAmountMinor) {
+        // FOR UPDATE conflicts with the FOR KEY SHARE lock a charge INSERT takes on its quote: a concurrent
+        // issue_charge waits for this transaction and then re-reads the amount (ChargeService.issueCharge).
+        await q('SELECT id FROM quotes WHERE id = $1 FOR UPDATE', [id]);
+        const r = await q(
+          `UPDATE quotes SET amount_minor = $3, discount_code_id = $2, original_amount_minor = $4
+           WHERE id = $1 AND discount_code_id IS NULL AND amount_minor = $4
+             AND NOT EXISTS (SELECT 1 FROM charges c WHERE c.quote_id = $1)`,
+          [id, codeId, amountMinor, originalAmountMinor],
+        );
+        return (r.rowCount ?? 0) === 1;
+      },
+      async removeDiscount(id, codeId) {
+        await q('SELECT id FROM quotes WHERE id = $1 FOR UPDATE', [id]);
+        const r = await q(
+          `UPDATE quotes SET amount_minor = original_amount_minor, discount_code_id = NULL, original_amount_minor = NULL
+           WHERE id = $1 AND discount_code_id = $2 AND original_amount_minor IS NOT NULL
+             AND NOT EXISTS (SELECT 1 FROM charges c WHERE c.quote_id = $1)`,
+          [id, codeId],
+        );
+        return (r.rowCount ?? 0) === 1;
+      },
     },
     charges: {
       // A second charge for the same quote violates `charges.quote_id UNIQUE`; `q()` maps it to `conflict`.
@@ -1674,6 +1736,14 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
           `UPDATE charges SET status = 'creating', idempotency_key = $3, updated_at = $4
            WHERE id = $1 AND status = 'failed' AND idempotency_key = $2`,
           [id, expectedKey, nextKey, at],
+        );
+        return (r.rowCount ?? 0) === 1;
+      },
+      async repriceCreating(id, amountMinor, at) {
+        const r = await q(
+          `UPDATE charges SET amount_minor = $2, updated_at = $3
+           WHERE id = $1 AND status = 'creating' AND provider_charge_id IS NULL`,
+          [id, amountMinor, at],
         );
         return (r.rowCount ?? 0) === 1;
       },
@@ -3221,6 +3291,113 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
           [email, since],
         );
         return r.rows[0] ? String(r.rows[0].id) : null;
+      },
+    },
+    // Every state change is one conditional UPDATE (row lock + re-check under READ COMMITTED): concurrent applies of
+    // one code have exactly one winner, and a reservation is never taken over by another order.
+    discountCodes: {
+      async insert(c) {
+        await q(
+          `INSERT INTO discount_codes (id, code, product_type, plan_sku, term_months, seats, final_amount_minor, currency,
+             status, reserved_order_id, reserved_quote_id, reserved_at, used_order_id, used_at, disabled_at, note,
+             created_by, created_at, updated_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)`,
+          [
+            c.id,
+            c.code,
+            c.productType,
+            c.planSku,
+            c.termMonths,
+            c.seats,
+            c.finalAmountMinor,
+            c.currency,
+            c.status,
+            c.reservedOrderId,
+            c.reservedQuoteId,
+            c.reservedAt,
+            c.usedOrderId,
+            c.usedAt,
+            c.disabledAt,
+            c.note,
+            c.createdBy,
+            c.createdAt,
+            c.updatedAt,
+          ],
+        );
+      },
+      get: (id) => one('SELECT * FROM discount_codes WHERE id = $1', [id], toDiscountCode),
+      getByCode: (code) => one('SELECT * FROM discount_codes WHERE code = $1', [code], toDiscountCode),
+      getReservedForOrder: (orderId) =>
+        one(
+          `SELECT * FROM discount_codes WHERE status = 'reserved' AND reserved_order_id = $1`,
+          [orderId],
+          toDiscountCode,
+        ),
+      list: ({ status, limit }) =>
+        many(
+          `SELECT * FROM discount_codes WHERE ($1::text IS NULL OR status = $1)
+           ORDER BY created_at DESC, id DESC LIMIT $2`,
+          [status ?? null, limit],
+          toDiscountCode,
+        ),
+      reserve: (id, orderId, quoteId, at) =>
+        one(
+          `UPDATE discount_codes SET status = 'reserved', reserved_order_id = $2, reserved_quote_id = $3,
+             reserved_at = $4, updated_at = $4
+           WHERE id = $1 AND status = 'active' RETURNING *`,
+          [id, orderId, quoteId, at],
+          toDiscountCode,
+        ),
+      async release(id, orderId, at) {
+        const r = await q(
+          `UPDATE discount_codes SET status = 'active', reserved_order_id = NULL, reserved_quote_id = NULL,
+             reserved_at = NULL, updated_at = $3
+           WHERE id = $1 AND status = 'reserved' AND reserved_order_id = $2`,
+          [id, orderId, at],
+        );
+        return (r.rowCount ?? 0) === 1;
+      },
+      async markUsed(id, orderId, at) {
+        const r = await q(
+          `UPDATE discount_codes SET status = 'used', used_order_id = $2, used_at = $3, reserved_order_id = NULL,
+             reserved_quote_id = NULL, reserved_at = NULL, updated_at = $3
+           WHERE id = $1 AND (status = 'active' OR (status = 'reserved' AND reserved_order_id = $2))`,
+          [id, orderId, at],
+        );
+        return (r.rowCount ?? 0) === 1;
+      },
+      async disable(id, at, force) {
+        const r = await q(
+          `UPDATE discount_codes SET status = 'disabled', disabled_at = $2, reserved_order_id = NULL,
+             reserved_quote_id = NULL, reserved_at = NULL, updated_at = $2
+           WHERE id = $1 AND (status = 'active' OR ($3::boolean AND status = 'reserved'))`,
+          [id, at, force],
+        );
+        return (r.rowCount ?? 0) === 1;
+      },
+      async appendEvent(e) {
+        await q(
+          `INSERT INTO discount_code_events (id, code_id, kind, order_id, lead_id, conversation_key_hash, reason, actor, at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+          [e.id, e.codeId, e.kind, e.orderId, e.leadId, e.conversationKeyHash, e.reason, e.actor, e.at],
+        );
+      },
+      listEvents: (codeId) =>
+        many(
+          'SELECT * FROM discount_code_events WHERE code_id = $1 ORDER BY at, id',
+          [codeId],
+          toDiscountEvent,
+        ),
+      async countRejectedSince(by, since) {
+        const r = await q<{ n: string }>(
+          `SELECT count(*) AS n FROM discount_code_events
+           WHERE kind = 'rejected' AND at >= $1
+             AND ($2::text IS NULL OR order_id = $2)
+             AND ($3::text IS NULL OR lead_id = $3)
+             AND ($4::text IS NULL OR conversation_key_hash = $4)`,
+          [since, by.orderId ?? null, by.leadId ?? null, by.conversationKeyHash ?? null],
+        );
+        return num(r.rows[0]?.n ?? 0);
       },
     },
     contactVerifications: {

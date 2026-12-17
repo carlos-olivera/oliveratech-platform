@@ -12,6 +12,7 @@ import type { AppContext } from './context.js';
 import { CrmService } from './crm-service.js';
 import { ContactVerificationService } from './contact-verification-service.js';
 import { CustomerAuthService } from './customer-auth-service.js';
+import { DiscountCodeService } from './discount-code-service.js';
 import { FinanceService } from './finance-service.js';
 import { FulfillmentService } from './fulfillment-service.js';
 import { HandoffService } from './handoff-service.js';
@@ -72,6 +73,8 @@ export interface Services {
   orderLookup: OrderLookupService;
   /** One-time codes that prove a contact e-mail / typed mobile before it is used (owner rule, 14 Dec 2026). */
   contactVerification: ContactVerificationService;
+  /** One-time discount codes: admin endpoint, apply/remove before the QR, sweep of stale reservations. */
+  discountCodes: DiscountCodeService;
 }
 
 export function createServices(
@@ -153,5 +156,6 @@ export function createServices(
     orderContacts: new OrderContactService(ctx, contactVerification),
     orderLookup: new OrderLookupService(ctx),
     contactVerification,
+    discountCodes: new DiscountCodeService(ctx),
   };
 }

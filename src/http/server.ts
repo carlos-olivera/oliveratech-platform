@@ -7,6 +7,9 @@ import { WEB_CID_RE } from '../domain/web-agent.js';
 import type { Services } from '../application/services.js';
 import { RateLimiter } from '../domain/rate-limit.js';
 import { RcAdminError } from '../domain/rc-limits.js';
+import { DISCOUNT_CODE_STATUSES } from '../domain/discount-code.js';
+import { decimalToMinor } from '../domain/money.js';
+import { DiscountAdminError } from '../application/discount-code-service.js';
 import type { Authenticator } from '../mcp/auth.js';
 import type { ToolExecutor } from '../mcp/executor.js';
 import { createMcpServerForAgent } from '../mcp/server.js';
@@ -51,6 +54,11 @@ export interface HttpOptions {
   rcLimits?: { token: string; ratePerMinute: number; trustProxy: boolean } | null;
   /** Resend Inbound webhook (POST EMAIL_INBOUND_WEBHOOK_ROUTE); null/absent = route does not exist. */
   emailInbound?: { maxBodyBytes: number } | null;
+  /**
+   * One-time discount codes admin (DISCOUNT_ADMIN_ROUTE and below, Bearer OT_DISCOUNT_ADMIN_TOKEN — a token of its
+   * own). null/absent (token unset) = routes do not exist (404).
+   */
+  discountAdmin?: { token: string; ratePerMinute: number; trustProxy: boolean } | null;
 }
 
 export const RC_RELEASE_ROUTE = '/admin/rc/release-pending';
@@ -84,6 +92,29 @@ const rcFxBody = z.strictObject({
   dry_run: z.boolean().optional(),
   force: z.boolean().optional(),
 });
+
+export const DISCOUNT_ADMIN_ROUTE = '/admin/discount-codes';
+const DISCOUNT_ADMIN_MAX_BODY_BYTES = 2048;
+const discountCreateBody = z.strictObject({
+  code: z.string().max(100),
+  product_type: z
+    .string()
+    .regex(/^[a-z0-9-]{2,40}$/)
+    .optional(),
+  plan: z.string().regex(/^[a-z0-9-]{2,40}$/),
+  term_months: z.number().int().min(1).max(60),
+  seats: z.number().int().min(1).max(10_000),
+  // Bs with up to 2 decimals, VAT included ("1234.50" or 1234.5).
+  final_total_bs: amountInput,
+  note: z.string().max(500).optional(),
+  created_by: z.string().min(1).max(120).optional(),
+});
+const discountDisableBody = z.strictObject({
+  force: z.boolean().optional(),
+  reason: z.string().max(120).optional(),
+  requested_by: z.string().min(1).max(120).optional(),
+});
+const DISCOUNT_STATUS_FILTER = z.enum(DISCOUNT_CODE_STATUSES);
 
 /** Constant-time Bearer check (sha256 of both sides, so lengths never leak through timing). */
 export function bearerMatches(header: string | undefined, token: string): boolean {
@@ -190,6 +221,8 @@ export function createHttpServer(deps: {
     : null;
   const rcLimitsCfg = options.rcLimits && services.rc ? options.rcLimits : null;
   const rcLimitsLimiter = rcLimitsCfg ? new RateLimiter(rcLimitsCfg.ratePerMinute, services.ctx.clock) : null;
+  const discountCfg = options.discountAdmin ?? null;
+  const discountLimiter = discountCfg ? new RateLimiter(discountCfg.ratePerMinute, services.ctx.clock) : null;
   // "Mi cuenta" exists only when the portal is enabled (otherwise /cuenta is a plain 404).
   const portal = services.ctx.accounts?.portalEnabled ? createPortalHandler({ services, logger }) : null;
 
@@ -541,6 +574,117 @@ export function createHttpServer(deps: {
     }
   }
 
+  /**
+   * One-time discount codes admin: own token, rate limit before auth, strict bodies, values never echoed or logged.
+   *   GET  /admin/discount-codes[?status=active|reserved|used|disabled&limit=N]   list
+   *   POST /admin/discount-codes                                                  create (409 on duplicate)
+   *   GET  /admin/discount-codes/<id or code>                                     one code + its audit trail
+   *   POST /admin/discount-codes/<id or code>/disable [{"force":true}|?force=true] disable (never a used code)
+   */
+  async function handleDiscountAdmin(req: IncomingMessage, res: ServerResponse, url: URL) {
+    if (!discountCfg || !discountLimiter) return json(res, 404, { error: 'not_found' });
+    if (!discountLimiter.take(clientIpOf(req, discountCfg.trustProxy)))
+      return json(res, 429, { error: 'rate_limited' });
+    if (!bearerMatches(req.headers.authorization, discountCfg.token)) {
+      logger.warn('discount admin refused', { outcome: 'unauthenticated' });
+      return json(res, 401, { error: 'unauthenticated' }, { 'www-authenticate': 'Bearer' });
+    }
+    const parts = url.pathname.slice(DISCOUNT_ADMIN_ROUTE.length).split('/').filter(Boolean);
+    const svc = services.discountCodes;
+    const readJson = async (): Promise<{ ok: true; value: unknown } | { ok: false }> => {
+      try {
+        const text = (await readRawBody(req, DISCOUNT_ADMIN_MAX_BODY_BYTES)).toString('utf8').trim();
+        return { ok: true, value: text === '' ? {} : JSON.parse(text) };
+      } catch (e) {
+        json(res, e instanceof BodyTooLarge ? 413 : 400, {
+          error: e instanceof BodyTooLarge ? 'payload_too_large' : 'invalid_json',
+        });
+        return { ok: false };
+      }
+    };
+    // Field names and issue codes only; values are never echoed.
+    const invalid = (issues: z.core.$ZodIssue[]) =>
+      json(res, 400, {
+        error: 'invalid_body',
+        fields: issues.map((i) => `${i.path.join('.') || '(body)'}:${i.code}`).slice(0, 20),
+      });
+    try {
+      if (parts.length === 0 && req.method === 'GET') {
+        const status = url.searchParams.get('status');
+        const parsedStatus = status === null ? null : DISCOUNT_STATUS_FILTER.safeParse(status);
+        if (parsedStatus && !parsedStatus.success) return json(res, 400, { error: 'invalid_status' });
+        const limit = Number(url.searchParams.get('limit') ?? '100');
+        return json(
+          res,
+          200,
+          await svc.list({
+            ...(parsedStatus?.success ? { status: parsedStatus.data } : {}),
+            limit: Number.isSafeInteger(limit) ? limit : 100,
+          }),
+        );
+      }
+      if (parts.length === 0 && req.method === 'POST') {
+        const body = await readJson();
+        if (!body.ok) return;
+        const parsed = discountCreateBody.safeParse(body.value);
+        if (!parsed.success) return invalid(parsed.error.issues);
+        const b = parsed.data;
+        let finalAmountMinor: number;
+        try {
+          finalAmountMinor = decimalToMinor(b.final_total_bs);
+        } catch {
+          return json(res, 400, { error: 'invalid_body', fields: ['final_total_bs:invalid_format'] });
+        }
+        const created = await svc.create({
+          code: b.code,
+          ...(b.product_type ? { productType: b.product_type } : {}),
+          planSku: b.plan,
+          termMonths: b.term_months,
+          seats: b.seats,
+          finalAmountMinor,
+          note: b.note ?? null,
+          actor: b.created_by ?? 'admin_endpoint',
+        });
+        return json(res, 201, created);
+      }
+      if (parts.length === 1 && req.method === 'GET')
+        return json(res, 200, await svc.get(decodeURIComponent(parts[0] as string)));
+      if (parts.length === 2 && parts[1] === 'disable' && req.method === 'POST') {
+        const body = await readJson();
+        if (!body.ok) return;
+        const parsed = discountDisableBody.safeParse(body.value);
+        if (!parsed.success) return invalid(parsed.error.issues);
+        const force = parsed.data.force === true || url.searchParams.get('force') === 'true';
+        return json(
+          res,
+          200,
+          await svc.disable(decodeURIComponent(parts[0] as string), {
+            force,
+            actor: parsed.data.requested_by ?? 'admin_endpoint',
+            reason: parsed.data.reason ?? null,
+          }),
+        );
+      }
+      const known = parts.length <= 1 || (parts.length === 2 && parts[1] === 'disable');
+      return known
+        ? json(
+            res,
+            405,
+            { error: 'method_not_allowed' },
+            { allow: parts.length === 0 ? 'GET, POST' : parts.length === 1 ? 'GET' : 'POST' },
+          )
+        : json(res, 404, { error: 'not_found' });
+    } catch (e) {
+      if (e instanceof DiscountAdminError) {
+        logger.info('discount admin refused', { errorCode: e.code });
+        return json(res, e.status, { error: e.code, message: e.message, ...(e.details ?? {}) });
+      }
+      // Never let the path (it may hold a code value) reach the generic error log line.
+      logger.error('discount admin failed', { err: e });
+      return json(res, 500, { error: 'internal' });
+    }
+  }
+
   return createServer((req, res) => {
     const url = new URL(req.url ?? '/', 'http://localhost');
     const route = url.pathname;
@@ -560,6 +704,8 @@ export function createHttpServer(deps: {
       if (route === RC_RELEASE_ROUTE) return handleRcRelease(req, res);
       if (route === RC_LIMITS_ROUTE) return handleRcAdmin(req, res, 'limits');
       if (route === RC_FX_ROUTE) return handleRcAdmin(req, res, 'fx');
+      if (route === DISCOUNT_ADMIN_ROUTE || route.startsWith(`${DISCOUNT_ADMIN_ROUTE}/`))
+        return handleDiscountAdmin(req, res, url);
       if (portal && (route === '/cuenta' || route.startsWith('/cuenta/'))) return portal(req, res, url);
       // Only the portal origin: api.example.com/ must stay 404. GET/HEAD only.
       if (portal && route === '/' && (req.method === 'GET' || req.method === 'HEAD') && isPortalHost(req)) {

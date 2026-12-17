@@ -137,6 +137,11 @@ interface ChargeAmount {
  * The order line: code by SKU and term (one year or one month), `Cantidad` = user licences (quote quantity)
  * for that term, unit price = charged amount / quantity, which must be exact to the centavo and reconcile
  * with the quote snapshot. A monthly order is one line for its one paid month.
+ *
+ * One-time discount code (the quote carries `originalAmountMinor`): the charged total is the code's fixed total, which
+ * need not split by the seats. Then two lines with the same product code (`discountSplitLines`): quantity q − r at
+ * ⌊total / q⌋ and r at ⌊total / q⌋ + 1 centavo — quantities add up to the seats, subtotals to the charged total
+ * exactly. Without a code a non-exact unit price stays `amount_mismatch` (a person reviews it).
  */
 export function orderRequestLines(o: {
   codes: Readonly<Record<string, string>>;
@@ -151,6 +156,8 @@ export function orderRequestLines(o: {
     fx: unknown;
     amountMinor: number;
     currency: string;
+    /** Price-table total when a one-time discount code replaced it (amountMinor = the charged fixed total). */
+    originalAmountMinor?: number | null;
   };
   charge: ChargeAmount;
 }): RequestLinesResult {
@@ -159,13 +166,18 @@ export function orderRequestLines(o: {
   if (!code) return { ok: false, reason: 'no_provider_product_code' };
   if (!amountsAgree(charge) || quote.currency !== 'BOB' || quote.amountMinor !== charge.amountMinor)
     return { ok: false, reason: 'amount_mismatch' };
-  const r = exactLine(code, quote.quantity, charge.amountMinor);
+  const discounted = typeof quote.originalAmountMinor === 'number';
+  const r = discounted
+    ? discountSplitLines(code, quote.quantity, charge.amountMinor)
+    : exactLine(code, quote.quantity, charge.amountMinor);
   if (!r.ok) return r;
-  // Without FX conversion the quote's list price must explain the charge exactly (priced unit × term).
+  // Without FX conversion the quote's list price must explain the quote's price-table total exactly (priced unit ×
+  // term): the charge itself, or — with a discount code — the original total the code replaced. The line then carries
+  // the amount actually charged (seats × discounted unit price, VAT included): no separate discount line.
   if (
     quote.fx === null &&
     quote.listCurrency === 'BOB' &&
-    quote.listUnitPriceMinor * quote.billableUnits !== charge.amountMinor
+    quote.listUnitPriceMinor * quote.billableUnits !== (quote.originalAmountMinor ?? charge.amountMinor)
   )
     return { ok: false, reason: 'amount_mismatch' };
   return r;
@@ -191,6 +203,33 @@ function exactLine(code: string, quantity: number, totalMinor: number): RequestL
   const line = { productCode: code, quantity, unitPriceMinor: unit, subtotalMinor: unit * quantity };
   if (line.subtotalMinor !== totalMinor) return { ok: false, reason: 'amount_mismatch' };
   return { ok: true, lines: [line], totalMinor };
+}
+
+/**
+ * Lines of a discounted order: one line when the total splits exactly by the seats (as `exactLine`); otherwise
+ * base = ⌊total / q⌋, r = total − base × q (0 < r < q): q − r units at base and r units at base + 1 centavo. Every unit
+ * price is at least 1 centavo.
+ */
+export function discountSplitLines(code: string, quantity: number, totalMinor: number): RequestLinesResult {
+  if (!Number.isSafeInteger(quantity) || quantity < 1 || !Number.isSafeInteger(totalMinor))
+    return { ok: false, reason: 'amount_mismatch' };
+  if (totalMinor % quantity === 0) return exactLine(code, quantity, totalMinor);
+  const base = Math.floor(totalMinor / quantity);
+  const rest = totalMinor - base * quantity;
+  if (base < 1 || rest <= 0 || rest >= quantity) return { ok: false, reason: 'amount_mismatch' };
+  const lines: InvoiceRequestLine[] = [
+    {
+      productCode: code,
+      quantity: quantity - rest,
+      unitPriceMinor: base,
+      subtotalMinor: base * (quantity - rest),
+    },
+    { productCode: code, quantity: rest, unitPriceMinor: base + 1, subtotalMinor: (base + 1) * rest },
+  ];
+  const sum = lines.reduce((n, l) => n + l.subtotalMinor, 0);
+  const units = lines.reduce((n, l) => n + l.quantity, 0);
+  if (sum !== totalMinor || units !== quantity) return { ok: false, reason: 'amount_mismatch' };
+  return { ok: true, lines, totalMinor };
 }
 
 // ---------------------------------------------------------------- formats

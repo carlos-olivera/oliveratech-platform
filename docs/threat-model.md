@@ -514,6 +514,40 @@ WhatsApp sender's own number is trusted as is. Code: `ContactVerificationService
   an address they control but rarely read; the admin e-mail on the new domain is not verified by code (that mailbox
   does not exist before activation; it is double-confirmed in writing).
 
+### 24. One-time discount codes: guessing, enumeration, double use, price tampering (S, T, I, E)
+
+_Owner request (16 Dec 2026): single-use alphanumeric codes created by the owner, each bound to one exact purchase and
+a fixed final total. Code: `DiscountCodeService`, `apply_discount_code` / `remove_discount_code`, admin endpoint
+`/admin/discount-codes`, migration 015._
+
+- **Threat — guessing / enumeration:** a customer (or a prompt-injected agent) tries codes until one works, or uses the
+  answers to learn which codes exist. **Mitigation:** unknown, malformed and disabled codes share one error and one
+  copy (`discount_code_invalid`); every failure (including "used" and "other purchase") is a `rejected` event counted
+  in the database and refused after 5 per order or conversation and 10 per lead in 24 h
+  (`discount_code_rate_limited`, also for a valid code); the agent never sees a list of codes and never repeats one.
+  Residual: `discount_code_does_not_match_purchase` confirms that a code exists (requested: the customer must learn
+  which purchase it is for); it is counted as a failure.
+- **Threat — double use / races:** two customers apply the same code, or the same code is paid twice. **Mitigation:**
+  every state change is a conditional update (`active → reserved` only from `active`, `→ used` only by the reserved
+  order or a still-active code, inside the verified payment transaction); a partial unique index allows one live
+  reservation per order; concurrent applies have exactly one winner (unit tests with `Promise.all`, Postgres
+  integration test). A code reserved by an open order is refused for any other customer.
+- **Threat — price tampering:** an agent passes an amount, or a code is applied after the QR so the paid amount and
+  the quote disagree. **Mitigation:** the tool takes a quote id and a code only (no amount); the fixed total comes from
+  the admin-created row; the quote is repriced only while it has no charge (row lock + `NOT EXISTS charges`), and
+  `issue_charge` re-reads the quote after inserting its charge row, so the QR, the webhook amount check (quote = charge
+  = paid), the invoice and the ledger agree. After the QR: `discount_code_charge_already_issued`.
+- **Threat — stuck or stolen reservations:** an abandoned quote holds a code forever. **Mitigation:** an order that
+  expires, is cancelled or is held after a charge failure releases its code in the same transaction; a sweep every 5
+  minutes releases reservations of lapsed quotes/QRs; another quote of the same lead without a QR takes the code over.
+  A paid order whose code was released meanwhile re-claims it if still active; otherwise a `use_conflict` event and a
+  `payment_review` task (the payment is never refused).
+- **Threat — leaking codes:** **Mitigation:** values are stored normalized in `discount_codes` and shown only by the
+  token-protected admin endpoint (own token `OT_DISCOUNT_ADMIN_TOKEN`, constant-time check, rate limit before auth,
+  strict bodies, values never echoed in errors); never in logs, audit rows, board tasks, analytics or tool results
+  (the result reads back amounts, not the code); events store a sha256 of the conversation key and never the
+  attempted value. The admin `GET` accepts the id (`dsc_…`) so values need not appear in URLs.
+
 ## Residual risks and open items
 
 | Item                                                                                                                                                                                                  | Status                                                                                                                                                                                                                                                                                                                                                                     |

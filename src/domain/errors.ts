@@ -69,7 +69,24 @@ export type DomainErrorCode =
   /** E-mail codes cannot be sent (no AUTH_CODE_PEPPER or e-mail sender): no purchase can proceed. */
   | 'email_verification_unavailable'
   /** Typed mobiles cannot be verified (no WhatsApp authentication template): continue with the e-mail only. */
-  | 'phone_verification_unavailable';
+  | 'phone_verification_unavailable'
+  /**
+   * apply_discount_code (owner request, 16 Dec 2026). Unknown, malformed and disabled codes share one code and copy
+   * (no enumeration).
+   */
+  | 'discount_code_invalid'
+  /** The code was used by a paid order, or is reserved for another live order. */
+  | 'discount_code_used'
+  /** The code exists but is bound to another purchase (plan, term or seats); details.applies_to says which. */
+  | 'discount_code_does_not_match_purchase'
+  /** Too many failed attempts for this order, lead or conversation. */
+  | 'discount_code_rate_limited'
+  /** The quote already has a charge (QR): a code is applied before the QR only. */
+  | 'discount_code_charge_already_issued'
+  /** The quote already carries another code (one code per purchase; remove it first). */
+  | 'discount_code_already_applied'
+  /** The code's fixed total is not lower than the quote total: nothing applied. */
+  | 'discount_code_no_saving';
 
 export class DomainError extends Error {
   constructor(

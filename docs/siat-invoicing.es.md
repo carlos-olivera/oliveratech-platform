@@ -246,6 +246,13 @@ INVOICE_PROVIDER_FROM>>`, etiqueta `category=invoice_request`. El Message-ID y e
   centavo → `needs_review`, tarea `amount_mismatch`. Solo la tabla de ejemplo ficticia
   (`config/prices.example.json`) convierte USD con tipo de cambio; ese total puede no dividirse entre el número de
   usuarios y entonces va a una persona.
+- Código de descuento de un solo uso (la cotización tiene `original_amount_minor`; docs/runbooks/discount-codes.es.md):
+  el cobro es el total fijo del código y la verificación del precio de lista usa el total original. Si ese total fijo
+  no se divide exacto entre el número de usuarios, la solicitud lleva **dos ítems con el mismo código de producto**:
+  base = ⌊total / usuarios⌋, r = total − base × usuarios; ítem 1 = usuarios − r al precio unitario base, ítem 2 = r a
+  base + Bs 0,01 (p. ej. 3 usuarios, Bs 1.000,00 → `Cantidad: 2` × `Bs 333,33` + `Cantidad: 1` × `Bs 333,34`,
+  `Total factura: Bs 1.000,00`). Las cantidades suman los usuarios y los subtotales suman el cobro exacto; un REENVÍO
+  repite los mismos ítems. Sin código de descuento, un precio unitario no exacto sigue siendo `amount_mismatch`.
 - **Agregar usuarios a mitad de plazo:** no existe un flujo de compra para agregar usuarios (`seats_now` es un caso
   humano sin prorrateo, docs/customer-accounts.es.md). La línea se admite de forma explícita: `pnpm board
 invoice-add-users --charge <id> --quantity <n> --amount-bs <amount>` funciona solo para un cobro pagado verificado

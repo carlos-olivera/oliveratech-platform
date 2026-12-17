@@ -2,10 +2,13 @@ import { DomainError, notFound } from '../domain/errors.js';
 import type { Order } from '../domain/model.js';
 import { assertTransition, PAID_OR_LATER, type OrderState } from '../domain/order/state-machine.js';
 import type { Repos } from '../ports/repositories.js';
+import { releaseDiscountForOrderInTx, releasesDiscount } from './discount-codes-tx.js';
 
 /**
  * The single code path that changes order state. It validates the transition against the state
  * machine and applies it with an optimistic guard on the current state. Never exposed as a tool.
+ * An order that ends before payment (expired, cancelled, held after a charge failure) releases its
+ * discount code in the same transaction (one-time codes, 16 Dec 2026).
  */
 export async function transitionOrder(
   repos: Repos,
@@ -28,6 +31,13 @@ export async function transitionOrder(
       `Order ${order.id} changed concurrently; expected state ${order.state}`,
     );
   }
+  if (releasesDiscount(to, holdReason))
+    await releaseDiscountForOrderInTx(
+      repos,
+      order.id,
+      to === 'awaiting_human' ? `hold:${holdReason}` : `order_${to}`,
+      at,
+    );
   return { ...order, state: to, holdReason: to === 'awaiting_human' ? holdReason : null, updatedAt: at };
 }
 

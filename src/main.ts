@@ -89,6 +89,14 @@ async function main() {
               trustProxy: config.TRUST_PROXY,
             }
           : null,
+      // One-time discount codes admin: only with OT_DISCOUNT_ADMIN_TOKEN set (else 404).
+      discountAdmin: config.OT_DISCOUNT_ADMIN_TOKEN
+        ? {
+            token: config.OT_DISCOUNT_ADMIN_TOKEN,
+            ratePerMinute: config.OT_DISCOUNT_ADMIN_RATE_PER_MINUTE,
+            trustProxy: config.TRUST_PROXY,
+          }
+        : null,
       // Resend Inbound (invoice provider replies): only with INVOICE_INBOUND_ENABLED and the secret.
       emailInbound: services.invoiceInbound.enabled
         ? { maxBodyBytes: config.RESEND_WEBHOOK_MAX_BODY_BYTES }
@@ -111,9 +119,13 @@ async function main() {
   // activate subscriptions of orders that became active. Idempotent.
   // Same timer: paid orders whose post-payment activation step never ran (crash after the payment commit) are
   // advanced again (idempotent; never re-runs an order already in `provisioning`).
+  // Same timer: discount codes reserved by quotes that lapsed without a QR (or whose QR expired) go back to active.
   const accountTimer = setInterval(() => {
     services.accounts.sync().catch((err: unknown) => logger.warn('account sync failed', { err }));
     void services.fulfillment.resumeStalled();
+    services.discountCodes
+      .sweep()
+      .catch((err: unknown) => logger.warn('discount code sweep failed', { err }));
   }, 300_000);
   accountTimer.unref();
   services.accounts.sync().catch((err: unknown) => logger.warn('account sync failed', { err }));
@@ -171,6 +183,7 @@ async function main() {
       rcGate: config.OT_RC_ENABLED,
       rcReleaseEndpoint: !!(services.rcRelease && config.OT_FINANCE_RELEASE_TOKEN),
       rcLimitsEndpoints: !!(services.rc && config.OT_RC_LIMITS_ADMIN_TOKEN),
+      discountAdminEndpoints: !!config.OT_DISCOUNT_ADMIN_TOKEN,
     });
   });
 

@@ -21,7 +21,9 @@ tu propio dominio), tarjetas virtuales prepago, recargas de saldo móvil y suscr
    de verificación a ese correo y lo escribes en el chat.
 3. Te enviamos una cotización con el total y su vigencia.
 4. Aceptas las condiciones aplicables.
-5. Confirmamos tus datos: el correo del administrador, los datos de factura y tu contacto.
+5. Confirmamos tus datos: el correo del administrador, los datos de factura y tu contacto. Justo antes del
+   QR te preguntamos si tienes un código de descuento; si lo tienes y es válido para tu compra, el sistema
+   ajusta el total y te lo confirmamos antes de cobrar.
 6. Pagas con un código QR desde la aplicación de tu banco.
 7. Activamos tu servicio y te avisamos por correo cuando se confirme el pago y cuando la licencia quede
    activa. La factura (PDF) te llega por correo el mismo día del pago y también queda en Mi cuenta.

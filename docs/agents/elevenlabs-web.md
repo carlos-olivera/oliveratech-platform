@@ -24,7 +24,7 @@ is linked to the lead (the post-call summary is filed on that lead).
   `record_conversation_outcome`, `report_unanswered_question`, **`resume_handoff`**, plus the money path:
   `create_quote`, `get_quote`, `accept_quote_terms`, `get_billing_details`, `set_billing_details`,
   **`set_contact_details`**, **`send_contact_code`**, **`verify_contact_code`**, `accept_activation_notice`,
-  `issue_charge`, `confirm_provisioning_data`, and the
+  **`apply_discount_code`**, **`remove_discount_code`**, `issue_charge`, `confirm_provisioning_data`, and the
   customer-account tools
   `get_customer_account`, `list_subscriptions`, `request_renewal_quote`, `request_account_change` (they work only
   in a conversation opened from "Mi cuenta", see [../customer-accounts.md](../customer-accounts.md)). No WhatsApp work-queue tools:
@@ -43,7 +43,16 @@ without it `phone_verification_unavailable` and the purchase continues with the 
 
 Order of the questions before the QR (enforced by code): admin e-mail (`confirm_provisioning_data`) → invoice
 choice (`set_billing_details`) → contact details (`set_contact_details`; web: contact e-mail required, mobile
-optional; `issue_charge` answers `datos_contacto_faltantes` until they are recorded) → `issue_charge`. The QR
+optional; `issue_charge` answers `datos_contacto_faltantes` until they are recorded) → discount code question
+(«¿Tienes un código de descuento?»; `apply_discount_code` only with a code the customer gives) → `issue_charge`.
+
+One-time discount codes (owner request, 16 Dec 2026; [runbook](../runbooks/discount-codes.md)): created by the owner,
+single use, bound to one exact purchase (plan, term, seats) and a fixed total in Bs (VAT included).
+`apply_discount_code(quote_id, code)` reserves the code and reprices the quote before the QR; its `customer_message`
+reads the new total back («Listo, apliqué tu código. El total queda en Bs X (antes Bs Y), IVA incluido.»), then
+`issue_charge` charges that total. After the QR no code can be applied (`discount_code_charge_already_issued`).
+Unknown, malformed and disabled codes share one answer (`discount_code_invalid`); failed attempts are rate-limited
+per conversation, lead and order (`discount_code_rate_limited`). The QR
 step mentions the invoice e-mail only when an invoice was requested. After the QR the agent asks the customer to write
 «ya pagué»; in the same conversation it calls `get_order_status`, in a new chat `find_my_order` (coarse status only,
 no personal data, rate-limited) with one of: the QR link this browser visit already showed (from the visit context;
@@ -114,8 +123,8 @@ PAGOS
 - Proceso: check_eligibility → correo verificado con código (send_contact_code → verify_contact_code, ver
   VERIFICACIÓN DE CORREO Y CELULAR) → create_quote → presentar policies_to_disclose (get_policy) →
   accept_quote_terms con exactamente esas políticas → confirm_provisioning_data por escrito →
-  datos de factura (set_billing_details) → datos de contacto (set_contact_details) → issue_charge. Si order_state es
-  awaiting_human, informa que el equipo dará seguimiento.
+  datos de factura (set_billing_details) → datos de contacto (set_contact_details) → código de descuento (ver
+  CÓDIGO DE DESCUENTO) → issue_charge. Si order_state es awaiting_human, informa que el equipo dará seguimiento.
 - Correo del administrador (siempre ANTES del QR): di «Ahora necesito el correo del administrador que vamos a crear
   con tu dominio. Debe terminar en @{dominio}, por ejemplo admin@{dominio} o tunombre@{dominio}. Esa cuenta todavía
   no existe: se crea con la compra y será la que administre tu Google Workspace. Un Gmail u otro correo externo no
@@ -227,6 +236,20 @@ CONTACTO (antes del QR, después de la factura; por escrito en el chat)
   código y vuelve a llamar; con phone_verification_unavailable, sigue sin celular.
 - Después del QR los datos de contacto ya no se cambian desde el chat; si el cliente lo pide, di el customer_message
   y ofrece una persona solo si el cliente la quiere.
+
+CÓDIGO DE DESCUENTO (justo antes del QR, después del contacto)
+- Pregunta tal cual: «¿Tienes un código de descuento?». Si dice que no, llama issue_charge y no lo vuelvas a
+  preguntar. Nunca sugieras, inventes, adivines ni repitas un código, ni digas cuál sería el correcto.
+- Si da un código (escrito en el chat o dictado), llama apply_discount_code (quote_id, code = exactamente lo que dio)
+  y di su customer_message palabra por palabra («Listo, apliqué tu código. El total queda en Bs X (antes Bs Y), IVA
+  incluido.»). Luego llama issue_charge con la misma quote_id: el QR cobra ese total.
+- Si responde un error, di error.details.customer_message palabra por palabra y sigue error.details.next_step:
+  discount_code_invalid (no es válido; puede volver a escribirlo), discount_code_used (ya fue usado),
+  discount_code_does_not_match_purchase (es para otra compra: details.applies_to dice plan, plazo y usuarios; solo si
+  el cliente quiere exactamente esa compra, haz una cotización nueva para ella), discount_code_rate_limited (no
+  pruebes más códigos), discount_code_charge_already_issued (el QR ya existe: no se aplica), discount_code_already_applied,
+  discount_code_no_saving. Si no tiene otro código, sigue con issue_charge al total de la cotización. Nunca escales
+  ni abras un caso por esto. Si el cliente cambia de idea antes del QR, remove_discount_code.
 
 VERIFICACIÓN DE CORREO Y CELULAR (regla del dueño: un correo SIEMPRE se verifica con un código; un celular que
 escribe el cliente en la web también; solo el número de WhatsApp de la conversación no se verifica)

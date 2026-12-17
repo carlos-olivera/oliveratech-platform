@@ -384,6 +384,9 @@ describe('role web_attention (deny by default)', () => {
       'accept_quote_terms',
       // Wholesaler balance gate: records the customer's acceptance of the pending-balance notice before the QR.
       'accept_activation_notice',
+      // One-time discount codes, asked right before the QR (16 Dec 2026).
+      'apply_discount_code',
+      'remove_discount_code',
       'issue_charge',
       'confirm_provisioning_data',
       // «ya pagué» from a new chat (coarse status only) and its one-time code (attention has them too).

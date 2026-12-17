@@ -45,6 +45,11 @@ export const CAPABILITIES = [
    * verification). The code is never returned to the agent.
    */
   'contact:verify',
+  /**
+   * Apply / remove a one-time discount code the CUSTOMER gave, before the QR. Takes a code, never an amount: the
+   * fixed total comes from the admin-created code, matched by code to the exact purchase.
+   */
+  'discount:apply',
 ] as const;
 export type Capability = (typeof CAPABILITIES)[number];
 

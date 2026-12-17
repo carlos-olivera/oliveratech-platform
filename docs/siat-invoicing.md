@@ -234,6 +234,13 @@ INVOICE_PROVIDER_FROM>>`, tag `category=invoice_request`. The Message-ID and the
   the centavo → `needs_review`, task `amount_mismatch`. Only the fictitious example table
   (`config/prices.example.json`) converts USD with FX; such a total may not divide by the number of users and then
   goes to a human.
+- One-time discount code (the quote carries `original_amount_minor`; docs/runbooks/discount-codes.md): the charge is
+  the code's fixed total and the list-price check uses the original total. If that fixed total does not divide by
+  the number of users, the request has **two items with the same product code**: base = ⌊total / users⌋, r = total −
+  base × users; item 1 = users − r at the base unit price, item 2 = r at base + Bs 0,01 (e.g. 3 users, Bs 1.000,00 →
+  `Cantidad: 2` × `Bs 333,33` + `Cantidad: 1` × `Bs 333,34`, `Total factura: Bs 1.000,00`). Quantities add up to
+  the users and subtotals to the charge exactly; a REENVÍO repeats the same items. Without a discount code a
+  non-exact unit price stays `amount_mismatch`.
 - **Add users mid-term:** there is no add-users purchase flow (`seats_now` is a human case without proration,
   docs/customer-accounts.md). The line is supported explicitly: `pnpm board invoice-add-users --charge <id>
 --quantity <n> --amount-bs <amount>` works only for a verified paid charge before any request for it was sent;

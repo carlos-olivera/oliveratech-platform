@@ -7,6 +7,43 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+### Added: one-time discount codes (owner request, 16 Dec 2026)
+
+«Crea la funcionalidad de código de descuento, que debe preguntar antes de cobrar. Los códigos serán de un solo uso,
+los generaré yo… alfanuméricos… asociados a una compra específica.»
+
+- Admin endpoint `/admin/discount-codes` (own Bearer token `OT_DISCOUNT_ADMIN_TOKEN`, constant-time check, rate limit
+  before auth `OT_DISCOUNT_ADMIN_RATE_PER_MINUTE`; 404 when unset): create (`code`, `plan`, `term_months`, `seats`,
+  `final_total_bs`, `note`; `409 duplicate_code`), list (status filter), get one with its audit trail, disable (never
+  a used code; a reserved code only with `force` and only while its order has no QR). Runbook
+  `docs/runbooks/discount-codes.md` (+ `.es.md`).
+- Codes are alphanumeric (normalized trim + uppercase, 3–64 characters), bound to one exact purchase (product, plan
+  SKU, term, seats) and to a fixed final total in Bs (VAT included; any total of at least Bs 0,01 per seat). Single use: `active → reserved` (apply) `→ used` (verified payment, same transaction), or back to
+  `active` when the order expires, is cancelled or is held after a charge failure (`transitionOrder`), when a quote
+  lapses without a QR (sweep every 5 minutes, also lazily), or when the customer removes it before the QR.
+- New MCP tools `apply_discount_code(quote_id, code)` and `remove_discount_code(quote_id)` for `web_attention` and
+  `sales` (the roles that issue QRs; capability `discount:apply`; no amount input). Errors with `customer_message`
+  (neutral Spanish, tú) and `next_step`: `discount_code_invalid` (unknown, malformed and disabled share it),
+  `discount_code_used`, `discount_code_does_not_match_purchase` (`details.applies_to`), `discount_code_rate_limited`
+  (5 failures per order or conversation, 10 per lead, 24 h), `discount_code_charge_already_issued`,
+  `discount_code_already_applied`, `discount_code_no_saving`. Success reads back «Listo, apliqué tu código. El total
+  queda en Bs X (antes Bs Y), IVA incluido.»
+- Money path: the quote is repriced to the code's total (`quotes.discount_code_id`, `original_amount_minor`) only
+  while it has no charge (row lock); `issue_charge` re-reads the quote after inserting its charge row. The QR, the
+  webhook amount check, the invoice (seats × discounted unit price; when the total does not split by the seats, two lines with the same
+  product code: q − r at ⌊total / q⌋ and r at ⌊total / q⌋ + 1 centavo; the list-price reconciliation uses the
+  original total), the ledger (`payment_received` = real revenue) and the quote/order views (`get_quote`,
+  `get_order_status`: `discount_applied`, `original_display`) use the charged amount. The reseller provider order
+  (plan, seats, term) and its cost are unchanged; the wholesale-cost fallback keeps the original total.
+- A payment for an order whose code was released meanwhile re-claims it while still active; otherwise a
+  `use_conflict` audit event and a `payment_review` task (`discount_code_conflict_on_payment`); the payment stands.
+- Migration `015_discount_codes.sql`: `discount_codes`, append-only `discount_code_events` (created, reserved,
+  released, used, disabled, rejected attempts without the attempted value, use_conflict), quote columns.
+- Agent flow: right before `issue_charge` the agent asks «¿Tienes un código de descuento?» (sales, ElevenLabs web,
+  attention/support notes; ARCHITECTURE, threat model §24, channel docs, KB examples).
+- Tests: `discount-codes.test.ts` (end to end through the signed webhook with invoice and reseller provider order,
+  validation, release paths, concurrency, admin endpoint, MCP roles) and `discount-codes-postgres.test.ts`.
+
 ### Added: contact verification by one-time code (owner rule, 14 Dec 2026)
 
 «Un correo siempre se verifica por OTP. Un celular que se ingresa desde la web se verifica por OTP. Solo el celular que

@@ -619,6 +619,8 @@ export async function quoteAndCharge(
     billing?: Record<string, unknown> | null;
     /** set_contact_details arguments before issue_charge (default: see confirmContact); null = skip. */
     contact?: Record<string, unknown> | null;
+    /** Runs right before issue_charge (e.g. apply_discount_code, the step the agent asks there). */
+    beforeCharge?: (ids: { leadId: string; orderId: string; quoteId: string }) => Promise<void>;
   } = {},
 ) {
   const lead = await h.call('sales', 'upsert_lead', {
@@ -673,6 +675,7 @@ export async function quoteAndCharge(
     if (!b.ok) throw new Error(JSON.stringify(b.error));
   }
   if (o.contact !== null) await confirmContact(h, orderId, o.contact);
+  if (o.beforeCharge) await o.beforeCharge({ leadId, orderId, quoteId });
   const charge = await h.call('sales', 'issue_charge', { quote_id: quoteId });
   return { leadId, orderId, quoteId, quote, charge };
 }

@@ -8,6 +8,7 @@ import type { PendingAnalyticsEvent } from './analytics.js';
 import { accountsOf, analyticsOf, type AppContext, createBoardTask } from './context.js';
 import { customerNoticeEmail } from './customer-contacts.js';
 import { enqueueInvoiceInTx } from './invoice-enqueue.js';
+import { markDiscountUsedInTx } from './discount-codes-tx.js';
 import type { FulfillmentService } from './fulfillment-service.js';
 import type { MessagingService } from './messaging-service.js';
 import { loadOrder, transitionOrder } from './orders.js';
@@ -280,7 +281,8 @@ export class PaymentEventService {
       return { status: 'rejected', outcome: 'unexpected_status' };
     }
 
-    // Exact amount/currency match against the charge we issued (= the quoted amount), in cents.
+    // Exact amount/currency match against the charge we issued (= the quoted amount, i.e. the discounted total when a
+    // discount code was applied before the QR), in cents.
     let decimalMinor: number | null;
     try {
       decimalMinor = c.amount === null ? null : decimalToMinor(c.amount);
@@ -358,6 +360,9 @@ export class PaymentEventService {
     await tx.charges.update(charge.id, { status: 'paid', updatedAt: now });
 
     const order = await loadOrder(tx, charge.orderId);
+    // One-time discount code of the paid quote: used by this order, in THIS transaction (re-claimed if it was released
+    // meanwhile; taken by another order → audit + payment_review, the charged amount stands).
+    await markDiscountUsedInTx(tx, this.ctx, { order, quote, at: now, eventId: ev.eventId });
     // Tax invoice at CONFIRMED PAYMENT (not at activation): the shared entry point, in THIS transaction —
     // an invoice job (outbox, exactly one per charge) or, with invoicing off, one task for a human. Every
     // outcome below (paid, held for review, unexpected state) is invoiced: the money was received.

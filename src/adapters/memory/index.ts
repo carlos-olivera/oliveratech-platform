@@ -58,6 +58,7 @@ import { qrLinkKey } from '../../domain/order/customer-status.js';
 import type { OrderContact } from '../../domain/order-contact.js';
 import type { OrderLookupCode } from '../../domain/order-lookup-code.js';
 import type { ContactVerification } from '../../domain/contact-verification.js';
+import type { DiscountCode, DiscountCodeEvent } from '../../domain/discount-code.js';
 import type { WorkspaceSetup } from '../../domain/workspace-setup.js';
 import type {
   RcLedgerEntry,
@@ -369,6 +370,8 @@ export function createMemoryRepos(): MemoryRepos {
   const orderContacts = new Table<OrderContact>();
   const lookupCodes = new Table<OrderLookupCode>();
   const contactCodes = new Table<ContactVerification>();
+  const discountCodes = new Table<DiscountCode>();
+  const discountEvents: DiscountCodeEvent[] = [];
   const setups = new Table<WorkspaceSetup>();
   const webhookDeliveries = new Map<string, Date>();
   const conflict = (what: string) => new DomainError('conflict', `Duplicate record (${what})`);
@@ -467,6 +470,8 @@ export function createMemoryRepos(): MemoryRepos {
       orderLookupCodes: lookupCodes.all(),
       workspaceSetups: setups.all(),
       contactVerifications: contactCodes.all(),
+      discountCodes: discountCodes.all(),
+      discountCodeEvents: clone(discountEvents),
     }),
     leads: {
       insert: async (l) => leads.put(l.id, l),
@@ -608,6 +613,35 @@ export function createMemoryRepos(): MemoryRepos {
     quotes: {
       insert: async (q) => quotes.put(q.id, q),
       get: async (id) => quotes.get(id),
+      // Check-and-set in one synchronous step: the same guarantees as the Postgres row lock + conditional UPDATE.
+      applyDiscount: async (id, codeId, amountMinor, originalAmountMinor) => {
+        const q = quotes.get(id);
+        if (
+          !q ||
+          q.discountCodeId ||
+          q.amountMinor !== originalAmountMinor ||
+          charges.all().some((c) => c.quoteId === id)
+        )
+          return false;
+        quotes.patch(id, { amountMinor, discountCodeId: codeId, originalAmountMinor });
+        return true;
+      },
+      removeDiscount: async (id, codeId) => {
+        const q = quotes.get(id);
+        if (
+          !q ||
+          q.discountCodeId !== codeId ||
+          typeof q.originalAmountMinor !== 'number' ||
+          charges.all().some((c) => c.quoteId === id)
+        )
+          return false;
+        quotes.patch(id, {
+          amountMinor: q.originalAmountMinor,
+          discountCodeId: null,
+          originalAmountMinor: null,
+        });
+        return true;
+      },
     },
     charges: {
       insert: async (c) => {
@@ -626,6 +660,12 @@ export function createMemoryRepos(): MemoryRepos {
         const c = charges.get(id);
         if (!c || c.status !== 'failed' || c.idempotencyKey !== expectedKey) return false;
         charges.patch(id, { status: 'creating', idempotencyKey: nextKey, updatedAt: at });
+        return true;
+      },
+      repriceCreating: async (id, amountMinor, at) => {
+        const c = charges.get(id);
+        if (!c || c.status !== 'creating' || c.providerChargeId !== null) return false;
+        charges.patch(id, { amountMinor, updatedAt: at });
         return true;
       },
       findByQrLink: async (key) =>
@@ -1738,6 +1778,96 @@ export function createMemoryRepos(): MemoryRepos {
         contactCodes.deleteWhere(ended);
         return n;
       },
+    },
+    // Every state change is one synchronous check-and-set (no await in between): the in-process equivalent of the
+    // Postgres conditional UPDATEs, so concurrent applies of one code have exactly one winner.
+    discountCodes: {
+      insert: async (c) => {
+        if (discountCodes.all().some((x) => x.code === c.code)) throw conflict('discount_codes code');
+        discountCodes.put(c.id, c);
+      },
+      get: async (id) => discountCodes.get(id),
+      getByCode: async (code) => discountCodes.all().find((x) => x.code === code) ?? null,
+      getReservedForOrder: async (orderId) =>
+        discountCodes.all().find((x) => x.status === 'reserved' && x.reservedOrderId === orderId) ?? null,
+      list: async ({ status, limit }) =>
+        discountCodes
+          .all()
+          .filter((x) => !status || x.status === status)
+          .sort(byCreatedDesc)
+          .slice(0, limit),
+      reserve: async (id, orderId, quoteId, at) => {
+        const x = discountCodes.get(id);
+        if (!x || x.status !== 'active') return null;
+        // Same as the partial unique index: one live reservation per order.
+        if (discountCodes.all().some((y) => y.status === 'reserved' && y.reservedOrderId === orderId))
+          throw conflict('discount_codes reserved order');
+        discountCodes.patch(id, {
+          status: 'reserved',
+          reservedOrderId: orderId,
+          reservedQuoteId: quoteId,
+          reservedAt: at,
+          updatedAt: at,
+        });
+        return discountCodes.get(id);
+      },
+      release: async (id, orderId, at) => {
+        const x = discountCodes.get(id);
+        if (!x || x.status !== 'reserved' || x.reservedOrderId !== orderId) return false;
+        discountCodes.patch(id, {
+          status: 'active',
+          reservedOrderId: null,
+          reservedQuoteId: null,
+          reservedAt: null,
+          updatedAt: at,
+        });
+        return true;
+      },
+      markUsed: async (id, orderId, at) => {
+        const x = discountCodes.get(id);
+        if (!x || !(x.status === 'active' || (x.status === 'reserved' && x.reservedOrderId === orderId)))
+          return false;
+        discountCodes.patch(id, {
+          status: 'used',
+          usedOrderId: orderId,
+          usedAt: at,
+          reservedOrderId: null,
+          reservedQuoteId: null,
+          reservedAt: null,
+          updatedAt: at,
+        });
+        return true;
+      },
+      disable: async (id, at, force) => {
+        const x = discountCodes.get(id);
+        if (!x || !(x.status === 'active' || (force && x.status === 'reserved'))) return false;
+        discountCodes.patch(id, {
+          status: 'disabled',
+          disabledAt: at,
+          reservedOrderId: null,
+          reservedQuoteId: null,
+          reservedAt: null,
+          updatedAt: at,
+        });
+        return true;
+      },
+      appendEvent: async (e) => {
+        discountEvents.push(clone(e));
+      },
+      listEvents: async (codeId) =>
+        discountEvents
+          .filter((e) => e.codeId === codeId)
+          .sort((a, b) => a.at.getTime() - b.at.getTime())
+          .map(clone),
+      countRejectedSince: async (by, since) =>
+        discountEvents.filter(
+          (e) =>
+            e.kind === 'rejected' &&
+            e.at.getTime() >= since.getTime() &&
+            (by.orderId === undefined || e.orderId === by.orderId) &&
+            (by.leadId === undefined || e.leadId === by.leadId) &&
+            (by.conversationKeyHash === undefined || e.conversationKeyHash === by.conversationKeyHash),
+        ).length,
     },
     orderNotices: {
       insertIfNew: async (n) => {

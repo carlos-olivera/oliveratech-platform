@@ -43,7 +43,8 @@ ElevenLabs.
 `web_attention` = `attention` **without** the WhatsApp work queue (`list_pending_conversations`,
 `read_conversation`, `mark_conversation_handled`) and without `create_handoff_link`, **plus**
 `resume_handoff` and the purchase money path (`create_quote`, `get_quote`, `accept_quote_terms`,
-`accept_activation_notice`, `issue_charge`, `confirm_provisioning_data`; like `attention` it has `set_contact_details`,
+`accept_activation_notice`, `apply_discount_code`, `remove_discount_code`, `issue_charge`, `confirm_provisioning_data`;
+like `attention` it has `set_contact_details`,
 `send_contact_code`, `verify_contact_code`, `find_my_order` and `send_order_lookup_code`) and the customer-account tools
 (`get_customer_account`, `list_subscriptions`, `request_renewal_quote`, `request_account_change`), which work
 only in a conversation opened from Mi cuenta through a customer-scoped handoff

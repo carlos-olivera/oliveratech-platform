@@ -35,6 +35,12 @@ const BILLING = ['get_billing_details', 'set_billing_details'] as const;
  */
 const CONTACT_VERIFICATION = ['send_contact_code', 'verify_contact_code'] as const;
 
+/**
+ * One-time discount codes (owner request, 16 Dec 2026): asked right before issue_charge, so exactly the roles that
+ * issue QRs (web_attention, sales) hold them.
+ */
+const DISCOUNT = ['apply_discount_code', 'remove_discount_code'] as const;
+
 /** Customer attention common to the WhatsApp (attention) and web (web_attention) agents. */
 const ATTENTION_CORE = [
   ...CUSTOMER_FACING_READ,
@@ -83,6 +89,7 @@ export const ROLE_TOOLS: Readonly<Record<AgentRole, readonly string[]>> = {
     'get_quote',
     'accept_quote_terms',
     'accept_activation_notice',
+    ...DISCOUNT,
     'issue_charge',
     'confirm_provisioning_data',
     // «ya pagué» in a NEW chat (no lead linked): coarse status only, no personal data; second factor = contact
@@ -108,6 +115,7 @@ export const ROLE_TOOLS: Readonly<Record<AgentRole, readonly string[]>> = {
     ...BILLING,
     'set_contact_details',
     ...CONTACT_VERIFICATION,
+    ...DISCOUNT,
     'issue_charge',
     'confirm_provisioning_data',
     'escalate_to_human',

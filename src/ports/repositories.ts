@@ -63,6 +63,7 @@ import type { InboundEmail, InboundStatus } from '../domain/inbound-email.js';
 import type { OrderContact } from '../domain/order-contact.js';
 import type { OrderLookupCode } from '../domain/order-lookup-code.js';
 import type { ContactVerification, ContactVerificationChannel } from '../domain/contact-verification.js';
+import type { DiscountCode, DiscountCodeEvent, DiscountCodeStatus } from '../domain/discount-code.js';
 
 /**
  * Persistence ports. Two adapters implement them: in-memory (unit tests / dev) and Postgres.
@@ -175,6 +176,22 @@ export interface OrderRepo {
 export interface QuoteRepo {
   insert(q: Quote): Promise<void>;
   get(id: string): Promise<Quote | null>;
+  /**
+   * Discount code (inside the apply transaction): locks the quote row (so a concurrent charge insert waits) and sets
+   * `amountMinor` to `amountMinor`, `discountCodeId` and `originalAmountMinor`, only while the quote has no code, its
+   * amount is still `originalAmountMinor` and no charge exists for it. False when any of that does not hold.
+   */
+  applyDiscount(
+    id: string,
+    codeId: string,
+    amountMinor: number,
+    originalAmountMinor: number,
+  ): Promise<boolean>;
+  /**
+   * Restores the price-table amount of a quote carrying `codeId`, only while no charge exists for it (a charged
+   * quote keeps the amount that was charged). False when nothing changed.
+   */
+  removeDiscount(id: string, codeId: string): Promise<boolean>;
 }
 
 export interface ChargeRepo {
@@ -195,6 +212,11 @@ export interface ChargeRepo {
    * still carries `expectedKey` goes back to `creating` with `nextKey`. False if another caller won.
    */
   reopenFailed(id: string, expectedKey: string, nextKey: string, at: Date): Promise<boolean>;
+  /**
+   * A `creating` charge never sent to the provider (no provider charge id) takes the quote's current amount: a
+   * discount code applied while the row was being inserted. False when the charge is past that point.
+   */
+  repriceCreating(id: string, amountMinor: number, at: Date): Promise<boolean>;
   /**
    * find_my_order: the newest charge whose QR page or image URL, with a trailing `.png` removed, equals `key`
    * exactly (see qrLinkKey).
@@ -1048,6 +1070,36 @@ export interface ContactVerificationRepo {
   deleteExpiredBefore(before: Date): Promise<number>;
 }
 
+/** One-time discount codes (admin-created) and their append-only audit trail. */
+export interface DiscountCodeRepo {
+  /** Fails with `conflict` when the normalized code already exists. */
+  insert(c: DiscountCode): Promise<void>;
+  get(id: string): Promise<DiscountCode | null>;
+  getByCode(code: string): Promise<DiscountCode | null>;
+  /** The code currently reserved for this order, if any (at most one). */
+  getReservedForOrder(orderId: string): Promise<DiscountCode | null>;
+  /** Newest first; optional status filter. */
+  list(q: { status?: DiscountCodeStatus; limit: number }): Promise<DiscountCode[]>;
+  /** Atomic: `active` → `reserved` for this order/quote. Null when the code was not active (lost race, used…). */
+  reserve(id: string, orderId: string, quoteId: string, at: Date): Promise<DiscountCode | null>;
+  /** Atomic: `reserved` for `orderId` → `active` (reservation cleared). False when it was not reserved for it. */
+  release(id: string, orderId: string, at: Date): Promise<boolean>;
+  /**
+   * Atomic, verified payment only: `reserved` for `orderId`, or `active` (released meanwhile, re-claimed), → `used` by
+   * `orderId`. False otherwise (used, disabled, or reserved for another order).
+   */
+  markUsed(id: string, orderId: string, at: Date): Promise<boolean>;
+  /** Atomic: `active` (or, with `force`, `reserved`) → `disabled`. False when it was used/disabled (or reserved). */
+  disable(id: string, at: Date, force: boolean): Promise<boolean>;
+  appendEvent(e: DiscountCodeEvent): Promise<void>;
+  listEvents(codeId: string): Promise<DiscountCodeEvent[]>;
+  /** Rejected attempts at or after `since` for this order, lead or conversation hash (rate limit). */
+  countRejectedSince(
+    by: { orderId?: string; leadId?: string; conversationKeyHash?: string },
+    since: Date,
+  ): Promise<number>;
+}
+
 export interface Repos {
   leads: LeadRepo;
   consents: ConsentRepo;
@@ -1093,6 +1145,7 @@ export interface Repos {
   orderLookupCodes: OrderLookupCodeRepo;
   workspaceSetups: WorkspaceSetupRepo;
   contactVerifications: ContactVerificationRepo;
+  discountCodes: DiscountCodeRepo;
 }
 
 /** Runs `fn` atomically. The Postgres adapter binds all repos to one transaction. */

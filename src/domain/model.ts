@@ -201,6 +201,13 @@ export interface Quote {
   policyRefs: PolicyRef[];
   validUntil: Date;
   createdAt: Date;
+  /**
+   * One-time discount code applied before the QR (apply_discount_code): `amountMinor` is then the code's fixed final
+   * total (what the QR charges, the webhook checks and the invoice uses) and `originalAmountMinor` the price-table
+   * total. Both null (or absent) without a code.
+   */
+  discountCodeId?: string | null;
+  originalAmountMinor?: number | null;
 }
 
 export type ChargeStatus =

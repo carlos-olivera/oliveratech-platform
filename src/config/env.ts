@@ -668,6 +668,14 @@ const schema = z
       z.string().min(32, 'must be at least 32 characters').max(512).optional(),
     ),
     OT_FINANCE_RELEASE_RATE_PER_MINUTE: int(6, 1, 600),
+    /**
+     * Bearer token of the one-time discount codes admin (/admin/discount-codes); unset = endpoints disabled (404).
+     * Independent of OT_RC_ENABLED.
+     */
+    OT_DISCOUNT_ADMIN_TOKEN: unsetIfEmpty(
+      z.string().min(32, 'must be at least 32 characters').max(512).optional(),
+    ),
+    OT_DISCOUNT_ADMIN_RATE_PER_MINUTE: int(10, 1, 600),
   })
   .superRefine((c, ctx) => {
     const req = (cond: boolean, path: string, message: string) => {
@@ -921,6 +929,16 @@ const schema = z
     // Separate credentials: the release token never opens the caps/FX endpoints and vice versa.
     if (c.OT_RC_LIMITS_ADMIN_TOKEN && c.OT_RC_LIMITS_ADMIN_TOKEN === c.OT_FINANCE_RELEASE_TOKEN)
       req(false, 'OT_RC_LIMITS_ADMIN_TOKEN', 'must differ from OT_FINANCE_RELEASE_TOKEN');
+    if (
+      c.OT_DISCOUNT_ADMIN_TOKEN &&
+      (c.OT_DISCOUNT_ADMIN_TOKEN === c.OT_FINANCE_RELEASE_TOKEN ||
+        c.OT_DISCOUNT_ADMIN_TOKEN === c.OT_RC_LIMITS_ADMIN_TOKEN)
+    )
+      req(
+        false,
+        'OT_DISCOUNT_ADMIN_TOKEN',
+        'must differ from OT_FINANCE_RELEASE_TOKEN and OT_RC_LIMITS_ADMIN_TOKEN',
+      );
     if (!!c.OT_GROKBOT_FINANCE_WEBHOOK_URL !== !!c.OT_GROKBOT_FINANCE_WEBHOOK_SECRET) {
       req(
         false,

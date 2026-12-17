@@ -473,7 +473,8 @@ export class RcBalanceService {
       this.settings.costTable,
       order,
       quoteAccountEquivalentMinor(
-        quote,
+        // The fallback cost estimate never drops because of a discount code: the price-table total.
+        { ...quote, amountMinor: quote.originalAmountMinor ?? quote.amountMinor },
         this.currency,
         rate,
         await this.limits.quoteRateMicros(quote.currency),
