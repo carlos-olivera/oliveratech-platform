@@ -607,6 +607,13 @@ endpoint de administración `/admin/discount-codes`, migración 015._
   auditoría, tareas del directorio, analítica ni resultados de herramientas (el resultado lee montos, no el código);
   los eventos guardan un sha256 de la clave de conversación y nunca el valor intentado. El `GET` de administración
   acepta el id (`dsc_…`) para no poner valores en URLs.
+- **Amenaza — se salta la pregunta:** un agente (un modelo más chico que sigue un `next_step` que apuntaba a
+  `issue_charge`) emite el QR sin preguntar «¿Tienes un código de descuento?» y un cliente con código paga el total
+  completo (visto en un e2e local de WhatsApp el 17 dic 2026). **Mitigación:** el `issue_charge` de MCP rechaza el
+  primer QR de una cotización sin código con `discount_step_required` (sin fila de cobro ni llamada al proveedor;
+  después de las verificaciones de condiciones, contacto, factura y datos del administrador) hasta que
+  `apply_discount_code`, `remove_discount_code` o `decline_discount_code` lo resuelvan (`quotes.discount_step_done_at`,
+  migración 016). La renovación desde el portal «Mi cuenta» (sin conversación ni campo de código) no se bloquea.
 
 ## Riesgos residuales y puntos abiertos
 

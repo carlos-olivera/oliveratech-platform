@@ -387,6 +387,8 @@ describe('role web_attention (deny by default)', () => {
       // One-time discount codes, asked right before the QR (16 Dec 2026).
       'apply_discount_code',
       'remove_discount_code',
+      // Records a «no» to «¿Tienes un código de descuento?» (17 Dec 2026): issue_charge refuses until it is settled.
+      'decline_discount_code',
       'issue_charge',
       'confirm_provisioning_data',
       // «ya pagué» from a new chat (coarse status only) and its one-time code (attention has them too).

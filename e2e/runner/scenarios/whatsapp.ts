@@ -7,6 +7,7 @@ import type { ScenarioDef } from '../framework.js';
 import {
   acceptTerms,
   confirmAdmin,
+  declineDiscount,
   issueCharge,
   pick,
   readyForCharge,
@@ -228,6 +229,7 @@ export const WHATSAPP: ScenarioDef[] = [
       const calls = await t.ledger((e) => e.route === 'POST /v1/charges' && e.keys.quoteId === p.quoteId);
       t.check('no provider call', calls.length === 0, calls.length);
       await setContact(t, p, t.email('wa-contacto'));
+      await declineDiscount(t, p);
       const ok = await issueCharge(t, p);
       t.check('with the number and the contact e-mail recorded the QR is issued', ok.ok, ok.error);
     },

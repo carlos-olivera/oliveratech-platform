@@ -8,6 +8,7 @@ import {
   paidData,
   quoteAndCharge,
   verifyLeadContact,
+  settleDiscountStep,
 } from '../helpers/harness.js';
 
 describe('money path: quote', () => {
@@ -152,6 +153,7 @@ describe('money path: charge', () => {
       ['policy.quote-validity.es', 'policy.refunds.es', 'policy.workspace.terms'].sort(),
     );
     await confirmContact(h, q.data.order_id);
+    await settleDiscountStep(h, q.data.quote.quote_id);
     const ok = await h.call('sales', 'issue_charge', { quote_id: q.data.quote.quote_id });
     expect(ok.ok).toBe(true);
     expect(ok.data.status).toBe('charge_issued');
@@ -501,6 +503,7 @@ describe('money path: web_attention', () => {
     expect(conf.ok).toBe(true);
 
     await confirmContact(h, q.data.order_id, undefined, 'web_attention');
+    await settleDiscountStep(h, q.data.quote.quote_id, 'web_attention');
     const charge = await h.call('web_attention', 'issue_charge', { quote_id: q.data.quote.quote_id });
     expect(charge.ok).toBe(true);
     expect(charge.data.status).toBe('charge_issued');

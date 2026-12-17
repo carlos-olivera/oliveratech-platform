@@ -642,6 +642,10 @@ export function createMemoryRepos(): MemoryRepos {
         });
         return true;
       },
+      markDiscountStepDone: async (id, at) => {
+        const q = quotes.get(id);
+        if (q && !q.discountStepDoneAt) quotes.patch(id, { discountStepDoneAt: at });
+      },
     },
     charges: {
       insert: async (c) => {

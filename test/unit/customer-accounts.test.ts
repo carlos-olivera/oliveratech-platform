@@ -17,6 +17,7 @@ import {
   quoteAndCharge,
   TEST_CONTACT_EMAIL,
   type Harness,
+  settleDiscountStep,
 } from '../helpers/harness.js';
 
 const tokenOf = (url: string) => new URL(url).searchParams.get('h') ?? '';
@@ -196,6 +197,15 @@ describe('renewals through the existing quote path', () => {
     await h.services.accounts.acceptAndCharge({ customerId, quoteId: q.quote.id });
     return q;
   }
+
+  it('the "Mi cuenta" portal renewal is not gated by the discount-code question (no conversation, no code field)', async () => {
+    const h = await createHarness();
+    const r = await paidCustomer(h, { termMonths: 12, quantity: 2 });
+    h.clock.advanceHours(24 * 300);
+    const q = await renew(h, r.customer.id, r.subscription!.id);
+    expect((await h.repos.quotes.get(q.quote.id))?.discountStepDoneAt ?? null).toBeNull();
+    expect((await h.repos.charges.getByQuote(q.quote.id))?.status).toBe('qr_issued');
+  });
 
   it('renewal (with more seats) extends the expiry by the paid term from the current expiry', async () => {
     const h = await createHarness();
@@ -580,6 +590,7 @@ describe('security review regressions', () => {
       quote_id: q.data.quote.quote_id,
       accepted_policies: q.data.quote.policies_to_disclose,
     });
+    await settleDiscountStep(h, q.data.quote.quote_id);
     await h.call('sales', 'issue_charge', { quote_id: q.data.quote.quote_id });
     await payQuote(h, q.data.quote.quote_id);
     expect((await h.repos.orderLinks.get(q.data.order_id))?.effect).toBe('held_for_review');

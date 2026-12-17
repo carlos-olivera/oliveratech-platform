@@ -166,6 +166,7 @@ describe('contact verification: end to end through payment, invoice and "Mi cuen
       customer_confirmed: true,
     });
     expect(saved.data.contact).toMatchObject({ email_verified: true });
+    expect((await chat('decline_discount_code', { quote_id: quoteId })).ok).toBe(true);
     const issued = await chat('issue_charge', { quote_id: quoteId });
     expect(issued.data.status).toBe('charge_issued');
 
@@ -371,6 +372,7 @@ describe('refusals (distinct, machine-readable codes)', () => {
       customer_confirmed: true,
     });
     expect(ok.data.contact).toMatchObject({ email_verified: true });
+    expect((await chat('decline_discount_code', { quote_id: quoteId })).ok).toBe(true);
     expect((await chat('issue_charge', { quote_id: quoteId })).data.status).toBe('charge_issued');
   });
 
@@ -472,6 +474,7 @@ describe('mobiles: only the WhatsApp sender number is trusted as is', () => {
       customer_confirmed: true,
     });
     expect(other.error.code).toBe('phone_verification_unavailable');
+    expect((await chat('decline_discount_code', { quote_id: quoteId })).ok).toBe(true);
     expect((await chat('issue_charge', { quote_id: quoteId })).data.status).toBe('charge_issued');
   });
 
@@ -509,6 +512,7 @@ describe('mobiles: only the WhatsApp sender number is trusted as is', () => {
         })
       ).ok,
     ).toBe(true);
+    expect((await chat('decline_discount_code', { quote_id: quoteId })).ok).toBe(true);
     expect((await chat('issue_charge', { quote_id: quoteId })).data.status).toBe('charge_issued');
   });
 
@@ -543,6 +547,7 @@ describe('mobiles: only the WhatsApp sender number is trusted as is', () => {
       customer_confirmed: true,
     });
     expect(ok.data.contact).toMatchObject({ phone_source: 'customer', phone_verified: true });
+    expect((await chat('decline_discount_code', { quote_id: quoteId })).ok).toBe(true);
     expect((await chat('issue_charge', { quote_id: quoteId })).data.status).toBe('charge_issued');
 
     // Template not approved (or not AUTHENTICATION) in WhatsApp Manager: never sent.

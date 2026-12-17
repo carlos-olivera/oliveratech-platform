@@ -1,3 +1,4 @@
+import { discountStepNextStep } from '../../src/domain/discount-code.js';
 import type { AddressInfo } from 'node:net';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
@@ -281,8 +282,12 @@ describe('payment pipeline end to end (web agent, incident 2026-12-11)', () => {
         email_verified: true,
         phone_verified: true,
       },
-      next_step: `Call issue_charge with quote_id ${p.quoteId}.`,
+      // The discount-code question comes next (17 Dec 2026): never straight to issue_charge while it is pending.
+      discount_step: 'pending',
+      next_step: discountStepNextStep('pending', p.quoteId),
     });
+    expect(saved.data.next_step).toContain('«¿Tienes un código de descuento?»'.slice(1, -1));
+    expect(saved.data.next_step).not.toMatch(/^Call issue_charge/);
     expect(JSON.stringify(saved)).not.toContain(CONTACT_EMAIL);
     expect(JSON.stringify(saved)).not.toContain('70000000');
     expect(await h.repos.orderContacts.get(p.orderId)).toMatchObject({
@@ -291,6 +296,7 @@ describe('payment pipeline end to end (web agent, incident 2026-12-11)', () => {
       phoneSource: 'customer',
     });
 
+    expect((await chat('decline_discount_code', { quote_id: p.quoteId })).ok).toBe(true);
     const issued = await chat('issue_charge', { quote_id: p.quoteId });
     expect(issued.ok).toBe(true);
     expect(issued.data.status).toBe('charge_issued');
@@ -471,6 +477,7 @@ describe('payment pipeline end to end (web agent, incident 2026-12-11)', () => {
     const chat = conversation(h, 'conv_web_legacy_00001');
     const p = await startPurchase(h, chat);
     await confirmContact(h, p.orderId, { contact_email: CONTACT_EMAIL }, 'web_attention');
+    expect((await chat('decline_discount_code', { quote_id: p.quoteId })).ok).toBe(true);
     expect((await chat('issue_charge', { quote_id: p.quoteId })).ok).toBe(true);
     // Orders created before contact details existed have no order_contacts row.
     await h.repos.orderContacts.deleteForOrders([p.orderId]);
@@ -570,6 +577,7 @@ describe('payment pipeline end to end (web agent, incident 2026-12-11)', () => {
       // The WhatsApp sender's own number is trusted as is (no code).
       phone_verified: true,
     });
+    expect((await chat('decline_discount_code', { quote_id: p.quoteId })).ok).toBe(true);
     expect((await chat('issue_charge', { quote_id: p.quoteId })).ok).toBe(true);
   });
 
@@ -603,6 +611,7 @@ describe('payment pipeline end to end (web agent, incident 2026-12-11)', () => {
       email_verified: false,
       phone_verified: true,
     });
+    expect((await chat('decline_discount_code', { quote_id: p.quoteId })).ok).toBe(true);
     expect((await chat('issue_charge', { quote_id: p.quoteId })).ok).toBe(true);
   });
 
@@ -646,6 +655,7 @@ describe('payment pipeline end to end (web agent, incident 2026-12-11)', () => {
       email_verified: true,
       phone_verified: false,
     });
+    expect((await chat('decline_discount_code', { quote_id: p.quoteId })).ok).toBe(true);
     expect((await chat('issue_charge', { quote_id: p.quoteId })).ok).toBe(true);
   });
 
@@ -709,6 +719,7 @@ describe('payment pipeline end to end (web agent, incident 2026-12-11)', () => {
     const chat = conversation(h, 'conv_web_expired_00001');
     const p = await startPurchase(h, chat);
     await confirmContact(h, p.orderId, { contact_email: CONTACT_EMAIL }, 'web_attention');
+    expect((await chat('decline_discount_code', { quote_id: p.quoteId })).ok).toBe(true);
     const issued = await chat('issue_charge', { quote_id: p.quoteId });
     expect(issued.ok).toBe(true);
     h.clock.advanceMs(16 * 60_000); // the fake QR lives 15 minutes

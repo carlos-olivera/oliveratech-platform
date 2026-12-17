@@ -46,8 +46,9 @@ export const CAPABILITIES = [
    */
   'contact:verify',
   /**
-   * Apply / remove a one-time discount code the CUSTOMER gave, before the QR. Takes a code, never an amount: the
-   * fixed total comes from the admin-created code, matched by code to the exact purchase.
+   * Apply / remove a one-time discount code the CUSTOMER gave, before the QR, or record that they have none
+   * (decline). Takes a code, never an amount: the fixed total comes from the admin-created code, matched by code to
+   * the exact purchase.
    */
   'discount:apply',
 ] as const;

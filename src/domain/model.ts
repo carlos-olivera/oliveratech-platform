@@ -208,6 +208,12 @@ export interface Quote {
    */
   discountCodeId?: string | null;
   originalAmountMinor?: number | null;
+  /**
+   * When the discount-code step («¿Tienes un código de descuento?») was settled for this quote: a code applied or
+   * removed, or the customer declined (decline_discount_code). Null (or absent) = not settled; an agent's
+   * issue_charge then refuses with `discount_step_required` (owner request, 17 Dec 2026). Set once, never cleared.
+   */
+  discountStepDoneAt?: Date | null;
 }
 
 export type ChargeStatus =

@@ -20,6 +20,14 @@ agentes solo pueden aplicar un código que el cliente les da, justo antes del QR
   cliente lo quita, la reserva se **libera** y el código vuelve a estar activo. Un código reservado por un cliente
   no lo puede aplicar otro.
 - El agente pregunta «¿Tienes un código de descuento?» justo antes del QR. Después del QR no se aplica ningún código.
+- Desde el 17 dic 2026 la pregunta la **exige el código**: el `issue_charge` de un agente rechaza el primer QR de una
+  cotización sin código con `discount_step_required` (no se cobra nada ni se llama al proveedor de pasarela de pagos;
+  `customer_message` = «¿Tienes un código de descuento?») hasta que el paso quede resuelto: un código aplicado
+  (`apply_discount_code`), quitado (`remove_discount_code`) o el «no» del cliente (`decline_discount_code`). Un código
+  fallido (no válido, usado, de otra compra) no lo resuelve; el límite de intentos y «no mejora el total» sí (la compra
+  sigue con el total de la cotización). El momento se guarda en `quotes.discount_step_done_at` (migración 016). No se
+  bloquea: una cotización que ya tiene un cobro (volver a mostrar su QR, reintentar tras un rechazo) ni la renovación
+  desde el portal «Mi cuenta» (el cliente paga desde su cuenta: sin conversación ni campo de código).
 - El QR, la factura (usuarios × precio unitario con descuento; dos ítems si el total no se divide exacto) y el libro contable usan el total con
   descuento. La compra en el proveedor reseller (plan, usuarios, plazo) y su costo no cambian.
 - Los valores de los códigos se ven **solo** aquí (endpoint de administración y tabla `discount_codes`). Nunca
@@ -94,6 +102,7 @@ curl -sS -X POST "$PLATFORM_URL/admin/discount-codes/dsc_<id>/disable" -H @<(aut
 | Otro plan, plazo o cantidad de usuarios                   | `discount_code_does_not_match_purchase` | «Ese código es válido solo para Google Workspace Starter anual de 3 usuarios.» |
 | El QR ya se generó                                        | `discount_code_charge_already_issued`   | el código se aplica solo antes del QR                                          |
 | 5 intentos fallidos (pedido/conversación; 10 por cliente) | `discount_code_rate_limited`            | no más intentos por 24 h; la compra sigue                                      |
+| Se pidió el QR antes de resolver la pregunta              | `discount_step_required`                | «¿Tienes un código de descuento?» (no se cobra nada)                           |
 
 ## Problemas frecuentes
 

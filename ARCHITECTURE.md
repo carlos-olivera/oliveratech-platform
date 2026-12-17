@@ -150,7 +150,7 @@ sequenceDiagram
   AG->>Q: accept_quote_terms(order, quote, exact policy refs)
   AG->>Q: set_billing_details(order, NIT/CI + razón social, or "sin factura") — required before the QR
   AG->>Q: set_contact_details(order, contact e-mail / mobile, read back) — verified values only, required before the QR
-  AG->>Q: «¿Tienes un código de descuento?» → apply_discount_code(quote, code) only with a code the customer gives
+  AG->>Q: «¿Tienes un código de descuento?» → apply_discount_code(quote, code) only with a code the customer gives, else decline_discount_code(quote)
   Q->>Q: exact purchase match, single-use reservation, quote repriced to the code's fixed total (no charge yet)
   AG->>CH: issue_charge(quote_id)
   CH->>KP: GET /v1/limits (short cache) — unreadable ⇒ refuse (fail closed)
@@ -456,7 +456,10 @@ reserves the code with a conditional update and reprices the quote under its row
 (`quotes.discount_code_id`, `original_amount_minor`). The verified payment marks it used in the payment transaction; an
 order that expires, is cancelled or is held after a charge failure releases it in `transitionOrder`, and a sweep (every
 5 minutes) releases lapsed quotes/QRs. Failed attempts are append-only `discount_code_events`, rate-limited per order,
-lead and conversation; unknown, malformed and disabled codes share one answer. Details:
+lead and conversation; unknown, malformed and disabled codes share one answer. The question itself is enforced: an
+agent's `issue_charge` refuses the first QR of a quote without a code (`discount_step_required`, no charge) until
+`apply_discount_code`, `remove_discount_code` or `decline_discount_code` settled it (`quotes.discount_step_done_at`,
+migration 016); the "Mi cuenta" portal renewal is not gated. Details:
 [docs/runbooks/discount-codes.md](docs/runbooks/discount-codes.md), threat model §24.
 
 ## 12. Alternatives considered

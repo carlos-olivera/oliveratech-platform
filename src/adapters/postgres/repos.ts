@@ -753,6 +753,7 @@ const toQuote = (r: Row): Quote => ({
     r.original_amount_minor === null || r.original_amount_minor === undefined
       ? null
       : num(r.original_amount_minor),
+  discountStepDoneAt: r.discount_step_done_at ? d(r.discount_step_done_at) : null,
 });
 
 const toDiscountCode = (r: Row): DiscountCode => ({
@@ -1681,6 +1682,12 @@ export function createPgRepos(db: Queryable, opts: { pool: pg.Pool; inTx: boolea
           [id, codeId],
         );
         return (r.rowCount ?? 0) === 1;
+      },
+      async markDiscountStepDone(id, at) {
+        await q(
+          'UPDATE quotes SET discount_step_done_at = $2 WHERE id = $1 AND discount_step_done_at IS NULL',
+          [id, at],
+        );
       },
     },
     charges: {

@@ -45,7 +45,7 @@ ElevenLabs.
 `web_attention` = `attention` **sin** la cola de trabajo de WhatsApp (`list_pending_conversations`,
 `read_conversation`, `mark_conversation_handled`) y sin `create_handoff_link`, **más** `resume_handoff` y el
 camino de compra con dinero (`create_quote`, `get_quote`, `accept_quote_terms`, `accept_activation_notice`,
-`apply_discount_code`, `remove_discount_code`, `issue_charge`, `confirm_provisioning_data`; como `attention` tiene `set_contact_details`, `send_contact_code`,
+`apply_discount_code`, `remove_discount_code`, `decline_discount_code`, `issue_charge`, `confirm_provisioning_data`; como `attention` tiene `set_contact_details`, `send_contact_code`,
 `verify_contact_code`, `find_my_order` y `send_order_lookup_code`) y las herramientas de cuenta de cliente (`get_customer_account`,
 `list_subscriptions`, `request_renewal_quote`, `request_account_change`), que funcionan solo en una conversación
 abierta desde Mi cuenta mediante un traspaso con alcance de cliente

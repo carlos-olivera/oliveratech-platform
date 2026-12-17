@@ -20,6 +20,7 @@ import {
   payQuote,
   TEST_RC_POLICY_ENV,
   verifyLeadContact,
+  settleDiscountStep,
 } from '../helpers/harness.js';
 
 /** Fixture credentials — not real secrets of any system. */
@@ -357,6 +358,7 @@ describe('Reseller provider gate with the proxy missing in production (fail clos
       quote_id: q.data.quote.quote_id,
       accepted: true,
     });
+    await settleDiscountStep(h, q.data.quote.quote_id);
     expect((await h.call('sales', 'issue_charge', { quote_id: q.data.quote.quote_id })).ok).toBe(true);
     await payQuote(h, q.data.quote.quote_id);
     await quote();

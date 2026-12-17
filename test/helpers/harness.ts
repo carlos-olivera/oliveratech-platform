@@ -621,6 +621,11 @@ export async function quoteAndCharge(
     contact?: Record<string, unknown> | null;
     /** Runs right before issue_charge (e.g. apply_discount_code, the step the agent asks there). */
     beforeCharge?: (ids: { leadId: string; orderId: string; quoteId: string }) => Promise<void>;
+    /**
+     * The discount-code question before issue_charge: 'decline' (default) records the customer's «no» with
+     * decline_discount_code unless beforeCharge already settled it; 'skip' leaves it pending (the gate refuses).
+     */
+    discountStep?: 'decline' | 'skip';
   } = {},
 ) {
   const lead = await h.call('sales', 'upsert_lead', {
@@ -676,8 +681,19 @@ export async function quoteAndCharge(
   }
   if (o.contact !== null) await confirmContact(h, orderId, o.contact);
   if (o.beforeCharge) await o.beforeCharge({ leadId, orderId, quoteId });
+  if ((o.discountStep ?? 'decline') === 'decline') await settleDiscountStep(h, quoteId);
   const charge = await h.call('sales', 'issue_charge', { quote_id: quoteId });
   return { leadId, orderId, quoteId, quote, charge };
+}
+
+/**
+ * The discount-code question before an agent's issue_charge (owner request, 17 Dec 2026): the customer answered «no»
+ * (decline_discount_code). A quote that already carries a code is left as it is. Throws if the call fails.
+ */
+export async function settleDiscountStep(h: Harness, quoteId: string, role: AgentRole = 'sales') {
+  const r = await h.call(role, 'decline_discount_code', { quote_id: quoteId });
+  if (!r.ok) throw new Error(`decline_discount_code failed: ${JSON.stringify(r.error)}`);
+  return r.data;
 }
 
 /** Fictitious contact e-mail used by confirmContact for leads without an e-mail handle. */

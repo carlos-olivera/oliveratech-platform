@@ -1,6 +1,7 @@
 import type { Json } from '../context.js';
 import type { ScenarioDef } from '../framework.js';
 import {
+  declineDiscount,
   issueCharge,
   orderRow,
   pay,
@@ -279,6 +280,7 @@ export const WEBHOOKS: ScenarioDef[] = [
         await confirmAdmin(t, p2);
         await setBilling(t, p2);
         await setContact(t, p2);
+        await declineDiscount(t, p2);
         const c = await issueCharge(t, p2);
         chargeOk = c.ok;
         if (c.ok) await pay(t, p2);

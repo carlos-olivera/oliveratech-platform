@@ -192,6 +192,8 @@ export interface QuoteRepo {
    * quote keeps the amount that was charged). False when nothing changed.
    */
   removeDiscount(id: string, codeId: string): Promise<boolean>;
+  /** Records that the discount-code step was settled (`discountStepDoneAt`), keeping the first time. Idempotent. */
+  markDiscountStepDone(id: string, at: Date): Promise<void>;
 }
 
 export interface ChargeRepo {

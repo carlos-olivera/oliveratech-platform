@@ -44,7 +44,7 @@ import {
 import { ORDER_STATUS_UNRESOLVED_MESSAGE_ES } from '../domain/order/customer-status.js';
 import type { ContactConversation } from '../application/contact-verification-service.js';
 import { EMAIL_CODE_SENT_ES, EMAIL_VERIFICATION_REQUEST_ES } from '../domain/contact-verification.js';
-import { DISCOUNT_QUESTION_ES } from '../domain/discount-code.js';
+import { DISCOUNT_QUESTION_ES, discountStepNextStep, discountStepOf } from '../domain/discount-code.js';
 import { TERMS_LINKS_MESSAGE_ES } from '../domain/customer-copy.js';
 
 /** Returned by confirm_provisioning_data: the invoice question is asked (verbatim) and answered before any record. */
@@ -54,7 +54,9 @@ export const CONFIRMED_DATA_NEXT_STEP =
   '" and WAIT for the answer. Call set_billing_details only with what the customer answered (NIT/CI and razón social, ' +
   'or invoice_requested=false only after the customer left it blank or said they do not want an invoice). Never ' +
   'record invoice_requested=false without asking. Never say «sin factura» to the customer (approved wording: «queda ' +
-  'en blanco»). Then the contact details (set_contact_details) and issue_charge.';
+  'en blanco»). Then the contact details (set_contact_details), then ask "' +
+  DISCOUNT_QUESTION_ES +
+  '" and WAIT (apply_discount_code or decline_discount_code), and only then issue_charge.';
 
 /** Roles that see aggregated revenue per currency in get_funnel_stats. */
 const REVENUE_ROLES: readonly AgentRole[] = ['finance_supervisor', 'ceo'];
@@ -114,6 +116,12 @@ const TERMS_STEP =
   `get_policy / search_knowledge): «${TERMS_LINKS_MESSAGE_ES}» Only after an explicit yes, record acceptance with ` +
   'accept_quote_terms echoing policies_to_disclose exactly.';
 
+/** The last step before the QR, after terms, admin data, invoice choice and contact details. */
+const DISCOUNT_BEFORE_QR =
+  `Right before the QR ask "${DISCOUNT_QUESTION_ES}" in its own message and WAIT for the answer: a code → ` +
+  'apply_discount_code; no → decline_discount_code; only then issue_charge (it refuses with discount_step_required ' +
+  'until one of them was called).';
+
 /**
  * create_quote / request_renewal_quote result: figures computed by code only. `notice` is the pending-balance
  * notice (RcBalanceService.noticeFor): null while the invoice choice that decides its wording is missing.
@@ -151,9 +159,9 @@ function presentCreatedQuote(r: CreateQuoteResult, notice: string | null) {
           ? `${TERMS_STEP} Record the invoice choice ` +
             '(set_billing_details) BEFORE the notice: activation_notice is worded from it (null until then) and ' +
             'set_billing_details returns it. Then READ activation_notice to the customer word for word and ask whether ' +
-            'they want to continue; only after an explicit yes call accept_activation_notice, then issue_charge. ' +
-            'Never promise an earlier activation.'
-          : `${TERMS_STEP} Then issue_charge.`,
+            'they want to continue; only after an explicit yes call accept_activation_notice. ' +
+            `${DISCOUNT_BEFORE_QR} Never promise an earlier activation.`
+          : `${TERMS_STEP} ${DISCOUNT_BEFORE_QR}`,
   };
 }
 
@@ -600,11 +608,16 @@ export const TOOLS: readonly ToolDefinition[] = [
     handler: async (i, _c, s) => {
       if (!s.rc) throw new DomainError('conflict', 'This order has no activation notice to accept');
       const r = await s.rc.acceptNotice({ orderId: i.order_id, quoteId: i.quote_id });
+      const quote = await s.ctx.repos.quotes.get(i.quote_id);
+      const step = quote ? discountStepOf(quote) : 'pending';
       return {
         order_id: r.orderId,
         accepted_at: r.acceptedAt.toISOString(),
         activation_notice: r.notice,
-        next_step: 'issue_charge(quote_id) once the policies were accepted (accept_quote_terms).',
+        discount_step: step,
+        next_step:
+          'Once the policies were accepted (accept_quote_terms), the invoice choice and the contact details are ' +
+          `recorded: ${discountStepNextStep(step, i.quote_id)}`,
       };
     },
   }),
@@ -614,7 +627,9 @@ export const TOOLS: readonly ToolDefinition[] = [
       'One-time discount code the CUSTOMER gives, applied to the quote BEFORE the QR. Right before issue_charge (after ' +
       'the admin data, the invoice choice and the contact details) ask exactly: "' +
       DISCOUNT_QUESTION_ES +
-      '" Only if the customer says yes and types or dictates a code, call this with quote_id and code = exactly what ' +
+      '" and WAIT for the answer (issue_charge refuses with discount_step_required until this, remove_discount_code ' +
+      'or decline_discount_code settled the question; a no → decline_discount_code). ' +
+      'Only if the customer says yes and types or dictates a code, call this with quote_id and code = exactly what ' +
       'the customer gave (spaces, dashes and letter case do not matter). Never suggest, guess, invent or reveal a ' +
       'code, never ask for one again after a no, and never say or repeat the code. On success say customer_message ' +
       'word for word (new total vs. the previous one, VAT included) and then call issue_charge with the same quote_id: ' +
@@ -623,8 +638,9 @@ export const TOOLS: readonly ToolDefinition[] = [
       'discount_code_invalid (not valid; the customer may retype it), discount_code_used, ' +
       'discount_code_does_not_match_purchase (details.applies_to: plan, term_months, seats), ' +
       'discount_code_rate_limited (stop trying codes), discount_code_charge_already_issued (the QR exists: no code), ' +
-      'discount_code_already_applied, discount_code_no_saving. After any error the purchase continues with ' +
-      'issue_charge at the quote total unless the customer has another code. Never escalate or open a case for these.',
+      'discount_code_already_applied, discount_code_no_saving. After an error the purchase continues at the quote ' +
+      'total unless the customer has another code: follow error.details.next_step (decline_discount_code, then ' +
+      'issue_charge; rate_limited and no_saving already settled the question). Never escalate or open a case for these.',
     capabilities: ['discount:apply'],
     readOnly: false,
     input: z.strictObject({ quote_id: id('quo'), code: z.string().trim().min(1).max(100) }),
@@ -640,12 +656,28 @@ export const TOOLS: readonly ToolDefinition[] = [
     name: 'remove_discount_code',
     description:
       'Removes the discount code applied to a quote, BEFORE the QR, only when the customer asks for it (e.g. to use ' +
-      'another code): the quote gets its original total back. Say customer_message word for word. Refused with ' +
-      'discount_code_charge_already_issued once the QR exists.',
+      'another code): the quote gets its original total back. Say customer_message word for word. Settles the ' +
+      'discount question (issue_charge then charges the original total unless another code is applied). Refused ' +
+      'with discount_code_charge_already_issued once the QR exists.',
     capabilities: ['discount:apply'],
     readOnly: false,
     input: z.strictObject({ quote_id: id('quo') }),
     handler: async (i, c, s) => s.discountCodes.remove({ quoteId: i.quote_id, actor: c.identity.agentId }),
+  }),
+  define({
+    name: 'decline_discount_code',
+    description:
+      'Records the customer\'s answer NO to "' +
+      DISCOUNT_QUESTION_ES +
+      '" (no code, or they want to continue without one), so issue_charge can issue the QR at the quote total. ' +
+      'Call it only after asking that question and getting the answer in a previous message; never assume the ' +
+      'answer. Idempotent (calling it again changes nothing). A quote that already carries a code keeps it ' +
+      '(discount_step=applied; use remove_discount_code only if the customer asks). If the QR already exists it ' +
+      'just answers ok. Then call issue_charge with the same quote_id.',
+    capabilities: ['discount:apply'],
+    readOnly: false,
+    input: z.strictObject({ quote_id: id('quo') }),
+    handler: async (i, c, s) => s.discountCodes.decline({ quoteId: i.quote_id, actor: c.identity.agentId }),
   }),
   define({
     name: 'issue_charge',
@@ -663,7 +695,10 @@ export const TOOLS: readonly ToolDefinition[] = [
       'word, follow error.details.next_step, then call issue_charge again with the same quote_id. ' +
       'Right before this call ask "' +
       DISCOUNT_QUESTION_ES +
-      '" (apply_discount_code if the customer gives one; the QR then charges the discounted total). ' +
+      '" in its own message and WAIT for the answer: apply_discount_code if the customer gives one (the QR then ' +
+      'charges the discounted total), decline_discount_code if not. Until one of them (or remove_discount_code) ' +
+      'settled the question this refuses with discount_step_required (no charge): say error.details.customer_message ' +
+      'word for word, wait, and follow error.details.next_step; never escalate for it. ' +
       'Idempotent per quote. Pass through the returned QR link exactly; never build or edit QR links. Payment is ' +
       'confirmed only by the provider webhook. On error, if error.details.retryable is true, say ' +
       'error.details.customer_message word for word and call issue_charge again (same quote_id) only after the customer ' +
@@ -673,7 +708,8 @@ export const TOOLS: readonly ToolDefinition[] = [
     readOnly: false,
     input: z.strictObject({ quote_id: id('quo') }),
     handler: async (i, _c, s) => {
-      const r = await s.charges.issueCharge(i.quote_id);
+      // Agents must have settled the discount-code question first (discount_step_required otherwise).
+      const r = await s.charges.issueCharge(i.quote_id, { requireDiscountStep: true });
       // The invoice e-mail is mentioned only when an invoice was requested (a blank answer: never again).
       const quote = await s.ctx.repos.quotes.get(i.quote_id);
       const billing = quote ? await s.ctx.repos.billingIdentities.get(quote.orderId) : null;

@@ -20,6 +20,14 @@ can only apply a code that a customer gives them, right before the QR. Owner req
   cancelled, or the customer removes it, the reservation is **released** and the code is active again. A code
   reserved by one customer cannot be applied by another one.
 - The agent asks «¿Tienes un código de descuento?» right before the QR. After the QR no code can be applied.
+- Since 17 Dec 2026 the question is **enforced by code**: an agent's `issue_charge` refuses the first QR of a quote
+  without a code with `discount_step_required` (nothing charged, no call to the payment gateway provider;
+  `customer_message` = «¿Tienes un código de descuento?») until the step is settled: a code applied
+  (`apply_discount_code`), removed (`remove_discount_code`) or the customer's «no» (`decline_discount_code`). A failed
+  code (invalid, used, other purchase) does not settle it; rate limited and «no saving» do (the purchase continues at
+  the quote total). The moment is stored in `quotes.discount_step_done_at` (migration 016). Not gated: a quote that
+  already has a charge (re-issuing its QR, a retry after a rejection) and the "Mi cuenta" portal renewal (the customer
+  pays from their account: no conversation, no code field).
 - The QR, the tax invoice (users × discounted unit price; two items when the total does not split exactly) and the ledger use the discounted total. The
   purchase at the reseller provider (plan, users, term) and its cost do not change.
 - Code values are visible **only** here (admin endpoint and the `discount_codes` table). They never appear in logs,
@@ -93,6 +101,7 @@ curl -sS -X POST "$PLATFORM_URL/admin/discount-codes/dsc_<id>/disable" -H @<(aut
 | Other plan, term or number of users             | `discount_code_does_not_match_purchase` | «Ese código es válido solo para Google Workspace Starter anual de 3 usuarios.» |
 | QR already generated                            | `discount_code_charge_already_issued`   | the code applies before the QR only                                            |
 | 5 failed attempts (order/conversation; 10 lead) | `discount_code_rate_limited`            | no more attempts for 24 h; the purchase continues                              |
+| QR requested before the question was settled    | `discount_step_required`                | «¿Tienes un código de descuento?» (nothing charged)                            |
 
 ## Troubleshooting
 

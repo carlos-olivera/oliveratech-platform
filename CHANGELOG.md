@@ -7,6 +7,40 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+### Changed: the discount-code question is enforced before the QR (owner request, 17 Dec 2026)
+
+- In a local WhatsApp e2e the sales agent (a smaller model) answered «Sigamos» with `set_contact_details` and
+  `issue_charge` in one turn and never asked «¿Tienes un código de descuento?»: `set_contact_details` returned
+  `next_step` «Call issue_charge with quote_id …» (and `create_quote`, `accept_activation_notice`,
+  `set_billing_details` and `CONFIRMED_DATA_NEXT_STEP` also pointed straight at `issue_charge`), which it followed
+  instead of the prompt's discount step.
+- New column `quotes.discount_step_done_at` (migration `016_discount_step.sql`, additive, re-runnable): when the
+  discount step was settled. Set by `apply_discount_code` (applied or already applied, and by the
+  `discount_code_rate_limited` / `discount_code_no_saving` answers, which end the step at the quote total),
+  `remove_discount_code` and the new tool `decline_discount_code({ quote_id })` (the customer's «no»; idempotent; a
+  quote that carries a code keeps it; after the QR it answers ok without changes). Roles: exactly those holding
+  `issue_charge` (`web_attention`, `sales`).
+- MCP `issue_charge` refuses the FIRST QR of a quote without a code while the step is pending with
+  `discount_step_required` (`details.customer_message` = «¿Tienes un código de descuento?», `details.next_step`: say it,
+  wait, then `decline_discount_code` or `apply_discount_code`, then `issue_charge`). It runs after the existing pre-QR
+  checks (terms, activation notice, billing, contact, admin data keep priority) and before any payment gateway provider
+  call. Not gated: a quote that already has a charge row (re-issuing a QR stays idempotent; retries after a rejection)
+  and `ChargeService.issueCharge` callers other than the agent tool — the "Mi cuenta" portal renewal
+  (`AccountService.acceptAndCharge`: no conversation and no code field).
+- `next_step` texts that led straight to the QR now lead to the question first: `set_contact_details` and
+  `accept_activation_notice` (plus `discount_step`: `pending` / `applied` / `declined`), `create_quote`,
+  `set_billing_details`, `confirm_provisioning_data`; the failed-code answers (`discount_code_invalid`,
+  `discount_code_used`, `discount_code_does_not_match_purchase`) say `decline_discount_code` then `issue_charge`.
+- Agent templates (`docs/agents/sales.md`, `docs/agents/elevenlabs-web.md`), runbook, channel docs and threat model
+  updated. E2E runner: `readyForCharge` (and the two scenarios that build the purchase by hand) call
+  `decline_discount_code` before the QR.
+
+### Changed: monthly plan explanation without «lo pagado no es reembolsable» (owner request, 17 Dec 2026)
+
+- The monthly-plan line of the attention, web, sales and support agent templates no longer says «lo pagado no es
+  reembolsable»: «… no hay débito automático; cada renovación mensual se coordina con el cliente …». The refund
+  policy documents are unchanged.
+
 ### Changed: terms step sends the links instead of a policy summary (owner request, 17 Dec 2026)
 
 - `create_quote` / `request_renewal_quote` `next_step` no longer says «Disclose the policies (get_policy)»: it tells

@@ -132,6 +132,7 @@ describe.skipIf(!DATABASE_URL)('handoff + web voice on Postgres (integration)', 
       '013_web_resume.sql',
       '014_contact_verifications.sql',
       '015_discount_codes.sql',
+      '016_discount_step.sql',
     ]);
     expect(await migrate(pool)).toEqual([]);
     await pool.query(await readFile(join(MIGRATIONS_DIR, '004_handoff_voice.sql'), 'utf8'));

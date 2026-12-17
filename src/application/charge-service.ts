@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { DISCOUNT_QUESTION_ES, discountStepOf } from '../domain/discount-code.js';
 import { DomainError, notFound } from '../domain/errors.js';
 import type { Charge, ChargeQr, Order, Quote } from '../domain/model.js';
 import { formatMoney } from '../domain/money.js';
@@ -121,6 +122,37 @@ export function chargeRetryDetails(
   };
 }
 
+/**
+ * `discount_step_required` (owner request, 17 Dec 2026): an agent asked for the first QR of a quote without a code
+ * before the question «¿Tienes un código de descuento?» was settled. Nothing was created or sent to the provider.
+ */
+export function discountStepRequiredError(quoteId: string): DomainError {
+  return new DomainError(
+    'discount_step_required',
+    'The discount-code question was not settled for this quote; QR not issued (nothing was charged)',
+    {
+      charged: false,
+      discount_step: 'pending',
+      customer_message: DISCOUNT_QUESTION_ES,
+      next_step:
+        'Say customer_message word for word as its own message and WAIT for the answer (do not call issue_charge in ' +
+        'this turn). If the customer says no or wants to continue without a code: decline_discount_code (quote_id ' +
+        `${quoteId}), then issue_charge with the same quote_id. If the customer gives a code: apply_discount_code ` +
+        `(quote_id ${quoteId}, code exactly as given), then issue_charge with the same quote_id. Never suggest a ` +
+        'code. Do not open a case or escalate because of this.',
+    },
+  );
+}
+
+export interface IssueChargeOptions {
+  /**
+   * Agent callers (MCP issue_charge): the first QR of a quote without a code needs the discount step settled
+   * (`discount_step_required`). The "Mi cuenta" portal renewal (the customer pays from their account, no
+   * conversation and no code field) does not set it.
+   */
+  requireDiscountStep?: boolean;
+}
+
 export interface ChargeServiceOptions {
   /** Retries for provider `IDEMPOTENCY_IN_PROGRESS` (same key, backoff). */
   inProgressRetries: number;
@@ -167,7 +199,7 @@ export class ChargeService {
     return value;
   }
 
-  async issueCharge(quoteId: string): Promise<IssueChargeResult> {
+  async issueCharge(quoteId: string, opts: IssueChargeOptions = {}): Promise<IssueChargeResult> {
     const { repos, clock } = this.ctx;
     const quote = await repos.quotes.get(quoteId);
     if (!quote) throw notFound('Quote', quoteId);
@@ -252,6 +284,11 @@ export class ChargeService {
     // New Workspace order with the admin setup on: admin names and a contact e-mail outside the domain (the
     // stored contact e-mail first). After the contact check, so the questions keep the approved order.
     await assertWorkspaceAdminReady(this.ctx, order);
+    // Discount-code question (owner request, 17 Dec 2026): last pre-QR check, so the earlier ones keep priority, and
+    // before any provider call. Only the FIRST QR of the quote (a quote with a charge row — creating, or failed and
+    // retried — already passed it) and only for agent callers. A quote carrying a code is settled.
+    if (opts.requireDiscountStep && !existing && discountStepOf(quote) === 'pending')
+      throw discountStepRequiredError(quote.id);
 
     // Provider limits are checked BEFORE issuing a QR. Unreadable limits → fail closed.
     let limits: ProviderLimits;

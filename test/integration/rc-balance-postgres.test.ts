@@ -16,6 +16,7 @@ import {
   payQuote,
   TEST_RC_COSTS,
   TEST_RC_PLANS,
+  settleDiscountStep,
   verifyLeadContact,
 } from '../helpers/harness.js';
 
@@ -106,6 +107,7 @@ describe.skipIf(!DATABASE_URL)('Reseller provider balance gate on Postgres (inte
         accepted: true,
       });
     await confirmContact(h, q.orderId);
+    await settleDiscountStep(h, q.quoteId);
     const c = await h.call('sales', 'issue_charge', { quote_id: q.quoteId });
     if (!c.ok) throw new Error(JSON.stringify(c.error));
     const values = { domain: 'example-customer.test', adminEmail: 'admin@example-customer.test' };

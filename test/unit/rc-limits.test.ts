@@ -28,6 +28,7 @@ import {
   TEST_FINANCE_EMAIL,
   TEST_FX,
   verifyLeadContact,
+  settleDiscountStep,
 } from '../helpers/harness.js';
 
 /**
@@ -675,6 +676,7 @@ describe('Reseller provider balance currency and auto-renew safety', () => {
         accepted_policies: q.data.quote.policies_to_disclose,
       });
       await confirmContact(h, ids.order_id);
+      await settleDiscountStep(h, ids.quote_id);
       expect((await h.call('sales', 'issue_charge', { quote_id: ids.quote_id })).ok).toBe(true);
       const values = { domain: 'example-customer.test', adminEmail: 'admin@example-customer.test' };
       await h.call('sales', 'confirm_provisioning_data', {

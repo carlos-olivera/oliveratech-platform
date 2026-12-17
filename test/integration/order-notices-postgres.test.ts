@@ -14,6 +14,7 @@ import {
   payQuote,
   TEST_RC_COSTS,
   TEST_RC_PLANS,
+  settleDiscountStep,
   verifyLeadContact,
 } from '../helpers/harness.js';
 
@@ -97,6 +98,7 @@ describe.skipIf(!DATABASE_URL)('licence-active notices on Postgres (integration)
         accepted: true,
       });
     await confirmContact(h, orderId);
+    await settleDiscountStep(h, quoteId);
     const c = await h.call('sales', 'issue_charge', { quote_id: quoteId });
     if (!c.ok) throw new Error(JSON.stringify(c.error));
     const values = { domain: 'example-customer.test', adminEmail: 'admin@example-customer.test' };

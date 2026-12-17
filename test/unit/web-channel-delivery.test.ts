@@ -7,6 +7,7 @@ import {
   type Harness,
   payQuote,
   verifyLeadContact,
+  settleDiscountStep,
 } from '../helpers/harness.js';
 
 /**
@@ -38,6 +39,7 @@ async function webOrder(h: Harness, o: { contact: boolean }) {
     accepted_policies: q.data.quote.policies_to_disclose,
   });
   await confirmContact(h, orderId, { contact_email: CONTACT }, 'web_attention');
+  await settleDiscountStep(h, quoteId, 'web_attention');
   expect((await h.call('web_attention', 'issue_charge', { quote_id: quoteId })).ok).toBe(true);
   // A legacy order (created before the contact step) has no contact row.
   if (!o.contact) await h.repos.orderContacts.deleteForOrders([orderId]);
