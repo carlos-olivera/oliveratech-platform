@@ -17,6 +17,7 @@ import {
   discountConversationKeyHash,
   discountDoesNotMatchEs,
   discountMatchesQuote,
+  discountStepOf,
   normalizeDiscountCode,
   normalizeTypedDiscountCode,
 } from '../domain/discount-code.js';
@@ -43,6 +44,9 @@ import { isOrderPaid, loadOrder } from './orders.js';
  *  - release: an order that expires, is cancelled or is held after a charge failure releases its code in the same
  *    transaction (`transitionOrder` → `releaseDiscountForOrderInTx`); a quote that lapses without any transition is
  *    released by the sweep (`sweep`, every 5 minutes) or lazily when another order applies the code.
+ *  - the question before the QR (owner request, 17 Dec 2026): an agent's issue_charge refuses with
+ *    `discount_step_required` until the step is settled (`quotes.discount_step_done_at`, set by apply, remove,
+ *    decline, and by an apply that ends the step: rate limited / no saving), see ChargeService.issueCharge.
  * The code value is never logged, put in a board task, an analytics event or an audit row; only admins see it.
  */
 
@@ -304,8 +308,17 @@ export class DiscountCodeService {
       quote.discountCodeId === code.id &&
       ((code.status === 'reserved' && code.reservedOrderId === order.id) ||
         (code.status === 'used' && code.usedOrderId === order.id));
-    if (heldHere) return this.appliedResult(quote, true);
-    await this.assertNotRateLimited(order, convHash, now, input.conversation.clientCorrelationId !== null);
+    if (heldHere) {
+      await repos.quotes.markDiscountStepDone(quote.id, now);
+      return this.appliedResult(quote, true);
+    }
+    await this.assertNotRateLimited(
+      order,
+      quote,
+      convHash,
+      now,
+      input.conversation.clientCorrelationId !== null,
+    );
 
     await this.assertQuoteOpen(order, quote, now);
     if (quote.discountCodeId)
@@ -349,11 +362,15 @@ export class DiscountCodeService {
       takeOver = code;
     }
     if (!discountMatchesQuote(code, quote)) return reject('mismatch', code, 'does_not_match_purchase');
-    if (code.finalAmountMinor >= quote.amountMinor)
+    if (code.finalAmountMinor >= quote.amountMinor) {
+      // The customer answered the question with a code that changes nothing: the step is settled at the quote total.
+      await repos.quotes.markDiscountStepDone(quote.id, now);
       throw new DomainError('discount_code_no_saving', 'The code total is not lower than the quote total', {
         customer_message: DISCOUNT_NO_SAVING_ES,
+        discount_step: 'declined',
         next_step: 'Say customer_message word for word and continue with issue_charge (same quote_id).',
       });
+    }
 
     const outcome = await this.ctx.tx.run(async (tx) => {
       if (takeOver) {
@@ -367,6 +384,7 @@ export class DiscountCodeService {
         await tx.discountCodes.release(code.id, order.id, now);
         return 'quote_changed' as const;
       }
+      await tx.quotes.markDiscountStepDone(quote.id, now);
       await this.event(tx, {
         codeId: code.id,
         kind: 'reserved',
@@ -383,38 +401,54 @@ export class DiscountCodeService {
       // Another order (or a concurrent call for this one) won the code.
       const fresh = await repos.discountCodes.get(code.id);
       const q = await repos.quotes.get(quote.id);
-      if (fresh?.status === 'reserved' && fresh.reservedOrderId === order.id && q?.discountCodeId === code.id)
+      if (
+        fresh?.status === 'reserved' &&
+        fresh.reservedOrderId === order.id &&
+        q?.discountCodeId === code.id
+      ) {
+        await repos.quotes.markDiscountStepDone(q.id, now);
         return this.appliedResult(q, true);
+      }
       return reject('used', code, 'lost_race');
     }
     if (outcome === 'quote_changed') {
       const q = await repos.quotes.get(quote.id);
-      if (q?.discountCodeId === code.id) return this.appliedResult(q, true);
+      if (q?.discountCodeId === code.id) {
+        await repos.quotes.markDiscountStepDone(q.id, now);
+        return this.appliedResult(q, true);
+      }
       throw this.chargeIssuedError();
     }
     this.ctx.logger.info('discount code applied', { orderId: order.id, discountCodeId: code.id });
     return this.appliedResult((await repos.quotes.get(quote.id)) as Quote, false);
   }
 
-  /** The customer changed their mind before the QR: the quote gets its price-table total back. */
+  /**
+   * The customer changed their mind before the QR: the quote gets its price-table total back. Settles the discount
+   * step (the customer decided), so issue_charge then charges the quote total unless another code is applied.
+   */
   async remove(input: { quoteId: string; actor: string }) {
     const { repos, clock } = this.ctx;
     const quote = await repos.quotes.get(input.quoteId);
     if (!quote) throw notFound('Quote', input.quoteId);
     const order = await loadOrder(repos, quote.orderId);
     const codeId = quote.discountCodeId;
-    if (!codeId)
+    const now = clock.now();
+    if (!codeId) {
+      if (!(await repos.charges.getByQuote(quote.id))) await repos.quotes.markDiscountStepDone(quote.id, now);
       return {
         removed: false,
         amount_minor: quote.amountMinor,
         currency: quote.currency,
         display: formatMoney(quote),
+        discount_step: 'declined' as const,
         next_step: 'The quote has no discount code. Continue with issue_charge (same quote_id).',
       };
+    }
     if (await repos.charges.getByQuote(quote.id)) throw this.chargeIssuedError();
-    const now = clock.now();
     const removed = await this.ctx.tx.run(async (tx) => {
       if (!(await tx.quotes.removeDiscount(quote.id, codeId))) return false;
+      await tx.quotes.markDiscountStepDone(quote.id, now);
       if (await tx.discountCodes.release(codeId, order.id, now))
         await this.event(tx, {
           codeId,
@@ -435,9 +469,63 @@ export class DiscountCodeService {
       currency: q.currency,
       display: formatMoney(q),
       customer_message: DISCOUNT_REMOVED_ES,
+      discount_step: discountStepOf(q),
       next_step:
         'Say customer_message word for word, then apply_discount_code with the other code if the customer has one, ' +
         'or issue_charge (same quote_id).',
+    };
+  }
+
+  /**
+   * The customer answered «¿Tienes un código de descuento?» with no (or wants to continue without a code): settles
+   * the discount step so issue_charge issues the QR at the quote total. Idempotent. A quote that already carries a
+   * code keeps it (that is remove_discount_code); a quote that already has a charge is answered ok without changes
+   * (the step only gates the first QR; issue_charge returns the existing one).
+   */
+  async decline(input: { quoteId: string; actor: string }) {
+    const { repos, clock } = this.ctx;
+    const quote = await repos.quotes.get(input.quoteId);
+    if (!quote) throw notFound('Quote', input.quoteId);
+    const order = await loadOrder(repos, quote.orderId);
+    if (order.currentQuoteId !== quote.id)
+      throw new DomainError('quote_not_chargeable', 'Quote is not the current quote of its order');
+    const base = {
+      quote_id: quote.id,
+      order_id: quote.orderId,
+      amount_minor: quote.amountMinor,
+      currency: quote.currency,
+      display: formatMoney(quote),
+    };
+    if (quote.discountCodeId)
+      return {
+        declined: false,
+        ...base,
+        discount_step: 'applied' as const,
+        next_step:
+          'The quote already carries a discount code (display is the discounted total). Only if the customer does ' +
+          'not want it: remove_discount_code (same quote_id). Otherwise call issue_charge with the same quote_id.',
+      };
+    if (await repos.charges.getByQuote(quote.id))
+      return {
+        declined: false,
+        ...base,
+        charge_exists: true,
+        discount_step: discountStepOf(quote),
+        next_step:
+          'The QR of this quote was already issued: call issue_charge with the same quote_id to get it again. Never ' +
+          'create a new quote for this.',
+      };
+    await repos.quotes.markDiscountStepDone(quote.id, clock.now());
+    this.ctx.logger.info('discount step declined', {
+      orderId: order.id,
+      quoteId: quote.id,
+      actor: input.actor,
+    });
+    return {
+      declined: true,
+      ...base,
+      discount_step: 'declined' as const,
+      next_step: `Call issue_charge with the same quote_id (${quote.id}) now. Do not ask about a code again.`,
     };
   }
 
@@ -498,7 +586,13 @@ export class DiscountCodeService {
     return null;
   }
 
-  private async assertNotRateLimited(order: Order, convHash: string, now: Date, perConversation: boolean) {
+  private async assertNotRateLimited(
+    order: Order,
+    quote: Quote,
+    convHash: string,
+    now: Date,
+    perConversation: boolean,
+  ) {
     const repo = this.ctx.repos.discountCodes;
     const since = new Date(now.getTime() - DISCOUNT_ATTEMPT_WINDOW_MS);
     const limited =
@@ -509,8 +603,12 @@ export class DiscountCodeService {
           DISCOUNT_MAX_FAILURES_PER_CONVERSATION);
     if (!limited) return;
     this.ctx.logger.warn('discount code attempts rate limited', { orderId: order.id });
+    // No more codes can be tried: the step is settled at the quote total (issue_charge does not ask again).
+    if (order.currentQuoteId === quote.id && !(await this.ctx.repos.charges.getByQuote(quote.id)))
+      await this.ctx.repos.quotes.markDiscountStepDone(quote.id, now);
     throw new DomainError('discount_code_rate_limited', 'Too many failed discount code attempts', {
       customer_message: DISCOUNT_RATE_LIMITED_ES,
+      discount_step: 'declined',
       next_step:
         'Say customer_message word for word and continue with issue_charge (same quote_id) at the quote total. ' +
         'Do not try more codes in this conversation. Never open a case or escalate for this.',
@@ -543,6 +641,7 @@ export class DiscountCodeService {
       original_display: formatMoney({ amountMinor: original, currency: quote.currency }),
       display: formatMoney(quote),
       customer_message: discountAppliedEs(quote.amountMinor, original, quote.currency),
+      discount_step: 'applied' as const,
       next_step:
         'Say customer_message word for word (it already has the new total, VAT included), then call issue_charge with ' +
         'the same quote_id: the QR charges this total. Never repeat or reveal the code.',
@@ -554,8 +653,9 @@ export class DiscountCodeService {
       customer_message: DISCOUNT_INVALID_ES,
       next_step:
         'Say customer_message word for word. If the customer types the code again (maybe misspelled), call ' +
-        'apply_discount_code again; otherwise continue with issue_charge (same quote_id). Never suggest, guess or ' +
-        'invent a code. Never open a case or escalate for this.',
+        'apply_discount_code again; if they have no other code or want to continue without one, call ' +
+        'decline_discount_code (same quote_id) and then issue_charge. Never suggest, guess or invent a code. Never ' +
+        'open a case or escalate for this.',
     });
   }
 
@@ -563,8 +663,8 @@ export class DiscountCodeService {
     return new DomainError('discount_code_used', 'Discount code already used', {
       customer_message: DISCOUNT_USED_ES,
       next_step:
-        'Say customer_message word for word and continue with issue_charge (same quote_id) unless the customer has ' +
-        'another code. Never open a case or escalate for this.',
+        'Say customer_message word for word. Unless the customer has another code (apply_discount_code), call ' +
+        'decline_discount_code (same quote_id) and then issue_charge. Never open a case or escalate for this.',
     });
   }
 
@@ -583,7 +683,8 @@ export class DiscountCodeService {
         next_step:
           'Say customer_message word for word. If the customer wants exactly that purchase, create a new quote for ' +
           'it (create_quote with that plan, term and quantity), accept its terms and apply the code to the new ' +
-          'quote; otherwise continue with issue_charge (same quote_id). Never change the purchase without asking.',
+          'quote; otherwise call decline_discount_code (same quote_id) and then issue_charge. Never change the ' +
+          'purchase without asking.',
       },
     );
   }

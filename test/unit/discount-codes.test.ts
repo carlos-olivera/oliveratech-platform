@@ -117,6 +117,9 @@ async function readyQuote(
 const apply = (h: Harness, quoteId: string, code: string, cid: string | null = null) =>
   chatOf(h, cid)('apply_discount_code', { quote_id: quoteId, code });
 const charge = (h: Harness, quoteId: string) => h.call('sales', 'issue_charge', { quote_id: quoteId });
+/** The customer answered «no» to «¿Tienes un código de descuento?». */
+const decline = (h: Harness, quoteId: string, role: AgentRole = 'sales') =>
+  h.call(role, 'decline_discount_code', { quote_id: quoteId });
 const codeRow = async (h: Harness, code = 'TEST1') => (await h.repos.discountCodes.getByCode(code))!;
 const eventKinds = async (h: Harness, code = 'TEST1') =>
   (await h.repos.discountCodes.listEvents((await codeRow(h, code)).id)).map((e) => e.kind);
@@ -543,6 +546,7 @@ describe('discount codes: validation against the purchase', () => {
     const h = await H();
     await createCode(h, 'TEST1');
     const a = await readyQuote(h);
+    expect((await decline(h, a.quoteId)).ok).toBe(true);
     expect((await charge(h, a.quoteId)).ok).toBe(true);
     const r = await apply(h, a.quoteId, 'TEST1');
     expect(r.error.code).toBe('discount_code_charge_already_issued');
@@ -554,12 +558,15 @@ describe('discount codes: validation against the purchase', () => {
     expect((await apply(h, b.quoteId, 'TEST1')).error.code).toBe('quote_expired');
   });
 
-  it('a code that does not lower the total is not applied', async () => {
+  it('a code that does not lower the total is not applied (the question is settled: the QR follows)', async () => {
     const h = await H();
     await createCode(h, 'DEMO123', { finalAmountMinor: LIST_3_ANNUAL + 3 });
     const a = await readyQuote(h);
-    expect((await apply(h, a.quoteId, 'DEMO123')).error.code).toBe('discount_code_no_saving');
+    const r = await apply(h, a.quoteId, 'DEMO123');
+    expect(r.error.code).toBe('discount_code_no_saving');
+    expect(r.error.details.discount_step).toBe('declined');
     expect((await codeRow(h, 'DEMO123')).status).toBe('active');
+    expect((await charge(h, a.quoteId)).data.charge.amount_minor).toBe(LIST_3_ANNUAL);
   });
 
   it('rate limit: after 5 failed attempts even a valid code is refused (order, lead and conversation)', async () => {
@@ -573,6 +580,9 @@ describe('discount codes: validation against the purchase', () => {
     const limited = await apply(h, a.quoteId, 'TEST1', 'conv_fixture_rl_01');
     expect(limited.error.code).toBe('discount_code_rate_limited');
     expect(limited.error.details.customer_message).toContain('demasiados intentos');
+    // No more codes can be tried: the question is settled, the QR follows at the quote total.
+    expect(limited.error.details.discount_step).toBe('declined');
+    expect((await charge(h, a.quoteId)).data.charge.amount_minor).toBe(LIST_3_ANNUAL);
     // A new quote of the same customer in the same conversation is still braked (conversation + lead).
     const h2 = await H();
     await createCode(h2, 'TEST1');
@@ -584,6 +594,182 @@ describe('discount codes: validation against the purchase', () => {
     );
     // The rejected events never store the attempted value.
     expect(JSON.stringify(h.memory?.snapshot().discountCodeEvents)).not.toMatch(/NOPE/);
+  });
+});
+
+// ---------------------------------------------------------------- the question before the QR (17 Dec 2026)
+
+describe('discount codes: the question is settled before the QR (discount_step_required)', () => {
+  it('set_contact_details leads to the question, not to issue_charge; issue_charge refuses with the exact question and no charge', async () => {
+    const h = await H();
+    const a = await readyQuote(h);
+    // Re-confirming the contact (allowed before the QR) shows the next_step the agent got after the contact step.
+    const contact = await h.call('sales', 'set_contact_details', {
+      order_id: a.orderId,
+      contact_email: 'cliente@example.com',
+      customer_confirmed: true,
+    });
+    expect(contact.data.discount_step).toBe('pending');
+    expect(contact.data.next_step).toContain(`"${DISCOUNT_QUESTION_ES}"`);
+    expect(contact.data.next_step).toContain('WAIT');
+    expect(contact.data.next_step).toContain('decline_discount_code');
+    expect(contact.data.next_step).not.toMatch(/^Call issue_charge/);
+
+    const refused = await charge(h, a.quoteId);
+    expect(refused.ok).toBe(false);
+    expect(refused.error.code).toBe('discount_step_required');
+    expect(refused.error.details.customer_message).toBe('¿Tienes un código de descuento?');
+    expect(refused.error.details.customer_message).toBe(DISCOUNT_QUESTION_ES);
+    expect(refused.error.details).toMatchObject({ charged: false, discount_step: 'pending' });
+    expect(refused.error.details.next_step).toContain('word for word');
+    expect(refused.error.details.next_step).toContain('WAIT');
+    expect(refused.error.details.next_step).toContain(`decline_discount_code (quote_id ${a.quoteId})`);
+    expect(refused.error.details.next_step).toContain('apply_discount_code');
+    // Nothing was created and nothing reached the payment provider (not even the limits read).
+    expect(await h.repos.charges.getByQuote(a.quoteId)).toBeNull();
+    expect(h.provider.calls).toHaveLength(0);
+    expect((await h.repos.orders.get(a.orderId))?.state).toBe('quoted');
+  });
+
+  it('no code: decline_discount_code (idempotent) → QR at the quote total → signed paid webhook → paid', async () => {
+    const h = await H();
+    const a = await readyQuote(h);
+    const d = await decline(h, a.quoteId);
+    expect(d.ok).toBe(true);
+    expect(d.data).toMatchObject({
+      declined: true,
+      quote_id: a.quoteId,
+      amount_minor: LIST_3_ANNUAL,
+      discount_step: 'declined',
+    });
+    expect(d.data.next_step).toContain('issue_charge');
+    const at = (await h.repos.quotes.get(a.quoteId))?.discountStepDoneAt;
+    expect(at).toBeInstanceOf(Date);
+    h.clock.advanceHours(1);
+    const again = await decline(h, a.quoteId);
+    expect(again.data).toMatchObject({ declined: true, discount_step: 'declined' });
+    expect((await h.repos.quotes.get(a.quoteId))?.discountStepDoneAt).toEqual(at);
+
+    const qr = await charge(h, a.quoteId);
+    expect(qr.ok).toBe(true);
+    expect(qr.data).toMatchObject({ status: 'charge_issued', reused: false });
+    expect(qr.data.charge.amount_minor).toBe(LIST_3_ANNUAL);
+    // Re-issuing the same QR stays idempotent.
+    const reused = await charge(h, a.quoteId);
+    expect(reused.data).toMatchObject({ status: 'charge_issued', reused: true });
+    expect(reused.data.charge.charge_id).toBe(qr.data.charge.charge_id);
+    // After the QR decline just answers ok (nothing changes).
+    expect((await decline(h, a.quoteId)).data).toMatchObject({ declined: false, charge_exists: true });
+
+    await payQuote(h, a.quoteId);
+    const status = await h.call('sales', 'get_order_status', { order_id: a.orderId });
+    expect(status.data.paid).toBe(true);
+    expect(h.provider.calls.at(-1)?.amountMinor).toBe(LIST_3_ANNUAL);
+  });
+
+  it('with a code: apply_discount_code settles the question, the QR charges the discounted total without decline → paid → used', async () => {
+    const h = await H();
+    await createCode(h, 'FAKE1');
+    const a = await readyQuote(h);
+    const applied = await apply(h, a.quoteId, 'fake1');
+    expect(applied.data).toMatchObject({ applied: true, discount_step: 'applied' });
+    expect((await h.repos.quotes.get(a.quoteId))?.discountStepDoneAt).toBeInstanceOf(Date);
+    // decline after a code keeps the code (that is remove_discount_code).
+    const d = await decline(h, a.quoteId);
+    expect(d.data).toMatchObject({ declined: false, discount_step: 'applied', amount_minor: FIXED });
+    expect((await codeRow(h, 'FAKE1')).status).toBe('reserved');
+
+    const qr = await charge(h, a.quoteId);
+    expect(qr.ok).toBe(true);
+    expect(qr.data.charge.amount_minor).toBe(FIXED);
+    await payQuote(h, a.quoteId);
+    expect((await codeRow(h, 'FAKE1')).status).toBe('used');
+    expect((await h.call('sales', 'get_order_status', { order_id: a.orderId })).data.paid).toBe(true);
+  });
+
+  it('remove_discount_code settles the question (with or without a code on the quote)', async () => {
+    const h = await H();
+    await createCode(h, 'DEMO123');
+    const a = await readyQuote(h);
+    expect((await apply(h, a.quoteId, 'DEMO123')).ok).toBe(true);
+    const removed = await h.call('sales', 'remove_discount_code', { quote_id: a.quoteId });
+    expect(removed.data).toMatchObject({ removed: true, discount_step: 'declined' });
+    expect((await charge(h, a.quoteId)).data.charge.amount_minor).toBe(LIST_3_ANNUAL);
+
+    const b = await readyQuote(h, { handle: 'segunda@example.com' });
+    const none = await h.call('sales', 'remove_discount_code', { quote_id: b.quoteId });
+    expect(none.data).toMatchObject({ removed: false, discount_step: 'declined' });
+    expect((await charge(h, b.quoteId)).ok).toBe(true);
+  });
+
+  it('a failed code does not settle the question: its next_step leads to decline_discount_code', async () => {
+    const h = await H();
+    const a = await readyQuote(h);
+    const r = await apply(h, a.quoteId, 'FAKE2');
+    expect(r.error.code).toBe('discount_code_invalid');
+    expect(r.error.details.next_step).toContain('decline_discount_code');
+    expect((await charge(h, a.quoteId)).error.code).toBe('discount_step_required');
+    expect((await decline(h, a.quoteId)).ok).toBe(true);
+    expect((await charge(h, a.quoteId)).ok).toBe(true);
+  });
+
+  it('earlier pre-QR errors keep priority (terms, contact); the question is the last check', async () => {
+    const h = await H();
+    const lead = await h.call('sales', 'upsert_lead', { channel: 'email', handle: 'cliente@example.com' });
+    const leadId = lead.data.lead_id as string;
+    await verifyContactEmail(h, leadId, 'cliente@example.com');
+    const q = await h.call('sales', 'create_quote', {
+      lead_id: leadId,
+      product_type: 'workspace',
+      sku: 'ws-starter',
+      quantity: 3,
+      term_months: 12,
+      facts: { domain: DOMAIN },
+    });
+    const orderId = q.data.order_id as string;
+    const quoteId = q.data.quote.quote_id as string;
+    // create_quote's next_step already names the question before the QR.
+    expect(q.data.next_step).toContain(DISCOUNT_QUESTION_ES);
+    expect((await charge(h, quoteId)).error.code).toBe('terms_not_accepted');
+    await h.call('sales', 'accept_quote_terms', {
+      order_id: orderId,
+      quote_id: quoteId,
+      accepted_policies: q.data.quote.policies_to_disclose,
+    });
+    await h.call('sales', 'set_billing_details', { order_id: orderId, invoice_requested: false });
+    expect((await charge(h, quoteId)).error.code).toBe('datos_contacto_faltantes');
+    await confirmContact(h, orderId);
+    expect((await charge(h, quoteId)).error.code).toBe('discount_step_required');
+    expect(h.provider.calls).toHaveLength(0);
+  });
+
+  it('a quote that already has a charge row is not gated (QR issued before the gate, or a retry after a rejection)', async () => {
+    const h = await H();
+    const a = await readyQuote(h);
+    // Issued without the agent gate (as the portal does, or before this change was deployed).
+    const first = await h.services.charges.issueCharge(a.quoteId);
+    expect(first.status).toBe('charge_issued');
+    expect((await h.repos.quotes.get(a.quoteId))?.discountStepDoneAt ?? null).toBeNull();
+    const again = await charge(h, a.quoteId);
+    expect(again.ok).toBe(true);
+    expect(again.data.reused).toBe(true);
+  });
+
+  it('decline_discount_code: held exactly by the roles that issue QRs; quote id only; refuses a replaced quote', async () => {
+    expect(AGENT_ROLES.filter((r) => ROLE_TOOLS[r].includes('decline_discount_code')).sort()).toEqual(
+      AGENT_ROLES.filter((r) => ROLE_TOOLS[r].includes('issue_charge')).sort(),
+    );
+    const def = TOOLS_BY_NAME.get('decline_discount_code')!;
+    expect(def.capabilities).toEqual(['discount:apply']);
+    expect(Object.keys(def.input.shape)).toEqual(['quote_id']);
+    expect(def.description).toContain(DISCOUNT_QUESTION_ES);
+    expect(TOOLS_BY_NAME.get('issue_charge')!.description).toContain('discount_step_required');
+
+    const h = await H();
+    expect((await decline(h, 'quo_x1', 'attention')).error.code).toBe('forbidden');
+    const a = await readyQuote(h, { role: 'web_attention' });
+    expect((await decline(h, a.quoteId, 'web_attention')).data.declined).toBe(true);
+    expect((await decline(h, 'quo_missing1')).error.code).toBe('not_found');
   });
 });
 
@@ -746,6 +932,7 @@ describe('discount codes: concurrency (in-memory adapter, atomic check-and-set)'
       await h.repos.quotes.applyDiscount(a.quoteId, code.id, FIXED, LIST_3_ANNUAL);
       return insert(c);
     };
+    expect((await decline(h, a.quoteId)).ok).toBe(true);
     const r = await charge(h, a.quoteId);
     expect(r.ok).toBe(true);
     expect(r.data.charge.amount_minor).toBe(FIXED);

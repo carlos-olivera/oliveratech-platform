@@ -15,6 +15,7 @@ import {
   paidData,
   payQuote,
   quoteAndCharge,
+  settleDiscountStep,
   verifyLeadContact,
 } from '../helpers/harness.js';
 
@@ -205,6 +206,7 @@ describe.skipIf(!DATABASE_URL)('order contacts and order lookup on Postgres (int
     );
     // E-mail only: a typed mobile needs a WhatsApp authentication code, not configured in this harness (unit-tested).
     await confirmContact(h, orderId, { contact_email: 'pg.final@example.com' }, 'web_attention');
+    await settleDiscountStep(h, quoteId, 'web_attention');
     const issued = await h.call('web_attention', 'issue_charge', { quote_id: quoteId });
     expect(issued.ok).toBe(true);
     await payQuote(h, quoteId);

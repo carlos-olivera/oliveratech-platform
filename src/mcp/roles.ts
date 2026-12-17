@@ -37,9 +37,10 @@ const CONTACT_VERIFICATION = ['send_contact_code', 'verify_contact_code'] as con
 
 /**
  * One-time discount codes (owner request, 16 Dec 2026): asked right before issue_charge, so exactly the roles that
- * issue QRs (web_attention, sales) hold them.
+ * issue QRs (web_attention, sales) hold them. decline_discount_code (17 Dec 2026) records a «no» to the question;
+ * an agent's issue_charge refuses (discount_step_required) until one of the three settled it.
  */
-const DISCOUNT = ['apply_discount_code', 'remove_discount_code'] as const;
+const DISCOUNT = ['apply_discount_code', 'remove_discount_code', 'decline_discount_code'] as const;
 
 /** Customer attention common to the WhatsApp (attention) and web (web_attention) agents. */
 const ATTENTION_CORE = [

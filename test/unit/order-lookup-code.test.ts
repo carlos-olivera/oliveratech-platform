@@ -1,7 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import { uuidIds } from '../../src/domain/clock.js';
 import type { OrderLookupCode } from '../../src/domain/order-lookup-code.js';
-import { confirmContact, createHarness, type Harness, verifyLeadContact } from '../helpers/harness.js';
+import {
+  confirmContact,
+  createHarness,
+  type Harness,
+  verifyLeadContact,
+  settleDiscountStep,
+} from '../helpers/harness.js';
 
 /**
  * send_order_lookup_code + find_my_order(lookup_code): a customer in a new chat who only remembers the contact
@@ -35,6 +41,7 @@ async function purchase(h: Harness) {
     accepted_policies: q.data.quote.policies_to_disclose,
   });
   await confirmContact(h, q.data.order_id, { contact_email: CONTACT }, 'web_attention');
+  await settleDiscountStep(h, q.data.quote.quote_id, 'web_attention');
   expect((await h.call('web_attention', 'issue_charge', { quote_id: q.data.quote.quote_id })).ok).toBe(true);
   return { leadId: lead.data.lead_id as string, orderId: q.data.order_id as string };
 }

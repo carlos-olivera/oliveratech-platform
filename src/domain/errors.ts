@@ -86,7 +86,12 @@ export type DomainErrorCode =
   /** The quote already carries another code (one code per purchase; remove it first). */
   | 'discount_code_already_applied'
   /** The code's fixed total is not lower than the quote total: nothing applied. */
-  | 'discount_code_no_saving';
+  | 'discount_code_no_saving'
+  /**
+   * An agent's issue_charge before the discount-code question was settled (owner request, 17 Dec 2026): no charge;
+   * details.customer_message is «¿Tienes un código de descuento?».
+   */
+  | 'discount_step_required';
 
 export class DomainError extends Error {
   constructor(

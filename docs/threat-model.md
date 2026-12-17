@@ -547,6 +547,13 @@ a fixed final total. Code: `DiscountCodeService`, `apply_discount_code` / `remov
   strict bodies, values never echoed in errors); never in logs, audit rows, board tasks, analytics or tool results
   (the result reads back amounts, not the code); events store a sha256 of the conversation key and never the
   attempted value. The admin `GET` accepts the id (`dsc_…`) so values need not appear in URLs.
+- **Threat — the question is skipped:** an agent (a smaller model following a `next_step` that pointed at
+  `issue_charge`) issues the QR without asking «¿Tienes un código de descuento?», so a customer with a code pays the
+  full total (seen in a local WhatsApp e2e on 17 Dec 2026). **Mitigation:** the MCP `issue_charge` refuses the first QR
+  of a quote without a code with `discount_step_required` (no charge row, no provider call; after the terms, contact,
+  billing and admin-data checks) until `apply_discount_code`, `remove_discount_code` or `decline_discount_code` settled
+  it (`quotes.discount_step_done_at`, migration 016). The "Mi cuenta" portal renewal (no conversation, no code field)
+  is not gated.
 
 ## Residual risks and open items
 

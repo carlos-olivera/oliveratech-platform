@@ -11,6 +11,7 @@ import {
   payQuote,
   verifyContactEmail,
   verifyLeadContact,
+  settleDiscountStep,
 } from '../helpers/harness.js';
 import { TEST_BOB_PRICES } from '../helpers/invoicing.js';
 
@@ -77,6 +78,7 @@ async function chargedOrder(h: Harness, billing: Record<string, unknown> | null 
     });
     if (!n.ok) throw new Error(JSON.stringify(n.error));
   }
+  await settleDiscountStep(h, quoteId);
   const c = await h.call('sales', 'issue_charge', { quote_id: quoteId });
   if (!c.ok) throw new Error(JSON.stringify(c.error));
   const values = { domain: 'example-customer.test', adminEmail: 'admin@example-customer.test' };
@@ -267,6 +269,7 @@ describe('Reseller provider pending-balance notice × invoice choice (billing id
           accepted: true,
         });
         expect(acc.data.activation_notice).toBe(notice(eta, withInvoice));
+        await settleDiscountStep(h, q.quoteId);
         expect((await h.call('sales', 'issue_charge', { quote_id: q.quoteId })).ok).toBe(true);
         const status = await h.call('sales', 'get_order_status', { order_id: q.orderId });
         expect(status.data.fulfillment).toMatchObject({
@@ -299,6 +302,7 @@ describe('Reseller provider pending-balance notice × invoice choice (billing id
     expect((await h.call('sales', 'accept_activation_notice', args)).data.activation_notice).toBe(
       notice(ETA_HOURS, false),
     );
+    await settleDiscountStep(h, q.quoteId);
     expect((await h.call('sales', 'issue_charge', { quote_id: q.quoteId })).ok).toBe(true);
   });
 

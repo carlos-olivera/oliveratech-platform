@@ -82,7 +82,11 @@ async function newQuote(
   };
 }
 
-const charge = (h: Harness, quoteId: string) => h.call('sales', 'issue_charge', { quote_id: quoteId });
+/** The customer answered «no» to the discount-code question (decline_discount_code), then the QR. */
+const charge = async (h: Harness, quoteId: string) => {
+  await h.call('sales', 'decline_discount_code', { quote_id: quoteId });
+  return h.call('sales', 'issue_charge', { quote_id: quoteId });
+};
 const acceptNotice = (h: Harness, orderId: string, quoteId: string) =>
   h.call('sales', 'accept_activation_notice', { order_id: orderId, quote_id: quoteId, accepted: true });
 const confirmData = (h: Harness, orderId: string) => {
@@ -256,7 +260,7 @@ describe('Reseller provider gate disabled (OT_RC_ENABLED=false): previous behavi
     const q = await newQuote(h);
     expect(q.data).not.toHaveProperty('fulfillment_mode');
     expect(q.data.next_step).toMatch(
-      /accept_quote_terms echoing policies_to_disclose exactly\. Then issue_charge\./,
+      /accept_quote_terms echoing policies_to_disclose exactly\. Right before the QR ask "¿Tienes un código de descuento\?"/,
     );
     expect((await charge(h, q.quoteId)).ok).toBe(true);
     await confirmData(h, q.orderId);

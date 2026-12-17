@@ -28,6 +28,7 @@ import {
   TEST_CONTACT_EMAIL,
   verifyContactEmail,
   verifyLeadContact,
+  settleDiscountStep,
 } from '../helpers/harness.js';
 
 /**
@@ -127,6 +128,7 @@ async function prepare(
     if (!c.ok) throw new Error(JSON.stringify(c.error));
   }
   if (o.contact !== null) await confirmContact(h, orderId, o.contact);
+  await settleDiscountStep(h, quoteId);
   const charge = await h.call('sales', 'issue_charge', { quote_id: quoteId });
   return { leadId: lead.data.lead_id as string, orderId, quoteId, charge };
 }

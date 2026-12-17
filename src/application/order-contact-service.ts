@@ -1,3 +1,4 @@
+import { discountStepNextStep, discountStepOf } from '../domain/discount-code.js';
 import { maskEmail, maskPhone, normalizeEmail, normalizePhone } from '../domain/accounts.js';
 import { DomainError, notFound } from '../domain/errors.js';
 import type { Lead, Order } from '../domain/model.js';
@@ -213,15 +214,21 @@ export class OrderContactService {
     });
     const billingMissing =
       invoicingOf(this.ctx).requireBillingIdentity && !(await repos.billingIdentities.get(order.id));
+    // The discount-code question comes right before the QR (owner request, 17 Dec 2026): never straight to
+    // issue_charge while it is pending (an agent's issue_charge refuses with discount_step_required).
+    const quoteId = order.currentQuoteId ?? '(the quote of this order)';
+    const quote = order.currentQuoteId ? await repos.quotes.get(order.currentQuoteId) : null;
+    const step = quote ? discountStepOf(quote) : 'pending';
     return {
       status: 'saved' as const,
       contact: presentOrderContact(contact),
+      discount_step: step,
       next_step: billingMissing
         ? 'Before the QR the invoice choice is still missing: in a NEW message ask the customer word for word: "' +
           BILLING_QUESTION_ES +
-          '" and WAIT for the answer; record it with set_billing_details, then call issue_charge with quote_id ' +
-          `${order.currentQuoteId ?? '(the quote of this order)'}.`
-        : `Call issue_charge with quote_id ${order.currentQuoteId ?? '(the quote of this order)'}.`,
+          '" and WAIT for the answer; record it with set_billing_details. After that: ' +
+          discountStepNextStep(step, quoteId)
+        : discountStepNextStep(step, quoteId),
     };
   }
 

@@ -127,6 +127,38 @@ export function discountMatchesQuote(
 /** The agent asks this right before issue_charge (after billing and contact details). */
 export const DISCOUNT_QUESTION_ES = '¿Tienes un código de descuento?';
 
+/**
+ * The discount-code step of a quote (owner request, 17 Dec 2026: the question is guaranteed before the QR). An
+ * agent's issue_charge refuses with `discount_step_required` while it is `pending`:
+ *  - `applied`: the quote carries a code;
+ *  - `declined`: settled without a code (decline_discount_code, remove_discount_code, or an apply that ended the
+ *    step: rate limited / no saving);
+ *  - `pending`: the question was not settled yet.
+ */
+export type DiscountStep = 'pending' | 'applied' | 'declined';
+
+export function discountStepOf(q: {
+  discountCodeId?: string | null;
+  discountStepDoneAt?: Date | null;
+}): DiscountStep {
+  if (q.discountCodeId) return 'applied';
+  return q.discountStepDoneAt ? 'declined' : 'pending';
+}
+
+/**
+ * next_step text of the tools that lead to the QR (set_contact_details, accept_activation_notice, …): the discount
+ * question first while the step is pending, else straight to issue_charge.
+ */
+export function discountStepNextStep(step: DiscountStep, quoteId: string): string {
+  if (step !== 'pending') return `Call issue_charge with quote_id ${quoteId}.`;
+  return (
+    `Before the QR, in a NEW message ask the customer word for word: "${DISCOUNT_QUESTION_ES}" and WAIT for the ` +
+    `answer (never call issue_charge in the same turn). If the customer gives a code: apply_discount_code (quote_id ` +
+    `${quoteId}, code exactly as given), then issue_charge. If the customer says no or wants to continue without a ` +
+    `code: decline_discount_code (quote_id ${quoteId}), then issue_charge with the same quote_id.`
+  );
+}
+
 /** Same copy for unknown, malformed and disabled codes: nothing to enumerate. */
 export const DISCOUNT_INVALID_ES =
   'Ese código no es válido. Revisa que esté bien escrito; si no tienes otro, seguimos con el total de tu cotización.';

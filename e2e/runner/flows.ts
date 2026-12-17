@@ -197,7 +197,15 @@ export async function setContact(t: TestCtx, p: Purchase, email: string | null =
   );
 }
 
-/** Everything before the QR, in the approved order. */
+/**
+ * The discount-code question right before the QR (owner request, 17 Dec 2026): the customer answers «no»
+ * (decline_discount_code). An agent's issue_charge refuses with discount_step_required until it is settled.
+ */
+export async function declineDiscount(t: TestCtx, p: Purchase) {
+  return t.must(p.role, 'decline_discount_code', { quote_id: p.quoteId }, { cid: p.cid });
+}
+
+/** Everything before the QR, in the approved order (the discount question last). */
 export async function readyForCharge(
   t: TestCtx,
   o: PurchaseOptions = {},
@@ -208,6 +216,7 @@ export async function readyForCharge(
   await confirmAdmin(t, p);
   await setBilling(t, p, billing);
   await setContact(t, p);
+  await declineDiscount(t, p);
   return p;
 }
 

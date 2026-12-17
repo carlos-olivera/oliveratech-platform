@@ -15,6 +15,7 @@ import {
   payQuote,
   TEST_RC_COSTS,
   TEST_RC_PLANS,
+  settleDiscountStep,
   verifyLeadContact,
 } from '../helpers/harness.js';
 
@@ -118,6 +119,7 @@ describe.skipIf(!DATABASE_URL)('workspace admin setup on Postgres (integration)'
       ).ok,
     ).toBe(true);
     await confirmContact(h, orderId, { contact_email: STORED_CONTACT });
+    await settleDiscountStep(h, quoteId);
     const c = await h.call('sales', 'issue_charge', { quote_id: quoteId });
     if (!c.ok) throw new Error(JSON.stringify(c.error));
     await payQuote(h, quoteId);

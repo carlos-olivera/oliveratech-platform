@@ -128,6 +128,22 @@ describe.skipIf(!DATABASE_URL)('discount codes on Postgres (integration)', () =>
     ).rejects.toThrow(/append-only/);
   });
 
+  it('016 is re-runnable; the discount step gates the agent QR until decline_discount_code; first time kept', async () => {
+    await pool.query(await readFile(join(MIGRATIONS_DIR, '016_discount_step.sql'), 'utf8'));
+    const a = await readyQuote(uniqueHandle('step'));
+    const refused = await h.call('sales', 'issue_charge', { quote_id: a.quoteId });
+    expect(refused.error.code).toBe('discount_step_required');
+    expect(await h.repos.charges.getByQuote(a.quoteId)).toBeNull();
+    expect((await h.call('sales', 'decline_discount_code', { quote_id: a.quoteId })).data.declined).toBe(
+      true,
+    );
+    const first = (await h.repos.quotes.get(a.quoteId))?.discountStepDoneAt;
+    expect(first).toBeInstanceOf(Date);
+    await h.repos.quotes.markDiscountStepDone(a.quoteId, new Date(first!.getTime() + 60_000));
+    expect((await h.repos.quotes.get(a.quoteId))?.discountStepDoneAt?.getTime()).toBe(first!.getTime());
+    expect((await h.call('sales', 'issue_charge', { quote_id: a.quoteId })).ok).toBe(true);
+  });
+
   it('two orders apply the same code concurrently: exactly one wins (conditional UPDATE)', async () => {
     await newCode('TEST1');
     const a = await readyQuote(uniqueHandle('a'));
@@ -209,6 +225,8 @@ describe.skipIf(!DATABASE_URL)('discount codes on Postgres (integration)', () =>
   it('the quote row lock: a charge insert waits for an apply in progress and then charges the repriced amount', async () => {
     const c = await newCode('LOCK1');
     const a = await readyQuote(uniqueHandle('e'));
+    // The customer first said «no» (decline_discount_code), so the gate passes on the committed (list) quote.
+    expect((await h.call('sales', 'decline_discount_code', { quote_id: a.quoteId })).ok).toBe(true);
     const client = await pool.connect();
     try {
       await client.query('BEGIN');

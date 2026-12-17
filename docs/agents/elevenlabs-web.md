@@ -24,7 +24,8 @@ is linked to the lead (the post-call summary is filed on that lead).
   `record_conversation_outcome`, `report_unanswered_question`, **`resume_handoff`**, plus the money path:
   `create_quote`, `get_quote`, `accept_quote_terms`, `get_billing_details`, `set_billing_details`,
   **`set_contact_details`**, **`send_contact_code`**, **`verify_contact_code`**, `accept_activation_notice`,
-  **`apply_discount_code`**, **`remove_discount_code`**, `issue_charge`, `confirm_provisioning_data`, and the
+  **`apply_discount_code`**, **`remove_discount_code`**, **`decline_discount_code`**, `issue_charge`,
+  `confirm_provisioning_data`, and the
   customer-account tools
   `get_customer_account`, `list_subscriptions`, `request_renewal_quote`, `request_account_change` (they work only
   in a conversation opened from "Mi cuenta", see [../customer-accounts.md](../customer-accounts.md)). No WhatsApp work-queue tools:
@@ -44,7 +45,10 @@ without it `phone_verification_unavailable` and the purchase continues with the 
 Order of the questions before the QR (enforced by code): admin e-mail (`confirm_provisioning_data`) → invoice
 choice (`set_billing_details`) → contact details (`set_contact_details`; web: contact e-mail required, mobile
 optional; `issue_charge` answers `datos_contacto_faltantes` until they are recorded) → discount code question
-(«¿Tienes un código de descuento?»; `apply_discount_code` only with a code the customer gives) → `issue_charge`.
+(«¿Tienes un código de descuento?»; `apply_discount_code` only with a code the customer gives, `decline_discount_code`
+after a «no») → `issue_charge`. Since 17 Dec 2026 the question is enforced by code: `issue_charge` refuses the first QR
+of a quote with `discount_step_required` (no charge, `customer_message` = the question) until one of
+`apply_discount_code` / `remove_discount_code` / `decline_discount_code` settled it.
 
 One-time discount codes (owner request, 16 Dec 2026; [runbook](../runbooks/discount-codes.md)): created by the owner,
 single use, bound to one exact purchase (plan, term, seats) and a fixed total in Bs (VAT included).
@@ -196,8 +200,8 @@ PLAN MENSUAL (solo si get_prices lo lista; en voz, una opción por frase)
   dividiendo el anual ni al revés; los montos los dan las herramientas, la cotización vinculante es
   create_quote.
 - Explica el plan mensual sin adornos: se paga por adelantado cada mes con un QR; no hay débito automático;
-  lo pagado no es reembolsable; cada renovación mensual se coordina con el cliente (por ahora una persona del
-  equipo confirma cada renovación después del pago). No prometas recordatorios ni fechas automáticas.
+  cada renovación mensual se coordina con el cliente (por ahora una persona del equipo confirma cada renovación
+  después del pago). No prometas recordatorios ni fechas automáticas.
 - Renovaciones (mensuales o anuales): después del pago una persona del equipo completa la renovación; el
   pedido figura "en revisión por una persona". Dilo así, sin prometer una hora.
 - Nunca digas que somos socios, autorizados ni oficiales de Google.
@@ -247,8 +251,12 @@ CONTACTO (antes del QR, después de la factura; por escrito en el chat)
   y ofrece una persona solo si el cliente la quiere.
 
 CÓDIGO DE DESCUENTO (justo antes del QR, después del contacto)
-- Pregunta tal cual: «¿Tienes un código de descuento?». Si dice que no, llama issue_charge y no lo vuelvas a
-  preguntar. Nunca sugieras, inventes, adivines ni repitas un código, ni digas cuál sería el correcto.
+- Pregunta tal cual: «¿Tienes un código de descuento?» en un mensaje aparte y ESPERA la respuesta (nunca llames
+  issue_charge en el mismo turno). Si dice que no (o quiere seguir sin código), llama decline_discount_code
+  (quote_id) y luego issue_charge, y no lo vuelvas a preguntar. Nunca sugieras, inventes, adivines ni repitas un
+  código, ni digas cuál sería el correcto.
+- Si issue_charge responde discount_step_required (no hay cobro), di error.details.customer_message palabra por
+  palabra, espera la respuesta y sigue error.details.next_step.
 - Si da un código (escrito en el chat o dictado), llama apply_discount_code (quote_id, code = exactamente lo que dio)
   y di su customer_message palabra por palabra («Listo, apliqué tu código. El total queda en Bs X (antes Bs Y), IVA
   incluido.»). Luego llama issue_charge con la misma quote_id: el QR cobra ese total.
@@ -257,7 +265,8 @@ CÓDIGO DE DESCUENTO (justo antes del QR, después del contacto)
   discount_code_does_not_match_purchase (es para otra compra: details.applies_to dice plan, plazo y usuarios; solo si
   el cliente quiere exactamente esa compra, haz una cotización nueva para ella), discount_code_rate_limited (no
   pruebes más códigos), discount_code_charge_already_issued (el QR ya existe: no se aplica), discount_code_already_applied,
-  discount_code_no_saving. Si no tiene otro código, sigue con issue_charge al total de la cotización. Nunca escales
+  discount_code_no_saving. Si no tiene otro código, llama decline_discount_code y luego issue_charge al total de la
+  cotización (con discount_code_rate_limited o discount_code_no_saving basta issue_charge). Nunca escales
   ni abras un caso por esto. Si el cliente cambia de idea antes del QR, remove_discount_code.
 
 VERIFICACIÓN DE CORREO Y CELULAR (regla del dueño: un correo SIEMPRE se verifica con un código; un celular que

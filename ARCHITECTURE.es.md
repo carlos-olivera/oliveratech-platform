@@ -157,7 +157,7 @@ sequenceDiagram
   AG->>Q: accept_quote_terms(order, quote, exact policy refs)
   AG->>Q: set_billing_details(order, NIT/CI + razón social, or "sin factura") — required before the QR
   AG->>Q: set_contact_details(order, correo / celular de contacto, leídos de vuelta) — solo valores verificados, requerido antes del QR
-  AG->>Q: «¿Tienes un código de descuento?» → apply_discount_code(quote, code) solo con un código que da el cliente
+  AG->>Q: «¿Tienes un código de descuento?» → apply_discount_code(quote, code) solo con un código que da el cliente; si no, decline_discount_code(quote)
   Q->>Q: compra exacta, reserva de un solo uso, cotización con el total fijo del código (todavía sin cobro)
   AG->>CH: issue_charge(quote_id)
   CH->>KP: GET /v1/limits (short cache) — unreadable ⇒ refuse (fail closed)
@@ -477,7 +477,10 @@ bloqueo de fila mientras no tenga cobro (`quotes.discount_code_id`, `original_am
 usado en la transacción del pago; un pedido que vence, se cancela o queda retenido por un cobro fallido lo libera en
 `transitionOrder`, y un barrido (cada 5 minutos) libera cotizaciones/QR vencidos. Los intentos fallidos quedan en
 `discount_code_events` (solo anexado), con límite por pedido, lead y conversación; los códigos desconocidos, mal
-formados y desactivados reciben la misma respuesta. Detalle:
+formados y desactivados reciben la misma respuesta. La pregunta la exige el código: el `issue_charge` de un agente
+rechaza el primer QR de una cotización sin código (`discount_step_required`, sin cobro) hasta que `apply_discount_code`,
+`remove_discount_code` o `decline_discount_code` la resuelvan (`quotes.discount_step_done_at`, migración 016); la
+renovación desde el portal «Mi cuenta» no se bloquea. Detalle:
 [docs/runbooks/discount-codes.es.md](docs/runbooks/discount-codes.es.md), modelo de amenazas §24.
 
 ## 12. Alternativas consideradas

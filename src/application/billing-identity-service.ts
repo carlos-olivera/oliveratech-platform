@@ -1,4 +1,5 @@
 import { maskEmail } from '../domain/accounts.js';
+import { DISCOUNT_QUESTION_ES } from '../domain/discount-code.js';
 import { DomainError, notFound } from '../domain/errors.js';
 import {
   BILLING_ERRORS,
@@ -237,8 +238,9 @@ export class BillingIdentityService {
         next_step:
           'Registrado: la factura queda en blanco. No vuelvas a mencionar la factura; si lo confirmas, di solo ' +
           '«Perfecto, la factura queda en blanco.» Nunca digas «sin factura». Continúa con los datos de contacto ' +
-          '(set_contact_details, si faltan) y luego issue_charge. Si el cliente luego da NIT/CI y razón social antes ' +
-          'del QR, regístralos con set_billing_details.',
+          `(set_contact_details, si faltan); luego, en un mensaje aparte, pregunta «${DISCOUNT_QUESTION_ES}» y ` +
+          'espera la respuesta (apply_discount_code o decline_discount_code) antes de issue_charge. Si el cliente ' +
+          'luego da NIT/CI y razón social antes del QR, regístralos con set_billing_details.',
       };
     }
     if (nitVerification === 'invalid') {
@@ -254,8 +256,10 @@ export class BillingIdentityService {
       status: 'saved' as const,
       billing: presentBilling(b),
       next_step:
-        'Datos de facturación guardados. Continúa con los datos de contacto (set_contact_details, si faltan) y luego ' +
-        'issue_charge. La factura (PDF) se envía por correo después de confirmado el pago.',
+        'Datos de facturación guardados. Continúa con los datos de contacto (set_contact_details, si faltan); luego, ' +
+        `en un mensaje aparte, pregunta «${DISCOUNT_QUESTION_ES}» y espera la respuesta (apply_discount_code ` +
+        'o decline_discount_code) antes de issue_charge. La factura (PDF) se envía por correo después de confirmado ' +
+        'el pago.',
     };
   }
 
