@@ -1,5 +1,7 @@
 # Agent template: support (soporte)
 
+[English](support.md) · [Español](support.es.md)
+
 Role: `support`. Create the identity with `pnpm board create-agent <name> support`.
 Spanish-first prompt; English operator notes in _italics_.
 
