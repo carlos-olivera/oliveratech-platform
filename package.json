@@ -37,7 +37,7 @@
     "rc:workspace-setup": "tsx src/cli/rc-workspace-setup.ts"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "jose": "^6.2.19",
     "pg": "^8.23.1",
     "undici": "~7.30.5",
